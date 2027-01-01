@@ -234,7 +234,7 @@ export function createFrameStore(now = Date.now) {
 export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, externalPort, fetchAttachment, load = loadImage, convert = convertImage }) {
   const frames = createFrameStore();
   const busy = new Set();
-  async function showImage({ url, deviceId, durationSec = 15, clear = false, sessionId, ...extra } = {}, render) {
+  async function showImage({ url, deviceId, durationSec = 15, clear = false, sessionId, ...extra } = {}, render, signal) {
     if (Object.keys(extra).length || (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim()))
       || typeof clear !== 'boolean' || !Number.isInteger(durationSec) || durationSec < 3 || durationSec > 120
       || (!clear && !render && typeof url !== 'string') || (clear && url !== undefined)) return { ok: false, code: 'IMAGE_INVALID_PARAMS' };
@@ -254,6 +254,7 @@ export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, 
         const origin = frameOrigin(req, lanUrl, externalPort);
         const data = render ? await render() : await load(url, sessionId, { fetchAttachment });
         const frame = await convert(data);
+        if (signal?.aborted) return { ok: false, code: 'IMAGE_DEVICE_OFFLINE' };
         id = frames.put(frame, peer(req));
         args.url = `${origin}/screen-image/${id}`;
       }

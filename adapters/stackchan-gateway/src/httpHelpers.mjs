@@ -597,14 +597,13 @@ export function createGatewayHttpHandler({
   asrTelemetry = null,
   asrAudioCapture = null,
   e2eTelemetry = null,
-  cameraStream = null,
+  cameraStream = null, screenImage, screens,
   doaControl = null,
   visionWatch = null,
   isDraining = () => false,
   forwardDeviceControl = null,
   onVisionUpload,
   checkStageAuth, checkControlAuth,
-  screenImage, screens,
   stageAuthOpts = null,
   otaConfig,
 }) {
@@ -617,7 +616,9 @@ export function createGatewayHttpHandler({
     }
     const { pathname } = reqUrl;
     if (screenImage && pathname.startsWith('/screen-image/')) return screenImage.serve(req, res);
-    if (screens && pathname.startsWith('/tv-screen-image/')) return screens.serve(req, res);
+    if (screens && (pathname.startsWith('/tv-screen-image/') || pathname.startsWith('/tv-camera-stream/'))) return screens.serve(req, res);
+    if (screens && pathname.startsWith('/stage/camera-feed/')) return checkStageAuth(req, reqUrl)
+      ? screens.serveStage(req, res, pathname) : sendJson(res, 401, { ok: false, error: 'Unauthorized stage camera request' });
     const method = String(req.method || 'GET').toUpperCase();
     if (method === 'GET' && (pathname === '/health' || pathname === '/healthz')) {
       if (isPublicOrProxiedRequest(req)) {

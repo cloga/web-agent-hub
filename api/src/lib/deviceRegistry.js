@@ -11,6 +11,7 @@ const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintSetting
 const { ownerSettings, resolveOwnerTarget, reconcileOwnerRemoval, voiceprintCommandSettings, projectOwnerSettings } = require('./deviceVoiceprintOwner');
 const { sanitizeSupportedCommands } = require('./deviceConnectorSanitizer');
 const { screenGrants } = require('./deviceScreenImage');
+const { cameraMetadata, scopeCameraCommand, deliverCameraCommand } = require('./deviceScreenPush');
 const { CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, mergeCommandResults, findCommandResultInRecords } = require('./deviceCommandResults');
 const { sanitizeUpdateStatus, sanitizeAsrHealth, emitDeviceHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
@@ -468,6 +469,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       hostId: safeHostId || deviceId,
       displayName: candidateForRole.displayName,
       kind: candidateForRole.kind,
+      ...cameraMetadata(body, candidateForRole.kind, sanitizeDeviceId),
       ...(role ? { role } : {}),
       ...(Array.isArray(body?.supportedKinds)
         ? { supportedKinds: Array.from(new Set(body.supportedKinds.map((k) => cleanText(k, 40).toLowerCase()).filter(Boolean))).slice(0, 8) }
@@ -519,7 +521,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       return {
         ok: true,
         device: projected,
-        commands,
+        commands: commands.map(cmd => deliverCameraCommand(cmd, registry.devices, record, now - DEVICE_ONLINE_WINDOW_MS)),
         allDevices,
         ...(restoreConfig ? { restoreConfig } : {}),
       };
@@ -583,13 +585,8 @@ async function dispatchDeviceCommand(store, {
       if (error) return { ok: false, status: 400, error };
     }
     const targetIds = selectRelayCommandTargets({
-      existing,
-      siblingRelays,
-      action,
-      payload: checked.payload,
-      isOnline,
-      sanitizeDeviceId,
-      sanitizeSafeId,
+      existing, siblingRelays, action, payload: checked.payload,
+      isOnline, sanitizeDeviceId, sanitizeSafeId,
     });
 
     const bindingOwner = action === 'manage_voiceprints' && checked.payload.action === 'bind_owner';
@@ -628,7 +625,7 @@ async function dispatchDeviceCommand(store, {
         captureUploadGrant: nextCaptureGrant,
         ...screenGrants(rec, now, command, MAX_PENDING_COMMANDS_PER_DEVICE),
         desiredConfig: nextDesiredConfig,
-        pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
+        pendingCommands: [...fresh, scopeCameraCommand(command, registry.devices, allowSet)].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
       };
       if (isOnline(rec)) anyTargetOnline = true;
     }

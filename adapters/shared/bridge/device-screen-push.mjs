@@ -8,8 +8,15 @@ const card = {
   theme: { type: 'string', enum: ['dark', 'light'] },
 };
 
-function validContent(kind, content) {
+function validContent(kind, content, target) {
   const keys = Object.keys(content);
+  if (kind === 'camera') {
+    const { cameraDeviceId: id, refreshSec, streamFormat, ...extra } = content;
+    return !Object.keys(extra).length
+      && (id === undefined || (typeof id === 'string' && id.trim() === id && /^[\p{L}\p{N}_.: -]{1,80}$/u.test(id) && !sensitive(id)))
+      && (refreshSec === undefined || (target === 'stackchan' && Number.isInteger(refreshSec) && refreshSec >= 3 && refreshSec <= 15))
+      && (streamFormat === undefined || (target === 'tv' && ['hls', 'mpegts'].includes(streamFormat)));
+  }
   if (kind === 'clear') return !keys.length;
   if (kind === 'image') return keys.length === 1 && typeof content.url === 'string' && content.url.trim() && content.url.length <= 2048;
   if (kind === 'webpage') {
@@ -56,44 +63,65 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
   }
   return [{
     name: 'screen_push',
-    description: 'screen_push 临时展示图片 image、卡片 card 或公网网页摘要 webpage（HTTP(S) url，可选 title）。机器人小屏 target=stackchan，浏览器副屏 target=stage，仅明确要求共享电视时 target=tv，禁止改投或展示隐私。图片也可用当前会话附件。清屏传 kind=clear 或 clear=true。网页聊天保留原图或原始公网链接，口头简短确认。电视和副屏回执不证明实际显示。',
+    description: 'screen_push 展示图片 image（含当前会话附件）、卡片 card、公网网页摘要 webpage 或摄像头/小车第一视角 camera。小屏 target=stackchan，副屏 target=stage，仅明确要求共享电视时 target=tv。屏幕或摄像头不明先确认，禁止改投或展示隐私。清屏用 kind=clear 或 clear=true。网页保留原图或原始公网链接，口头简报实际 mode 和播放核验结果，勿把提交当作已显示。',
     parameters: { type: 'object', required: ['target'], additionalProperties: false, properties: {
       target: { type: 'string', enum: [...routes.keys()] },
-      kind: { type: 'string', enum: ['image', 'card', 'webpage', 'clear'] },
+      kind: { type: 'string', enum: ['image', 'card', 'webpage', 'camera', 'clear'] },
+      cameraDeviceId: { ...text(80), description: 'Registered camera or robot ID or unambiguous name, never a URL.' },
+      refreshSec: { type: 'integer', minimum: 3, maximum: 15, description: 'StackChan camera snapshots only.' },
+      streamFormat: { type: 'string', enum: ['hls', 'mpegts'], description: 'TV camera only; defaults to hls.' },
       url: text(2048), ...card,
       clear: { type: 'boolean' },
-      durationSec: { type: 'integer', minimum: 3, maximum: 600, description: 'StackChan: 3–120 (15); TV and Stage: 5–600 (60).' },
+      durationSec: { type: 'integer', minimum: 3, maximum: 1800, description: 'StackChan: 3–120 (15); TV and Stage: 5–600 (60); camera: TV 15–1800, Stage 5–1800 (300).' },
       deviceId: { ...text(128), description: 'Optional gateway device selector.' },
       playerEntityId: { ...text(255), description: 'Optional Home Assistant DLNA selector for tv only.' },
     } },
     async execute(args = {}) {
       const { deviceId, ...payload } = args || {};
       const { target, playerEntityId, kind = payload.clear === true ? 'clear' : undefined, clear = kind === 'clear',
-        durationSec = target === 'stackchan' ? 15 : 60, ...content } = payload;
+        durationSec = target === 'stackchan' ? 15 : kind === 'camera' ? 300 : 60, ...content } = payload;
       const route = routes.get(target);
       const fail = (code) => ({ ok: false, target: route ? target : '', route: route || '', displayed: false, cleared: false,
         durationSec: 0, code, error: code, hint: '未确认执行成功，请说明原因，不要自动改投其他屏幕。' });
-      if (!route || clear !== (kind === 'clear') || !validContent(kind, content)
+      if (!route || clear !== (kind === 'clear') || !validContent(kind, content, target)
         || (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId || deviceId !== deviceId.trim() || deviceId.length > 128))
         || (playerEntityId !== undefined && (target !== 'tv' || typeof playerEntityId !== 'string'
           || playerEntityId.length > 255 || !/^media_player\.[a-z0-9_]+$/.test(playerEntityId)))
-        || !Number.isInteger(durationSec) || (target === 'stackchan' ? durationSec < 3 || durationSec > 120 : durationSec < 5 || durationSec > 600)) {
+        || !Number.isInteger(durationSec) || (target === 'stackchan' ? durationSec < 3 || durationSec > 120
+          : durationSec < (kind === 'camera' && target === 'tv' ? 15 : 5) || durationSec > (kind === 'camera' ? 1800 : 600))) {
         return fail('SCREEN_INVALID_PARAMS');
       }
       if (target === 'tv' && Object.values(content).flat().some(sensitive)) return fail('SCREEN_SHARED_PRIVACY_BLOCKED');
       if (kind === 'webpage' && sensitive(content.url)) return fail('SCREEN_INVALID_PARAMS');
       const receipt = await dispatch('screen_push', deviceId, payload);
       if (receipt.ok !== true) {
+        if (receipt.code === 'CAMERA_AMBIGUOUS') return { ...fail(receipt.code), hint: '请先向用户确认摄像头，不要自动选择。',
+          candidates: Array.isArray(receipt.candidates) ? receipt.candidates.filter(id => typeof id === 'string' && /^[\w.-]{1,80}$/.test(id)) : [] };
         if (receipt.deviceOnline === false) return fail('GATEWAY_OFFLINE');
         if (receipt.httpStatus === 400) return fail(receipt.code === 'SCREEN_SHARED_PRIVACY_BLOCKED' ? receipt.code : 'SCREEN_INVALID_PARAMS');
         if (receipt.httpStatus === 403 && content.url?.startsWith('/api/attachments/')) return fail('IMAGE_ATTACHMENT_DENIED');
         return fail(receipt.code || 'SCREEN_UNCONFIRMED');
       }
+      const tvCamera = target === 'tv' && kind === 'camera';
       if (!receipt.commandId || receipt.code !== 'OK' || receipt.target !== target || receipt.route !== route
-        || receipt.cleared !== clear || receipt.displayed !== !clear || receipt.durationSec !== (clear ? 0 : durationSec)) {
+        || receipt.cleared !== clear || (tvCamera ? typeof receipt.displayed !== 'boolean' : receipt.displayed !== !clear)
+        || receipt.durationSec !== (clear ? 0 : durationSec)) {
         return fail('SCREEN_UNCONFIRMED');
       }
       const evidence = target === 'stackchan' ? '固件已确认。' : '已提交至目标屏幕，未验证实际画面。';
+      if (kind === 'camera') {
+        const { mode, cameraDeviceId, playerState } = receipt;
+        const expected = target === 'stackchan' ? (content.refreshSec ? 'snapshot_refresh' : 'snapshot')
+          : target === 'stage' ? 'live_mjpeg' : `live_${content.streamFormat || 'hls'}`;
+        if ((mode !== expected && !(mode === 'snapshot' && target !== 'stackchan'))
+          || typeof cameraDeviceId !== 'string' || !/^[\w.-]{1,80}$/.test(cameraDeviceId)) return fail('SCREEN_UNCONFIRMED');
+        const verified = receipt.playbackVerified === true && ['playing', 'buffering'].includes(playerState);
+        const form = { snapshot: '静态快照', snapshot_refresh: '周期刷新快照', live_mjpeg: 'MJPEG 直播', live_hls: 'HLS 直播', live_mpegts: 'MPEG-TS 直播' }[mode];
+        const displayed = receipt.displayed && (!tvCamera || (verified && playerState === 'playing'));
+        return { ok: true, target, route, displayed, cleared: false, durationSec, code: 'OK', mode, cameraDeviceId,
+          ...(target === 'tv' && { playerState, playbackVerified: verified }),
+          hint: `${form}：${target === 'tv' && verified ? `播放器状态 ${playerState}，不代表已看到画面。` : evidence}` };
+      }
       const hint = kind === 'webpage' ? '请在网页聊天保留原始公网链接，口头简短确认，不朗读网址。'
         : kind === 'image' ? '请在网页回复保留原图。' : '';
       return { ok: true, target, route, displayed: !clear, cleared: clear, durationSec: receipt.durationSec, code: 'OK', hint: evidence + hint };

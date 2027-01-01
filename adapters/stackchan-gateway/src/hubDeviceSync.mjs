@@ -443,6 +443,9 @@ export function createHubDeviceSync({
           return await gateway.speak(payload);
         case SENSORY_CONNECTOR_ACTIONS.device_take_photo:
           return await gateway.capturePhoto(payload);
+        case 'screen_push':
+          return await gateway.screenPush(payload, false, { sources: cmd.cameraSources ?? [], privacyMode: cmd.cameraPrivacy,
+            gatewayId: resolvedDeviceId, gatewayName: resolvedDisplayName });
         case 'stage_show':
           return gateway.stageShow(payload);
         case 'stage_control':
@@ -616,7 +619,7 @@ export function createHubDeviceSync({
         activeSession: status?.activeSession || null,
         computeBinding: status?.computeBinding || null,
         werewolf: status?.werewolf || null,
-        stage: status?.stage || null,
+        stage: status?.stage ? { kind: status.stage.kind, connectedClients: status.stage.connectedClients } : null,
         lanUrl: String(lanUrl || ''),
         ...(String(publicUrl || '').trim() ? { publicUrl: String(publicUrl).trim() } : {}),
         speechProvider: status?.speechProvider || '',

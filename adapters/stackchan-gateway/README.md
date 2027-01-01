@@ -247,7 +247,21 @@ Both adapters expose the tool on direct sensory turns (including readonly). For 
 
 TV and Stage receipts do not verify physical display. Rendering uses local ffmpeg with `drawtext`; install a supported system font (Noto Sans CJK, WenQuanYi Zen Hei, Microsoft YaHei, SimHei or PingFang for CJK). No font download or cloud rendering. See [delivery constraints](../../docs/research/2027-01-screen-push.md).
 
+**Camera casting.** Request `{"target":"tv","kind":"camera","cameraDeviceId":"rover"}` only when the user explicitly selects the shared TV. `deviceId` still selects the gateway; `cameraDeviceId` selects a camera or a robot by ID or unambiguous name. Omit it only for a single online source. On `CAMERA_AMBIGUOUS`, ask which candidate to use. Never retry a private or unavailable source on another screen.
+
+Connected StackChan cameras use per-device silent leases. For external sources, register the camera with the Hub and configure `STACKCHAN_CAMERA_SOURCES_JSON` on the gateway as an array of local mappings. A `camera` or camera-equipped `mobile_robot` mapping needs `deviceId`, `kind`, numeric private or loopback `host`, integer `streamPort`, and optionally `tokenEnv` (the name of the local environment variable holding its stream token; default `CAMERA_STREAM_TOKEN`), `aliases` or `snapshotOnly`. Do not put secrets in this JSON. A registered `mobile_robot` can instead specify `mountedCameraId` or `cameraDeviceId` in its heartbeat or mapping. Enable the camera-device stream locally for USB or RTSP; the gateway never enables it, bypasses privacy or follows a redirect. The Hub limits external discovery to the caller's permitted devices. Only local configuration supplies endpoints and credentials.
+
+| Camera target | Duration (seconds) | Actual delivery |
+| --- | --- | --- |
+| `stackchan` | 3–120 (15) | `snapshot`, or `snapshot_refresh` with integer `refreshSec` 3–15. A new conversation, photo, disconnect or clear ends refresh. |
+| `stage` | 5–1800 (300) | `live_mjpeg` through an authenticated temporary Stage URL. The last viewer leaving ends the stream. |
+| `tv` | 15–1800 (300) | `live_hls` by default, or `live_mpegts` with `streamFormat: "mpegts"`. Requires local ffmpeg with libx264 and a reachable LAN DLNA renderer. |
+
+A single-frame service can return `snapshot` on the requested display instead. Report the returned mode, not the requested one. TV `ok` denotes acceptance: `playbackVerified` requires matching media and `playing` or `buffering`; neither proves visible pixels. Clear using the original target. Switching, expiry, failure and shutdown revoke the feed; stop is sent only for matching media.
+
 **Live acceptance (`canary_observation`):** Within 24 hours of authorized API, adapter and gateway rollout, correlate deployed revisions and readonly receipts from both adapters with the paired test screens. Verify a public image, a session image, a card, replacement, timed clearing and explicit clearing on each; observe actual pixels, no cross-target fallback, and successful LAN fetch during a rolling handover. Do not count an unobserved case as a pass.
+
+For camera casts, allow ten minutes per authorized canary session. From DSH and Copilot, select an approved test pattern and a mounted camera by voice, verify the first frame and motion or periodic refresh on each named target, compare TV state with the receipt, then clear and check that the old URL no longer serves media. Repeat with privacy enabled and confirm no feed opens.
 
 For webpage previews, allow ten minutes per authorized canary session. From both hosts, request a public summary on each named target by voice, check the final domain and excerpt, original link in chat, concise speech and same-target clear. Confirm no TV browser opens and a synthetic credential marker is rejected without changing the display.
 

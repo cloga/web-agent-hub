@@ -403,8 +403,8 @@ export function createSupervisorEdgeProxy({
       }
     };
 
-    // DLNA fetches can straddle a cutover. Only retry a bodyless frame read on a miss.
-    const previous = ['GET', 'HEAD'].includes(req.method) && /^\/tv-screen-image\/[a-f0-9]{48}\.jpg$/.test(req.url)
+    // DLNA fetches can straddle a cutover. Only retry a bodyless media read on a miss.
+    const previous = ['GET', 'HEAD'].includes(req.method) && /^\/(?:tv-screen-image\/[a-f0-9]{48}\.jpg|tv-camera-stream\/[a-f0-9]{48}\/(?:index\.m3u8|segment\d+\.ts|live\.ts|snapshot\.jpg))$/.test(req.url)
       && !headers['content-length'] && !headers['transfer-encoding'] ? drainingTarget : null;
     function forward(backend) {
       return http.request({ host: backend.host, port: backend.port, method: req.method, path: req.url, headers },

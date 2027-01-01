@@ -32,6 +32,7 @@ export function isSafeStageMediaUrl(raw) {
   if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return false;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.includes('\\') || trimmed.startsWith('//')) return false;
+  if (/^\/stage\/camera-feed\/[a-f0-9]{48}\.mjpeg$/.test(trimmed)) return true;
   if (trimmed.startsWith(STAGE_MEDIA_PREFIX)) return isSafeFilename(trimmed.slice(STAGE_MEDIA_PREFIX.length));
   try {
     const parsed = new URL(trimmed);
@@ -193,6 +194,8 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
   let preview;
   function revokePreview() {
     clearTimeout(preview?.timer);
+    if (preview?.onRevoke) state.url = '';
+    preview?.onRevoke?.();
     preview = undefined;
   }
   const resolvedMediaDir = mediaDir ? path.resolve(String(mediaDir)) : '';
@@ -248,12 +251,16 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
         clients.delete(conn);
       }
     }
+    if (!clients.size && preview?.onRevoke) control({ action: 'clear' });
   }
 
   function attachClient(conn) {
     if (!conn) return;
     clients.add(conn);
-    const detach = () => clients.delete(conn);
+    const detach = () => {
+      clients.delete(conn);
+      if (!clients.size && preview?.onRevoke) control({ action: 'clear' });
+    };
     conn.on?.('close', detach);
     conn.on?.('error', detach);
     if (conn.readyState === 'open' && typeof conn.sendJson === 'function') {
@@ -353,6 +360,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
       : autoOfflineNotice;
     const projected = projectWerewolfStageView(game, { ...speakerInfo, offlineNotice: effectiveNotice });
     state.werewolf = projected;
+    if (preview?.onRevoke) revokePreview();
     state.kind = 'werewolf';
     if (speakerInfo?.subtitle) {
       state.subtitle = {
@@ -382,6 +390,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
       return { ok: true, state: snapshot };
     }
     state.homework = sanitizeHomeworkState(homeworkState);
+    if (preview?.onRevoke) revokePreview();
     state.kind = 'homework';
     state.updatedAt = now();
     const snapshot = getState();
@@ -543,6 +552,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     };
     state.music = projected;
     if (state.kind !== 'werewolf' && state.kind !== 'homework' && state.kind !== 'camera') {
+      if (preview?.onRevoke) revokePreview();
       state.kind = 'music';
     }
     state.updatedAt = now();

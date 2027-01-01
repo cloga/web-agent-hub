@@ -49,10 +49,13 @@ async function fixture(t, { modalities = ['text', 'image'], saveError, resolveEr
 }
 
 for (const name of ['device_show_image', 'screen_push']) test(`safe_readonly DSH voice turns can register and execute ${name}`, async (t) => {
-  const bridge = { async _hubApiRequest(method, path) {
+  let camera;
+  const bridge = { async _hubApiRequest(method, path, body) {
     if (path.startsWith('/api/devices?')) return { ok: true, data: { ok: true, devices: [{ deviceId: 'sc', supportedCommands: [name] }] } };
+    if (method === 'POST') camera = body.payload.kind === 'camera';
     if (method === 'POST') return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd' } } };
     return { ok: true, data: { ok: true, status: 'completed', result: { ok: true, displayed: true, durationSec: 15,
+      ...(camera && { mode: 'snapshot_refresh', cameraDeviceId: 'lens' }),
       ...(name === 'screen_push' ? { target: 'stackchan', route: 'rgb565', cleared: false, code: 'OK' } : {}) } } };
   } };
   const agent = {};
@@ -70,6 +73,10 @@ for (const name of ['device_show_image', 'screen_push']) test(`safe_readonly DSH
     const page = JSON.parse(await tool.execute({ kind: 'webpage', target: 'stackchan', url: 'https://public.example/' }, { agent }));
     assert.equal(page.displayed, true);
     assert.match(page.hint, /原始公网链接/);
+    const shot = JSON.parse(await tool.execute({ kind: 'camera', target: 'stackchan', refreshSec: 4 }, { agent }));
+    assert.equal(shot.mode, 'snapshot_refresh');
+    assert.equal(shot.cameraDeviceId, 'lens');
+    assert.match(shot.hint, /快照/);
   }
 });
 

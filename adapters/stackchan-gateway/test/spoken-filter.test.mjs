@@ -28,6 +28,7 @@ import { encodeWsFrame } from '../src/wsServer.mjs';
 
 test('full and compact voice screen requests route explicitly and retain tool discipline', () => {
   for (const compact of [false, true]) {
+    assert.match(buildVoiceTurnPrompt('小车第一视角', { compact }), /kind="camera".*快照.*实时.*确认/);
     for (const transcript of ['网页摘要投屏', '机器人小屏图片', '电视清屏', '浏览器副屏卡片']) {
       const prompt = buildVoiceTurnPrompt(transcript, { compact });
       assert.match(prompt, /screen_push.*image.*card.*webpage/);

@@ -4,6 +4,7 @@ import { lanIp, loadImage } from './screenImage.mjs';
 import { normalizeTvImage, renderCard, renderWebpage } from './screenRenderer.mjs';
 import { checkSharedText, loadWebpage } from './screenWebpage.mjs';
 import { discoverTvEntities, isUsableEntity, TV_MEDIA_ENTITY_OPTIONS } from './tvPlaybackShared.mjs';
+import { createTvCameraStream } from './tvCameraStream.mjs';
 
 const failure = (code) => ({ ok: false, code, error: code, displayed: false, cleared: false });
 const capacity = 4;
@@ -18,12 +19,15 @@ function frameOrigin(lanUrl, externalPort) {
 }
 
 export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchAttachment, logger = console,
-  normalize = normalizeTvImage, webpage } = {}) {
+  normalize = normalizeTvImage, webpage, spawnImpl, verifyDelayMs } = {}) {
   const origin = frameOrigin(lanUrl, externalPort);
+  const camera = createTvCameraStream({ homeAssistant, origin, logger, spawnImpl, verifyDelayMs });
   const frames = new Map();
   const active = new Map();
   const busy = new Set();
   let closed = false;
+  let generation = 0;
+  let pendingCamera;
 
   function revoke(path) {
     clearTimeout(frames.get(path)?.timer);
@@ -31,6 +35,7 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
   }
 
   function serve(req, res) {
+    if (req.url.startsWith('/tv-camera-stream/')) return camera.serve(req, res);
     const frame = frames.get(req.url);
     const peer = resolveClientRemoteAddress(req).replace(/^::ffff:/, '');
     if (!frame || Date.now() >= frame.until || !['HEAD', 'GET'].includes(req.method)
@@ -102,15 +107,35 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
   }
 
   async function cast({ target, kind, playerEntityId, durationSec = 60, url, sessionId, ...card }) {
-    if (target !== 'tv' || !['clear', 'image', 'card', 'webpage'].includes(kind)
-      || !Number.isInteger(durationSec) || durationSec < 5 || durationSec > 600) return failure('SCREEN_INVALID_PARAMS');
+    if (target !== 'tv' || !['clear', 'image', 'card', 'webpage', 'camera'].includes(kind)
+      || !Number.isInteger(durationSec) || (kind === 'camera' ? durationSec < 15 || durationSec > 1800 || !card.source
+        : durationSec < 5 || durationSec > 600)) return failure('SCREEN_INVALID_PARAMS');
     if (closed) return failure('TV_OFFLINE');
+    const ticket = ++generation;
+    if (kind === 'clear' && camera.isActive() && (!playerEntityId || playerEntityId === camera.player())) return camera.stop();
+    if (kind === 'clear' && pendingCamera && (!playerEntityId || playerEntityId === pendingCamera.playerEntityId)) {
+      pendingCamera = null;
+      return { ok: true, cleared: true };
+    }
+    if (kind === 'camera') pendingCamera = { ticket, playerEntityId };
     // A clear must revoke the known preview even when discovery has since lost its renderer.
     const selected = playerEntityId || (active.size === 1 ? active.keys().next().value : null);
     const found = kind === 'clear' && active.has(selected) ? { ok: true, player: selected } : await discover(playerEntityId);
+    if (pendingCamera?.ticket === ticket) pendingCamera = null;
     if (!found.ok) return found;
     const { player } = found;
+    if (ticket !== generation && (kind === 'camera' || camera.isActive())) return failure('TV_STREAM_FAILED');
+    if (kind !== 'clear' && camera.isActive()) {
+      const stopped = await camera.stop();
+      if (!stopped.ok) return stopped;
+      if (closed || ticket !== generation) return failure('TV_STREAM_FAILED');
+    }
     if (busy.has(player) || busy.size >= capacity) return failure('IMAGE_BUSY');
+    if (kind === 'camera') {
+      if (!origin) return failure('IMAGE_LAN_REQUIRED');
+      remove(player);
+      return camera.start({ player, source: card.source, streamFormat: card.streamFormat, durationSec });
+    }
     busy.add(player);
     let path;
     let error = kind === 'clear' ? 'TV_STOP_FAILED' : 'IMAGE_FETCH_FAILED';
@@ -161,6 +186,7 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
     closed = true;
     for (const player of active.keys()) remove(player);
     for (const path of frames.keys()) revoke(path);
+    return camera.stop();
   }
-  return { cast, serve, close, isActive: () => active.size > 0 || busy.size > 0 };
+  return { cast, serve, close, isActive: () => camera.isActive() || active.size > 0 || busy.size > 0 };
 }
