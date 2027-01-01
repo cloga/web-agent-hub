@@ -3,6 +3,7 @@ import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
 import { buildDeviceDiagnosticsTool } from './device-diagnostics.mjs';
 import { buildScreenImageTool } from './device-screen-image.mjs';
 import { buildPhoneTools } from './phone-tools.mjs';
+import { buildRoverTools } from './rover-tools.mjs';
 import { buildScreenPushTools } from './device-screen-push.mjs';
 
 const TV_REMOTE_ACTIONS = Object.freeze([
@@ -13,26 +14,16 @@ const REPEATABLE_TV_ACTIONS = new Set(['up', 'down', 'left', 'right', 'volume_up
 
 export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
   'device_show_image', 'screen_push',
-  'smart_home_list',
-  'weather_get',
-  'cloud_cost_get',
-  'smart_home_control',
-  'music_control',
-  'tv_play_video',
-  'tv_capture_screen',
-  'tv_remote_control',
+  'smart_home_list', 'weather_get', 'cloud_cost_get',
+  'smart_home_control', 'music_control',
+  'tv_play_video', 'tv_capture_screen', 'tv_remote_control',
 ]);
 
 export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
-  'list_devices',
-  'device_get_diagnostics',
-  'device_take_photo',
-  'device_move_head',
-  'device_set_led',
-  'device_set_volume',
-  'werewolf_start_game',
-  'werewolf_get_status',
-  'werewolf_stop_game',
+  'list_devices', 'device_get_diagnostics', 'device_take_photo',
+  'device_move_head', 'device_set_led', 'device_set_volume',
+  'werewolf_start_game', 'werewolf_get_status', 'werewolf_stop_game',
+  'rover_status', 'rover_stop',
   ...GLOBAL_CONNECTOR_TOOL_NAMES,
 ]);
 
@@ -234,7 +225,7 @@ export function buildDeviceSensoryTools(bridge, {
   return [
     {
       name: 'list_devices',
-      description: 'List physical devices (StackChan robots and cameras) accessible to the current user, including online status, connected hardware, volume, and bound session.',
+      description: 'List accessible physical devices (StackChan, cameras and mobile robots), including online status, connected hardware, volume, and bound session.',
       parameters: { type: 'object', additionalProperties: false, properties: {
         includeDiagnostics: { type: 'boolean', default: false, description: 'Include detailed diagnostics only when needed.' },
       } },
@@ -262,6 +253,8 @@ export function buildDeviceSensoryTools(bridge, {
     buildDeviceDiagnosticsTool({
       bridge, sessionId: sid, signal, lookup, notify, dispatchDeviceCommand, waitForDeviceCommandResult,
     }),
+    ...buildRoverTools(bridge, { sessionId: sid, turnId, member, memberId, executionMode, phaseProfile,
+      signal, lookup, dispatchDeviceCommand, waitForDeviceCommandResult }),
     buildDevicePhotoTool({
       bridge, sessionId: sid, turnId, memberId, workspaceDir, signal, onToolAttachments,
       photoWaitTimeoutMs, photoPollIntervalMs, notify, dispatchDeviceCommand, waitForDeviceCommandResult,
@@ -303,8 +296,14 @@ export function buildDeviceSensoryTools(bridge, {
         required: ['red', 'green', 'blue'],
       },
       async execute({ red, green, blue, deviceId = '' } = {}) {
+        const listed = await lookup.list();
+        if (!listed.ok) return { ok: false, error: 'Could not verify StackChan target.' };
+        const target = await resolveTargetDeviceId(lookup, sid, deviceId, 'stackchan', listed);
+        const device = listed.devices.find(d => d.deviceId === target.deviceId);
+        if (!target.ok || (!device && !listed.relays.some(r => r.relayId === target.deviceId))
+          || (device?.kind && device.kind !== 'stackchan')) return { ok: false, error: 'StackChan device required.' };
         notify('调节 StackChan 机身氛围灯…');
-        return dispatchDeviceCommand(bridge, { sessionId: sid, deviceId, action: 'set_led', payload: { red, green, blue } });
+        return dispatchDeviceCommand(bridge, { sessionId: sid, deviceId: target.deviceId, action: 'set_led', payload: { red, green, blue } });
       },
     },
     {

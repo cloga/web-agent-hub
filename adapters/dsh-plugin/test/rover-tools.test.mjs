@@ -1,0 +1,23 @@
+import test from 'node:test';
+import { createHubToolRegistry } from '../src/hubToolRegistry.mjs';
+import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
+import { isReadonlyDiagnosticTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
+import { checkRoverRegistration, roverFixture } from '../../shared/test/roverParity.mjs';
+
+for (const executionMode of ['readonly', 'hitl']) {
+  test(`DSH registers and enforces the shared rover contract in ${executionMode}`, async t => {
+    const fixture = roverFixture({ executionMode });
+    const active = { ...fixture.context, agent: {}, hubTools: fixture.hubTools,
+      ownsTool: spec => fixture.hubTools.includes(spec) };
+    const registry = createHubToolRegistry({
+      ctx: {}, activeByDshSession: new Map([['current', active]]), isRestrictedToolMode, isReadonlyDiagnosticTool,
+      isDshReadonlyTool: name => isToolAllowedUnderLocalEditPolicy(name, 'readonly'), formatHubToolError,
+    });
+    t.after(() => registry.disposeAll());
+    const registered = new Map();
+    registry.register({ register(spec) { registered.set(spec.name, spec); return () => registered.delete(spec.name); } },
+      'current', fixture.hubTools, true);
+    await checkRoverRegistration(fixture, [...registered.values()],
+      async (name, args) => JSON.parse(await registered.get(name).execute(args)));
+  });
+}

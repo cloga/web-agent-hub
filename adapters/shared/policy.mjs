@@ -113,6 +113,8 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'get_host_telemetry',
   'cloud_cost_get',
   'list_devices',
+  'rover_status',
+  'rover_stop',
   'device_get_diagnostics',
   'device_take_photo',
   'device_show_image',
@@ -159,6 +161,7 @@ export function needsSeparateProjectLeadTurn(payload, running, trustedInteractiv
 export function resolveTurnExecutionMode(payload, localEditPolicy) {
   const rawMode = String(payload.executionMode || (payload.autoApprove ? 'autopilot' : 'hitl')).toLowerCase();
   const mode = ['autopilot', 'hitl', 'readonly', 'no_tools'].includes(rawMode) ? rawMode : 'hitl';
+  if (payload.phaseProfile === 'stackchan') return mode === 'no_tools' ? mode : 'readonly';
   // Peer messages can never authorize autopilot, even in a privileged turn.
   if (payload.isPeerMessage) return mode === 'readonly' ? 'readonly' : 'hitl';
   return mode !== 'no_tools' && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : mode;

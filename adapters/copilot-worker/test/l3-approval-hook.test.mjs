@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { classifyL3ToolApproval } from '../../shared/l3ToolRisk.mjs';
+import { buildOrdinaryDirectChatTools } from '../../shared/bridge/chief-handoff.mjs';
+import { roverFixture } from '../../shared/test/roverParity.mjs';
 
 function createTestBridge(apiHandler) {
   const published = [];
@@ -17,6 +19,28 @@ function createTestBridge(apiHandler) {
   bridge._hubApiRequest = apiHandler;
   return { bridge, published };
 }
+
+test('physical motion reaches Web approval and Decision Inbox before dispatch in both owner modes', async () => {
+  for (const executionMode of ['hitl', 'autopilot']) {
+    const fixture = roverFixture({ executionMode });
+    const decisions = [];
+    const { bridge, published } = createTestBridge(async (method, path, body) => {
+      if (path !== '/api/decisions') return fixture.bridge._hubApiRequest(method, path, body);
+      decisions.push(body);
+      return { ok: true, data: { ok: true } };
+    });
+    const drive = buildOrdinaryDirectChatTools(bridge, fixture.context).find(t => t.name === 'rover_drive');
+    const pending = drive.execute({ velocity: 0.2 });
+    await new Promise(setImmediate);
+    const request = published[0];
+    bridge.pendingApprovals.get(request?.payload.approvalId)?.resolve('rejected');
+    assert.equal(request.type, 'turn.approval_request');
+    assert.match(request.payload.summary, /0\.2 m\/s.*0 rad\/s.*500 ms/);
+    assert.equal(decisions[0].summary, request.payload.summary);
+    assert.equal((await pending).ok, false);
+    assert.equal(fixture.posts.length, 0);
+  }
+});
 
 test('classifyL3ToolApproval detects L3 high-risk actions accurately', () => {
   const prMerge = classifyL3ToolApproval({

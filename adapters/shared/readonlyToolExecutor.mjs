@@ -2,7 +2,7 @@ import { withAbortSignal } from './abortable.mjs';
 
 // Scheduling only, never authorization. Unknown tools and side effects are barriers.
 const INDEPENDENT_READS = new Set([
-  'list_devices', 'device_get_diagnostics', 'smart_home_list', 'weather_get', 'werewolf_get_status',
+  'list_devices', 'device_get_diagnostics', 'rover_status', 'smart_home_list', 'weather_get', 'werewolf_get_status',
   'get_host_telemetry', 'list_projects', 'get_project_directory', 'get_global_directory',
   'list_repo_pull_requests', 'get_task_status', 'read_session_reference', 'read_memory_entries',
   'read_tool_output_slice',
@@ -66,6 +66,14 @@ export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READO
     if (signal?.aborted) return Promise.reject(signal.reason);
     const read = INDEPENDENT_READS.has(name) && !dependsOn.length;
     if (!read) invalidate();
+    // Never queue an emergency stop behind a drive approval or a pending receipt.
+    if (name === 'rover_stop') {
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (queue[i].name !== 'rover_drive') continue;
+        queue.splice(i, 1)[0].resolve({ ok: false, error: 'Motion cancelled by emergency stop.', doNotRetry: true });
+      }
+      return withAbortSignal(() => run(signal), signal);
+    }
     const key = read && readKey(name, args);
     if (key && flights.has(key)) return flights.get(key);
     if (key && completed.has(key)) {
@@ -77,7 +85,7 @@ export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READO
       return Promise.resolve(value);
     }
     const result = new Promise((resolve, reject) => {
-      queue.push({ read, run, resolve, reject });
+      queue.push({ name, read, run, resolve, reject });
       drain();
     });
     if (key) {
@@ -88,7 +96,7 @@ export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READO
         // reads must always revalidate ownership/eviction after completion.
         if (flights.get(key) !== result) return;
         clear();
-        if (name === 'read_tool_output_slice' || !reusable(value)) return;
+        if (name === 'read_tool_output_slice' || name === 'rover_status' || !reusable(value)) return;
         completed.set(key, value);
         if (completed.size > 64) completed.delete(completed.keys().next().value);
       }, clear);
