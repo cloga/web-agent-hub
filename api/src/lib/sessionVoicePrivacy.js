@@ -11,7 +11,10 @@ function voiceSessionForViewer(member, session) {
     visible.queueDispatch = dispatch;
   }
   if (Array.isArray(visible.chiefHandoffs)) {
-    visible.chiefHandoffs = visible.chiefHandoffs.map(({ voiceprintAudit, ...receipt }) => receipt);
+    visible.chiefHandoffs = visible.chiefHandoffs.map(({ voiceprintAudit, requestFingerprint, ...receipt }) => {
+      if (voiceprintAudit?.auditId && receipt.clientItemId === voiceprintAudit.auditId) delete receipt.clientItemId;
+      return receipt;
+    });
   }
   return visible;
 }

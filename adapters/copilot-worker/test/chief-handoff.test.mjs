@@ -384,6 +384,30 @@ test('handoff_to_chief(scope=readonly) reports pendingApproval/privacyGated clea
   assert.match(out.message, /隐私|待你拍板/);
 });
 
+test('voice dev intake forwards the category and explains direct, reused and running decisions without polling', async () => {
+  const actionCategory = 'dev_requirement_intake';
+  for (const data of [
+    { status: 'dispatched', turnId: 't_auto', authMode: 'voiceprint_owner_dev_intake_auto', decisionExplanation: '已免审立项，仍走 PR' },
+    { status: 'pending_approval', decisionId: 'dec_pending', deduplicated: true, decisionExplanation: '已有审批，请在待你拍板确认' },
+    { status: 'queued', turnId: 't_prev', deduplicated: true, alreadySubmitted: true, decisionExplanation: '已提交，执行中' },
+  ]) {
+    const tool = buildHandoffToChiefTool({
+      async _hubApiRequest(method, path, body) {
+        assert.equal(method, 'POST');
+        assert.equal(body.actionCategory, actionCategory);
+        assert.equal(body.userApproved, false);
+        return { ok: true, data };
+      },
+    }, { sessionId: 's_voice', turnId: 't_source', isVoiceTurn: true, executionMode: 'readonly' });
+    assert.deepEqual(tool.parameters.properties.actionCategory.enum, [actionCategory]);
+    const result = await tool.execute({ scope: 'action', actionCategory, summary: '分页', prompt: '新增分页' });
+    assert.equal(result.approved, data.status !== 'pending_approval');
+    for (const key of ['authMode', 'decisionExplanation', 'deduplicated', 'alreadySubmitted']) assert.equal(result[key], data[key]);
+    assert.ok(result.message.includes(data.decisionExplanation));
+    assert.equal(result.doNotPollInSameTurn, true);
+  }
+});
+
 test('categorized voice requests wait only for a confirmed auto handoff; pending approval never polls', async () => {
   const methods = [];
   const tool = buildHandoffToChiefTool({
@@ -393,7 +417,7 @@ test('categorized voice requests wait only for a confirmed auto handoff; pending
       assert.equal(body.readonlyCategory, 'host_service_diagnostics');
       return { ok: true, data: methods.length === 1
         ? { status: 'pending_approval', decisionId: 'dec_1', fallbackReason: 'voiceprint_unverified' }
-        : { authMode: 'voiceprint_owner_auto', turnId: 't_auto' } };
+        : { authMode: 'voiceprint_owner_auto', turnId: 't_auto', decisionExplanation: '只读免审直通' } };
     },
   }, { sessionId: 's_voice', turnId: 't_source', isVoiceTurn: true, executionMode: 'readonly' });
   assert.deepEqual(tool.parameters.properties.readonlyCategory.enum, [
@@ -407,7 +431,10 @@ test('categorized voice requests wait only for a confirmed auto handoff; pending
   assert.match(pending.message, /待你拍板.*批准/);
   assert.equal(pending.doNotPollInSameTurn, true);
   assert.deepEqual(methods, ['POST']);
-  assert.equal((await tool.execute(args)).reply, '在线');
+  const direct = await tool.execute(args);
+  assert.equal(direct.reply, '在线');
+  assert.equal(direct.decisionExplanation, '只读免审直通');
+  assert.match(direct.message, /只读免审直通/);
   assert.deepEqual(methods, ['POST', 'POST', 'GET']);
 });
 

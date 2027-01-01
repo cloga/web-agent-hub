@@ -233,8 +233,8 @@ test('voice Chief handoff consumes exact owner evidence once and audits both imm
     const audit = receipt.voiceprintAudit;
     assert.deepEqual(audit, target.chiefHandoffs.find((r) => r.handoffTurnId === result.turnId).voiceprintAudit);
     assert.deepEqual(audit, {
-      auditId: audit.auditId, deviceId, authMode: 'voiceprint_owner_auto', profileId: profile.id, profileName: profile.name,
-      score: entry.score, margin: entry.margin, readonlyCategory, summary: '查脱敏日志', promptPreview: prompt,
+      auditId: audit.auditId, deviceId, authMode: 'voiceprint_owner_auto', decisionExplanation: result.decisionExplanation,
+      score: entry.score, margin: entry.margin, readonlyCategory, summary: '只读诊断',
       verifiedAt: entry.verifiedAt, sourceSessionId: sessionId, sourceTurnId: turnId, handoffTurnId: result.turnId,
     });
     const body = i ? target.queuedTurns.at(-1) : (await store.getPendingTurn('compute', result.turnId)).envelope.payload;
@@ -254,6 +254,138 @@ test('voice Chief handoff consumes exact owner evidence once and audits both imm
   assert.equal(payload.executionMode, 'readonly');
   assert.equal(payload.superMasterNativeAutopilot, undefined);
   assert.equal((await store.getMessage(chief.sessionId, payload.sourceMessageId)).chiefReadonly, true);
+});
+
+test('status questions and negation are readonly, not imperatives, including after 90s of reasoning', async (t) => {
+  const { store, gateway, sessionId, turn, send } = await handoffFixture(t);
+  for (const prompt of [
+    '之前提交过的需求进展如何', 'PR 是否已合并/部署', '服务有没有重启', '这个 bug 修复了吗',
+    '是否已更新、停止、升级、开启或关闭', '不要执行任何写操作', 'Check the last deploy and restart status',
+    'Did the PR merge? Do not deploy.', 'When did you restart the service?', '查看部署日志和更新进度',
+  ]) {
+    const { turnId, entry } = await turn(gateway);
+    const ledger = (await store.getSession(sessionId)).turnVoiceprintAttestations;
+    await store.updateSession(sessionId, { turnVoiceprintAttestations: {
+      ...ledger, [turnId]: { ...entry, verifiedAt: new Date(Date.now() - 90_000).toISOString() },
+    } });
+    const res = await send(turnId, { readonlyCategory: 'work_order_pr_status', summary: '提交记录与部署状态', prompt });
+    assert.equal(res.authMode, 'voiceprint_owner_auto', prompt);
+    assert.match(res.decisionExplanation, /只读.*免审/);
+  }
+});
+
+const intake = { scope: 'action', actionCategory: 'dev_requirement_intake', deferApproval: true,
+  summary: '改进测试页面', prompt: '新增分页组件并补充测试，提 PR' };
+const optIn = { action: 'set_auto_dev_intake', enabled: true };
+
+test('dev intake is owner-only, disabled until bound, independent and never sent to the gateway', async (t) => {
+  const { command, store, owner, kid, host, gateway, beat, turn, send, sessionId, chief } = await handoffFixture(t);
+  const setting = async () => (await handleGetDevices({ headers: owner })).jsonBody.devices[0].diagnostics.voiceprints.voiceprintAutoDevIntakeHandoff;
+  assert.equal(await setting(), false);
+  for (const caller of [kid, host]) assert.equal((await command(caller, optIn)).status, 403);
+  assert.equal((await command(owner, { ...optIn, enabled: 1 })).status, 400);
+  const off = await send((await turn(gateway)).turnId, { ...intake, summary: '页面字号优化' });
+  assert.equal(off.status, 'pending_approval');
+  assert.match(off.decisionExplanation, /未开启.*研发/);
+  assert.equal((await command(owner, optIn)).status, 202);
+  assert.equal(await setting(), true);
+  await command(owner, { action: 'set_auto_handoff', enabled: false });
+  const { turnId } = await turn(gateway, { autoReadonlyEnabled: false });
+  const result = await send(turnId, intake);
+  assert.equal(result.authMode, 'voiceprint_owner_dev_intake_auto');
+  assert.equal(result.status, 'dispatched');
+  assert.match(result.decisionExplanation, /研发.*免审.*PR/);
+  const audit = (await store.getSession(chief.sessionId)).chiefHandoffs.at(-1).voiceprintAudit;
+  assert.deepEqual(audit, (await store.getSession(sessionId)).chiefHandoffs.at(-1).voiceprintAudit);
+  assert.equal(audit.actionCategory, intake.actionCategory);
+  assert.equal(audit.decisionExplanation, result.decisionExplanation);
+  assert.doesNotMatch(JSON.stringify(audit), /Alex|测试页面|分页组件|promptPreview/);
+  const { prompt } = (await store.getPendingTurn('compute', result.turnId)).envelope.payload;
+  for (const marker of [audit.auditId, result.authMode, '隔离', 'worktree', 'PR', 'CI', '独立 Critic', 'L3', '待你拍板', '[隐私脱敏护栏]']) {
+    assert.ok(prompt.includes(marker), marker);
+  }
+  assert.doesNotMatch(prompt, /用户已确认执行|Alex/);
+  const replay = await send(turnId, { ...intake, prompt: '开发新组件' });
+  assert.equal(replay.fallbackReason, 'voiceprint_replayed');
+  assert.equal((await send((await turn(gateway)).turnId)).fallbackReason, 'auto_handoff_disabled');
+  const { commands, restoreConfig } = (await beat()).jsonBody;
+  assert.ok(!commands.some(c => c.payload.action === optIn.action));
+  assert.equal(restoreConfig.voiceprintAutoDevIntakeHandoff, undefined);
+  assert.equal(await setting(), true);
+  await command(owner, { action: 'unbind_owner' });
+  assert.equal(await setting(), false);
+  assert.equal((await command(owner, optIn)).status, 400);
+  await command(owner, { action: 'bind_owner', id: profile.id });
+  assert.equal(await setting(), false);
+  await command(owner, optIn);
+  await command(owner, { action: 'clear' });
+  assert.equal(await setting(), false);
+});
+
+test('dev opt-in never authorizes unsafe audio, a changed binding, or an unclassified action', async (t) => {
+  const { store, owner, gateway, command, turn, send } = await handoffFixture(t);
+  await command(owner, optIn);
+  for (const patch of [{ multiSpeaker: true }, { stickyUsed: true }, { hasEarlierAudio: true }, { complete: false }]) {
+    const res = await send((await turn(gateway, patch)).turnId, { ...intake, prompt: `测试组件 ${Object.keys(patch)[0]}` });
+    assert.equal(res.status, 'pending_approval');
+    assert.match(res.decisionExplanation, /声纹.*混音/);
+  }
+  assert.equal((await send((await turn(gateway)).turnId, { ...intake, actionCategory: undefined })).status, 'pending_approval');
+  assert.equal((await send((await turn(gateway)).turnId, { ...intake, prompt: '打开电视' })).status, 'pending_approval');
+  const revoked = await turn(gateway);
+  await command(owner, { ...optIn, enabled: false });
+  assert.equal((await send(revoked.turnId, { ...intake, prompt: '优化列表显示' })).fallbackReason, 'dev_intake_disabled');
+  await command(owner, optIn);
+  const { turnId } = await turn(gateway);
+  const reg = await store.getDeviceRegistry();
+  reg.value.devices[deviceId].diagnostics.voiceprints.ownerProfileId = 'different';
+  await store.saveDeviceRegistry(reg.etag, reg.value);
+  assert.equal((await send(turnId, { ...intake, prompt: '开发分页测试' })).status, 'pending_approval');
+});
+
+test('voice turns reuse the pending card and the approved queued turn without replaying approval', async (t) => {
+  const { store, gateway, turn, send, chief, sessionId } = await handoffFixture(t);
+  await send((await turn(gateway)).turnId);
+  const submit = async () => send((await turn(gateway)).turnId, intake);
+  const first = await submit();
+  const second = await submit();
+  assert.equal(second.status, 'pending_approval');
+  assert.equal(second.deduplicated, true);
+  assert.equal(second.decisionId, first.decisionId);
+  assert.equal(second.runId, first.runId);
+  assert.match(second.decisionExplanation, /复用.*待你拍板/);
+  const approved = await resolveChiefHandoffApproval({
+    store, runId: first.runId, decision: 'allowed-once', member: { memberId: 'owner', role: 'owner' },
+  });
+  assert.equal(approved.status, 'queued');
+  const third = await submit();
+  assert.equal(third.alreadySubmitted, true);
+  assert.equal(third.status, 'queued');
+  assert.equal(third.turnId, approved.turnId);
+  assert.match(third.decisionExplanation, /已提交.*执行中/);
+  assert.equal((await store.getSession(chief.sessionId)).queuedTurns.length, 1);
+  assert.equal((await store.getSession(sessionId)).chiefHandoffs.length, 2);
+});
+
+test('voice dev intake sends all red lines to approval with a safe, specific reason', async (t) => {
+  const { owner, command, turn, gateway, send, store, chief } = await handoffFixture(t);
+  await command(owner, optIn);
+  for (const [request, reason] of [
+    ['购买云资源', 'cost_or_financial'], ['接入付费依赖', 'cost_or_financial'], ['支付下单', 'cost_or_financial'],
+    ['实盘交易', 'financial_or_trading'], ['控制手机', 'personal_phone'], ['访问公司机密', 'corp_or_private_repo'],
+    ['查看通讯录', 'personal_comms_or_pii'], ['读取凭据', 'credentials_or_secrets'], ['读取 client_secret', 'credentials_or_secrets'],
+    ['跨主机运维', 'host_ops_or_restart'], ['部署并重启', 'host_ops_or_restart'], ['改生产配置', 'host_ops_or_restart'],
+    ['刷固件', 'host_ops_or_restart'], ['删除目录', 'destructive_or_irreversible'], ['git push --force', 'destructive_or_irreversible'],
+    ['发消息', 'external_communication'], ['公开表态', 'external_communication'], ['改权限', 'l3_policy_or_auth'],
+    ['移除审批护栏', 'l3_policy_or_auth'], ['修改保护路径', 'l3_policy_or_auth'],
+  ]) {
+    const res = await send((await turn(gateway)).turnId, { ...intake, prompt: `${intake.prompt}，${request}`, userApproved: true });
+    assert.equal(res.status, 'pending_approval', request);
+    assert.equal(res.fallbackReason, reason, request);
+    assert.match(res.decisionExplanation, /涉及.+待你拍板/);
+    assert.ok(res.decisionId);
+  }
+  assert.equal((await store.listMessages(chief.sessionId)).length, 0);
 });
 
 test('readonly Chief handoff permits ledger reads but refuses every host work-order mutation', async (t) => {
@@ -308,13 +440,15 @@ test('readonly Chief rejects host connector writes, capture, decisions and watch
 
 test('session APIs return voice evidence only to the signed-in Owner without changing stored receipts', async (t) => {
   const { store, host } = await fixture(t);
-  const voiceprintAudit = { auditId: 'vch_audit', profileId: 'owner-private', score: 0.78 };
+  const voiceprintAudit = { auditId: 'vch_audit', profileId: 'owner-private', score: 0.78,
+    decisionExplanation: 'owner-private', authMode: 'voiceprint_owner_dev_intake_auto' };
   const evidence = { profileId: 'owner-private', verifiedOwner: true };
   const receipt = { handoffTurnId: 't_chief', scope: 'readonly' };
   for (const role of ['family', 'kid', 'owner']) {
     const { sessionId } = await store.createSession({ memberId: role, hostId: 'compute', title: 'Test' });
     await store.updateSession(sessionId, {
-      turnVoiceprintAttestations: { t_source: evidence }, chiefHandoffs: [{ ...receipt, voiceprintAudit }, receipt],
+      turnVoiceprintAttestations: { t_source: evidence }, chiefHandoffs: [{ ...receipt, voiceprintAudit,
+        requestFingerprint: 'owner-private', clientItemId: voiceprintAudit.auditId }, receipt],
       queueDispatch: { turnId: 't_next', voiceprintAttestation: evidence },
     });
     const req = { headers: { cookie: `hub_session=${signSessionToken(role)}` }, params: { sessionId }, json: async () => ({ title: 'Updated' }) };
@@ -374,7 +508,9 @@ test('voice Chief gate ignores client approvals and evidence, rejects unsafe aud
   for (const value of [undefined, ' log_inspection', 'other', ['log_inspection']]) {
     await check((await turn(gateway)).turnId, { readonlyCategory: value }, 'category_not_allowlisted');
   }
-  for (const prompt of ['改代码', '修改配置', '派写单', '部署', '重启', '提交 PR', '关闭声纹开关', 'fix the bug', 'open a PR', 'change the route']) {
+  for (const prompt of ['改代码', '修改配置', '派写单', '部署', '重启', '提交 PR', '关闭声纹开关', 'fix the bug', 'open a PR', 'change the route',
+    '帮我修复这个 bug', '请你改配置', '检查是否已更新，然后立即重启', '直接合并 PR', '请绕过审批', '查状态并部署',
+    '请不要写入，但帮我发消息', 'Can you deploy this?', 'help me merge the PR', 'check status then restart', 'git push origin main', 'rm -rf build']) {
     await check((await turn(gateway)).turnId, { prompt }, 'write_intent');
   }
   await check((await turn(gateway)).turnId, { summary: '按需重启服务' }, 'write_intent');
@@ -384,7 +520,7 @@ test('voice Chief gate ignores client approvals and evidence, rejects unsafe aud
   await check(`${turnId}!`, {}, 'voiceprint_unverified');
   const stale = await turn(gateway);
   await store.updateSession(sessionId, { turnVoiceprintAttestations: {
-    [stale.turnId]: { ...stale.entry, verifiedAt: new Date(Date.now() - 61000).toISOString() },
+    [stale.turnId]: { ...stale.entry, verifiedAt: new Date(Date.now() - 300_001).toISOString() },
     [turnId]: entry,
   } });
   await check(stale.turnId, {}, 'voiceprint_unverified');
@@ -432,9 +568,9 @@ test('live verification fails closed on changed owner, revoked grant or unavaila
   changed.value.devices[deviceId].authorizedGrant = null;
   changed.value.devices[deviceId].desiredConfig = config;
   await store.saveDeviceRegistry(changed.etag, changed.value);
-  assert.equal((await send(ids[1])).fallbackReason, 'voiceprint_unverified');
+  assert.equal((await send(ids[1], { prompt: '查连接情况' })).fallbackReason, 'voiceprint_unverified');
   store.getDeviceRegistry = async () => { throw new Error('Registry unavailable'); };
-  assert.equal((await send(ids[2])).fallbackReason, 'device_registry_unavailable');
+  assert.equal((await send(ids[2], { prompt: '查设备状态' })).fallbackReason, 'device_registry_unavailable');
   assert.equal((await store.listMessages(chief.sessionId)).length, 0);
 });
 

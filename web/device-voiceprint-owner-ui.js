@@ -19,8 +19,9 @@
     card.className = 'voice-handoff-audit';
     card.dataset.voiceprintAudit = audit.auditId;
     const heading = document.createElement('strong');
-    const automatic = audit.authMode === 'voiceprint_owner_auto';
-    heading.textContent = automatic ? 'Chief · Owner 声纹只读直转' : 'Chief · 转人工审批';
+    const devIntake = audit.authMode === 'voiceprint_owner_dev_intake_auto';
+    const automatic = devIntake || audit.authMode === 'voiceprint_owner_auto';
+    heading.textContent = devIntake ? 'Chief · 纯研发需求直转' : automatic ? 'Chief · Owner 声纹只读直转' : 'Chief · 转人工审批';
     card.appendChild(heading);
     const line = (text) => {
       const item = document.createElement('span');
@@ -28,8 +29,11 @@
       card.appendChild(item);
     };
     const score = (value) => Number.isFinite(value) ? value.toFixed(2) : '—';
-    if (automatic) line(`${audit.profileName || audit.profileId} · score ${score(audit.score)} · margin ${score(audit.margin)}`);
-    else line(reasons[audit.fallbackReason] || '需要人工确认');
+    if (audit.decisionExplanation) line(audit.decisionExplanation);
+    else if (!automatic) line(reasons[audit.fallbackReason] || '需要人工确认');
+    if (automatic && Number.isFinite(audit.score)) {
+      line(`${audit.profileName || audit.profileId || 'Owner'} · score ${score(audit.score)} · margin ${score(audit.margin)}`);
+    }
     line([categories[audit.readonlyCategory], audit.summary].filter(Boolean).join(' · '));
     const time = Date.parse(audit.verifiedAt || audit.createdAt);
     if (Number.isFinite(time)) line(new Date(time).toLocaleString());
@@ -68,13 +72,10 @@
   window.HubVoiceprintAudit = { forDevice, appendForTurn };
 
   window.createDeviceVoiceprintOwnerUi = ({ el, vp, canManage, isBusy, run, handoffAudits = [] }) => {
-    const enabled = vp.voiceprintAutoReadonlyHandoff === true;
     const command = (payload, message) => run(payload, message, vp.deviceId);
 
-    function appendSettings(body) {
-      if (!canManage) return;
+    function appendToggle(body, enabled, action, label, hint) {
       const row = el('div', 'dvp-control-row');
-      const label = 'Owner 声纹通过后，只读诊断免审直转 Chief';
       const toggle = el('button', `dvp-seg-btn${enabled ? ' is-active' : ''}`, enabled ? '已开启' : '已关闭');
       toggle.type = 'button';
       toggle.setAttribute('role', 'switch');
@@ -82,12 +83,21 @@
       toggle.setAttribute('aria-checked', String(enabled));
       toggle.disabled = isBusy || (!enabled && !vp.ownerProfileId);
       toggle.addEventListener('click', () => {
-        void command({ action: 'set_auto_handoff', enabled: !enabled }, '已提交只读直转设置');
+        void command({ action, enabled: !enabled }, '已提交声纹直转设置');
       });
       row.append(el('span', 'dvp-profile-name', label), toggle);
-      body.append(row, el('div', 'dvp-inline-hint',
-        '默认关闭，需先绑定 Owner。仅限日志、主机服务、设备语音、工单与 PR 状态、代码与配置只读分析。多人混杂、低置信、隐私查询或写操作须在「待你拍板」批准。'));
-      if (vp.ownerSyncPending) body.appendChild(el('div', 'dvp-inline-hint', '设置尚未与网关同步，暂不生效。'));
+      body.append(row, el('div', 'dvp-inline-hint', hint));
+    }
+
+    function appendSettings(body) {
+      if (!canManage) return;
+      appendToggle(body, vp.voiceprintAutoReadonlyHandoff === true, 'set_auto_handoff',
+        'Owner 声纹通过后，只读诊断免审直转 Chief',
+        '默认关闭，需先绑定 Owner。仅限日志、主机服务、设备语音、工单与 PR 状态、代码与配置只读分析。多人混音、低置信或隐私查询须在「待你拍板」批准。');
+      appendToggle(body, vp.voiceprintAutoDevIntakeHandoff === true, 'set_auto_dev_intake',
+        'Owner 声纹通过后，纯研发需求免逐单审批直转 Chief',
+        '默认关闭，仅限隔离开发、提 PR，仍须通过 CI 和独立审校。花钱、实盘、隐私、运维、部署重启、删除、外联和权限变更仍须在网页「待你拍板」确认。');
+      if (vp.ownerSyncPending) body.appendChild(el('div', 'dvp-inline-hint', 'Owner 绑定或只读开关尚未与网关同步，绑定不一致时不能直转。'));
       if (handoffAudits.length) {
         body.appendChild(el('strong', 'dvp-control-label', '最近的 Chief 转交'));
         for (const audit of handoffAudits) body.appendChild(renderAudit(audit));

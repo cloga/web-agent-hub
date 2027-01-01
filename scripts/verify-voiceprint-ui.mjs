@@ -17,24 +17,27 @@ const fallback = { deviceId: 'voice-relay', auditId: 'chh_test', fallbackReason:
 
 export async function verifyOwnerVoiceprintControls(page, section) {
   const commands = [];
-  let owner = true, bound = false, enabled = false;
+  let owner = true, bound = false, enabled = false, devEnabled = false;
   const devices = (route) => route.fulfill({ json: { canManageVoiceprintOwner: owner, devices: [{
     deviceId: 'dell-7400', kind: 'stackchan', displayName: 'Desk', online: true,
     diagnostics: { voiceprints: {
       deviceId: 'voice-relay', profiles: [{ id: 'p1', name: 'Alex', isOwnerBound: bound }, { id: 'p2', name: 'Other' }],
-      ownerProfileId: bound ? 'p1' : '', voiceprintAutoReadonlyHandoff: enabled,
+      ownerProfileId: bound ? 'p1' : '', voiceprintAutoReadonlyHandoff: enabled, voiceprintAutoDevIntakeHandoff: devEnabled,
     } },
   }] } });
   const post = (route) => {
     const { action, payload } = route.request().postDataJSON();
     commands.push({ action, payload });
     if (payload.action === 'set_auto_handoff') enabled = payload.enabled;
+    else if (payload.action === 'set_auto_dev_intake') devEnabled = payload.enabled;
     else bound = payload.action === 'bind_owner';
     return route.fulfill({ status: 202, json: { ok: true } });
   };
   await page.route('**/api/devices', devices);
+  const dev = { deviceId: 'voice-relay', auditId: 'vch_dev', authMode: 'voiceprint_owner_dev_intake_auto',
+    decisionExplanation: '已通过 Owner 声纹验证，免审立项，仍走 PR 和独立审校' };
   const sessions = (route) => route.fulfill({ json: { sessions: [
-    { sessionId: 'chat', chiefHandoffs: [auto, fallback, { ...auto, deviceId: 'other', auditId: 'other' }].map((voiceprintAudit) => ({ voiceprintAudit })) },
+    { sessionId: 'chat', chiefHandoffs: [auto, fallback, dev, { ...auto, deviceId: 'other', auditId: 'other' }].map((voiceprintAudit) => ({ voiceprintAudit })) },
     { sessionId: 'chief', isSuperMaster: true, chiefHandoffs: [{ voiceprintAudit: auto }] },
   ] } });
   await page.route('**/api/sessions', sessions);
@@ -42,24 +45,37 @@ export async function verifyOwnerVoiceprintControls(page, section) {
   const refresh = () => page.evaluate(() => window.DeviceControlUi.refresh());
   try {
     await refresh();
-    const toggle = section.getByRole('switch');
+    const toggle = section.getByRole('switch', { name: /只读诊断/ });
+    const devToggle = section.getByRole('switch', { name: /纯研发需求/ });
+    assert.equal(await devToggle.count(), 1);
+    assert.ok(await devToggle.isDisabled());
+    assert.equal(await devToggle.getAttribute('aria-checked'), 'false');
     assert.equal(await toggle.getAttribute('aria-checked'), 'false');
     await section.locator('[data-vp-bind-owner="p1"]').click();
     await section.locator('[data-vp-owner-badge]').waitFor();
     await toggle.click();
     await section.locator('[role="switch"][aria-checked="true"]').waitFor();
     const audits = section.locator('[data-voiceprint-audit]');
-    assert.equal(await audits.count(), 2);
+    assert.equal(await audits.count(), 3);
+    assert.match(await section.locator('[data-voiceprint-audit="vch_dev"]').innerText(), /纯研发需求.*免审立项.*独立审校/s);
     assert.match(await audits.allTextContents().then((items) => items.join(' ')), /自动直转已关闭/);
     assert.match(await section.locator('[data-voiceprint-audit="vch_test"]').innerText(), /Alex.*0\.81.*0\.13/s);
     assert.ok(await section.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     await toggle.click();
-    await section.locator('[role="switch"][aria-checked="false"]').waitFor();
+    await section.locator('[role="switch"][aria-checked="true"]').waitFor({ state: 'detached' });
+    await devToggle.click();
+    await section.locator('[role="switch"][aria-checked="true"]').waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    assert.equal(await devToggle.getAttribute('aria-checked'), 'true');
+    assert.ok(await section.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await devToggle.click();
+    await section.locator('[role="switch"][aria-checked="true"]').waitFor({ state: 'detached' });
     await section.locator('[data-vp-unbind-owner]').click();
     await section.locator('[data-vp-bind-owner="p1"]').waitFor();
     assert.deepEqual(commands, [
       { action: 'bind_owner', id: 'p1' }, { action: 'set_auto_handoff', enabled: true },
-      { action: 'set_auto_handoff', enabled: false }, { action: 'unbind_owner' },
+      { action: 'set_auto_handoff', enabled: false }, { action: 'set_auto_dev_intake', enabled: true },
+      { action: 'set_auto_dev_intake', enabled: false }, { action: 'unbind_owner' },
     ].map((payload) => ({ action: 'manage_voiceprints', payload })));
     owner = false;
     bound = true;

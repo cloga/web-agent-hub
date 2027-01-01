@@ -12,6 +12,8 @@ const { buildPublicRepoRedactionGuardrail } = require('./chiefHandoffPolicy');
 const MAX_SUMMARY_CHARS = 200;
 const MAX_PROMPT_CHARS = 8000;
 const MAX_STORED_HANDOFF_RECEIPTS = 30;
+const DEDUP_WINDOW_MS = 15 * 60_000;
+const ALREADY_SUBMITTED = '该请求已提交并正在执行中，无需重复审批。';
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 
 async function broadcastChiefHandoffInboxChanged(memberId, sendToGroup = defaultSendToGroup) {
@@ -84,13 +86,19 @@ async function saveHandoffReceipt(store, sessionId, receipt) {
 function formatHandoffPrompt({ sourceSession, sourceTurnId, summary, prompt, scope, isVoice = null, voiceprintAudit }) {
   const title = String(sourceSession.title || '未命名会话').trim().slice(0, 120);
   const workspace = String(sourceSession.workspaceTitle || sourceSession.workspacePath || '').trim().slice(0, 160);
-  const scopeLabel = scope === 'readonly' ? 'readonly · 只读查询' : 'action · 用户已确认执行';
+  const devIntake = voiceprintAudit?.authMode === 'voiceprint_owner_dev_intake_auto';
+  const scopeLabel = scope === 'readonly' ? 'readonly · 只读查询' : devIntake ? 'action · 纯研发需求立项' : 'action · 用户已确认执行';
   const redactionLine = buildPublicRepoRedactionGuardrail(sourceSession, { isVoice });
   const lines = [
     `[受控会话转交 · ${scopeLabel}]`,
     ...(voiceprintAudit?.authMode === 'voiceprint_owner_auto'
       ? [`- 已通过 Owner 声纹自动直转 · 审计编号 ${voiceprintAudit.auditId} · ${voiceprintAudit.readonlyCategory}。仅限只读排查，不得派写单或执行任何更改。`] : []),
-    `- 来源会话：${title} (${sourceSession.sessionId}${sourceSession.hostId ? `, host=${sourceSession.hostId}` : ''}${workspace ? `, workspace=${workspace}` : ''})`,
+    ...(devIntake ? [
+      `- voiceprint_owner_dev_intake_auto · 审计编号 ${voiceprintAudit.auditId}。仅限隔离 worktree 开发与提 PR，须走 CI 与独立 Critic，不得自行合入或发布。`,
+      '- 涉及 L3、部署、运维、花钱、实盘、隐私、删除、外联或权限变更，必须停下转网页「待你拍板」。不得扩大授权。',
+    ] : []),
+    voiceprintAudit ? `- 来源会话：${sourceSession.sessionId}`
+      : `- 来源会话：${title} (${sourceSession.sessionId}${sourceSession.hostId ? `, host=${sourceSession.hostId}` : ''}${workspace ? `, workspace=${workspace}` : ''})`,
     ...(sourceTurnId ? [`- 来源轮次：${sourceTurnId}`] : []),
     `- 摘要：${summary}`,
     ...(redactionLine ? [`- ${redactionLine}`] : []),
@@ -118,6 +126,49 @@ function buildDeferredChiefHandoffRunId(sourceSessionId, sourceTurnId, scope = '
   return `chh_${hash}`;
 }
 
+function handoffFingerprint(sourceSessionId, scope, summary, prompt) {
+  // Preserve internal punctuation (paths, options and numbers can change the request).
+  const normalize = (s) => s.normalize('NFKC').trim().replace(/\s+/g, ' ').replace(/[。！？!?]+$/u, '').trim();
+  return crypto.createHash('sha256').update(JSON.stringify([sourceSessionId, scope, normalize(summary), normalize(prompt)])).digest('hex');
+}
+
+async function latestChiefReply(store, sessionId, turnId) {
+  const messages = await store.listMessages(sessionId, 100);
+  return messages?.findLast((m) => m && !m.hidden && (m.turnId === turnId || m.steeredTurnIds?.includes(turnId))
+    && (m.role === 'assistant' || m.role === 'system') && !['streaming', 'interrupted'].includes(m.status));
+}
+
+function reusedHandoff(run) {
+  const pending = run.status === 'pending_approval';
+  const submitted = ['dispatched', 'queued'].includes(run.status);
+  const reason = run.voiceprintAudit?.decisionExplanation;
+  const decisionExplanation = submitted ? ALREADY_SUBMITTED : pending
+    ? `已复用「待你拍板」中的同一请求，无需重复提交。${reason || ''}` : '';
+  return { status: 202, headers: NO_STORE_HEADERS, jsonBody: {
+    ok: true, pending, pendingApproval: pending, deduplicated: true, status: run.status,
+    ...(submitted ? { alreadySubmitted: true, queued: run.status === 'queued', message: ALREADY_SUBMITTED } : {}),
+    ...(decisionExplanation ? { decisionExplanation } : {}),
+    ...(run.runId ? { runId: run.runId, approvalId: run.approvalId || `apr_${run.runId}`, decisionId: run.decisionId || '' } : {}),
+    chiefSessionId: run.chiefSessionId, turnId: run.handoffTurnId || null, scope: run.scope,
+    summary: run.voiceprintAudit?.summary || run.summary,
+    ...(run.privacyGated ? { privacyGated: true } : {}),
+    ...(run.fallbackReason ? { fallbackReason: run.fallbackReason } : {}),
+  } };
+}
+
+async function recentHandoff(store, { sourceSession, sourceTurnId, scope, summary, prompt }, now = Date.now()) {
+  const fingerprint = handoffFingerprint(sourceSession.sessionId, scope, summary, prompt);
+  const receipt = sourceSession.chiefHandoffs?.findLast((r) => r?.scope === scope && r.sourceTurnId !== sourceTurnId
+    && r.requestFingerprint === fingerprint && Date.parse(r.createdAt) >= now - DEDUP_WINDOW_MS);
+  if (!receipt || receipt.consumedAt) return null;
+  const run = receipt.runId ? await store.getSuperMasterRun(receipt.runId) : receipt;
+  if (!run || (receipt.runId && (run.sourceSessionId !== sourceSession.sessionId || run.memberId !== sourceSession.memberId))) return null;
+  if (run.status === 'pending_approval') return reusedHandoff(run);
+  if (!run.handoffTurnId || !['dispatched', 'queued'].includes(run.status)) return null;
+  if (await latestChiefReply(store, run.chiefSessionId, run.handoffTurnId)) return null;
+  return reusedHandoff(run);
+}
+
 async function dispatchChiefHandoffToChief(store, {
   sourceSession,
   sourceSessionId,
@@ -130,6 +181,7 @@ async function dispatchChiefHandoffToChief(store, {
   isVoice = null,
   asyncCallback = false,
   voiceprintAudit = null,
+  runId = null,
   clientItemId,
   submitInteractiveSessionTurnImpl = null,
 }) {
@@ -184,9 +236,13 @@ async function dispatchChiefHandoffToChief(store, {
       clientItemId: effectiveClientItemId,
       chiefSessionId: targetChiefSessionId,
       scope,
-      summary,
+      summary: voiceprintAudit?.summary || summary,
       sourceTurnId,
       createdAt: new Date().toISOString(),
+      ...(runId || voiceprintAudit?.authMode === 'voiceprint_owner_dev_intake_auto' ? {
+        runId, requestFingerprint: handoffFingerprint(sourceSessionId, scope, summary, prompt),
+        status: queued ? 'queued' : 'dispatched',
+      } : {}),
       ...(voiceprintAudit ? { voiceprintAudit: { ...voiceprintAudit, handoffTurnId: resolvedTurnId } } : {}),
     };
     await saveHandoffReceipt(store, sourceSessionId, receipt);
@@ -196,7 +252,7 @@ async function dispatchChiefHandoffToChief(store, {
         turnId: resolvedTurnId,
         sourceSessionId,
         memberId: member.memberId,
-        summary,
+        summary: receipt.summary,
         scope,
       }).catch((error) => console.warn('[chief.handoff] Callback registration failed:', error.message));
     }
@@ -237,33 +293,15 @@ async function createDeferredChiefHandoffApproval(store, {
     };
   }
   const runId = buildDeferredChiefHandoffRunId(sourceSessionId, sourceTurnId, effectiveScope);
-  const existing = typeof store.getSuperMasterRun === 'function'
-    ? await store.getSuperMasterRun(runId).catch(() => null)
-    : null;
+  const existing = await store.getSuperMasterRun(runId);
   if (existing && existing.kind === 'chief_handoff' && existing.sourceSessionId === sourceSessionId) {
-    return {
-      status: 202,
-      headers: NO_STORE_HEADERS,
-      jsonBody: {
-        ok: true,
-        pending: existing.status === 'pending_approval',
-        pendingApproval: existing.status === 'pending_approval',
-        deduplicated: true,
-        status: existing.status,
-        runId: existing.runId,
-        approvalId: existing.approvalId || `apr_${runId}`,
-        decisionId: existing.decisionId || '',
-        chiefSessionId: existing.chiefSessionId || chiefSession.sessionId,
-        turnId: existing.handoffTurnId || null,
-        scope: existing.scope || effectiveScope,
-        summary: existing.summary || summary,
-        ...(existing.privacyGated ? { privacyGated: true } : {}),
-        ...(existing.fallbackReason ? { fallbackReason: existing.fallbackReason } : {}),
-      },
-    };
+    return reusedHandoff(existing);
   }
 
   const now = nowImpl();
+  const prior = await recentHandoff(store, { sourceSession, sourceTurnId, scope: effectiveScope, summary, prompt }, now);
+  if (prior) return prior;
+  const requestFingerprint = handoffFingerprint(sourceSessionId, effectiveScope, summary, prompt);
   const nowIso = new Date(now).toISOString();
   const approvalId = `apr_${runId}`;
   const clientItemId = voiceprintAudit ? runId : `handoff_${sourceSessionId}_${sourceTurnId}_${effectiveScope}`.slice(0, 96);
@@ -273,7 +311,8 @@ async function createDeferredChiefHandoffApproval(store, {
   const headerLine = privacyGated
     ? `来源：${sourceLabel} · 涉及个人隐私/敏感数据，已拦截语音公放，需在已登录网页端确认后仅在网页返回`
     : `来源：${sourceLabel} · 需由已登录 Hub 账号批准后派发给 Chief 执行`;
-  const reasonLine = fallbackReason ? `\n转人工审批：${fallbackReason} · ${effectiveScope}` : '';
+  const decisionExplanation = voiceprintAudit?.decisionExplanation;
+  const reasonLine = decisionExplanation ? `\n${decisionExplanation}` : '';
   const remainingForPrompt = Math.max(80, 496 - headerLine.length - reasonLine.length);
   const promptPreview = prompt.length > remainingForPrompt ? `${prompt.slice(0, remainingForPrompt - 1)}…` : prompt;
   const approvalSummary = `${headerLine}${reasonLine}\n\n${promptPreview}`.slice(0, 500);
@@ -285,6 +324,8 @@ async function createDeferredChiefHandoffApproval(store, {
     sourceSessionTitle: sourceSession.title || sourceSessionId,
     approvalId,
     chiefHandoffRunId: runId,
+    chiefHandoffFingerprint: requestFingerprint,
+    chiefHandoffSince: now - DEDUP_WINDOW_MS,
     hostId: hostAuth.hostId,
     title,
     summary: approvalSummary,
@@ -304,6 +345,12 @@ async function createDeferredChiefHandoffApproval(store, {
     };
   }
   const { decisionId } = decRes.decision;
+  if (decRes.deduplicated && decRes.decision.chiefHandoffRunId) {
+    const previousId = decRes.decision.chiefHandoffRunId;
+    const previous = await store.getSuperMasterRun(previousId);
+    return reusedHandoff(previous || { runId: previousId, decisionId, scope: effectiveScope,
+      status: 'pending_approval', chiefSessionId: chiefSession.sessionId, summary, voiceprintAudit, fallbackReason, privacyGated });
+  }
 
   const runRecord = {
     runId,
@@ -339,7 +386,7 @@ async function createDeferredChiefHandoffApproval(store, {
   await store.saveSuperMasterRun(runRecord);
   if (voiceprintAudit) {
     await saveHandoffReceipt(store, sourceSessionId, {
-      clientItemId, sourceTurnId, chiefSessionId: chiefSession.sessionId, handoffTurnId: null,
+      clientItemId, sourceTurnId, chiefSessionId: chiefSession.sessionId, handoffTurnId: null, runId, requestFingerprint,
       scope: effectiveScope, summary: voiceprintAudit.summary, createdAt: nowIso, voiceprintAudit,
     });
   }
@@ -361,8 +408,9 @@ async function createDeferredChiefHandoffApproval(store, {
       turnId: null,
       scope: effectiveScope,
       ...(fallbackReason ? { fallbackReason } : {}),
+      ...(decisionExplanation ? { decisionExplanation } : {}),
       ...(privacyGated ? { privacyGated: true } : {}),
-      summary,
+      summary: voiceprintAudit?.summary || summary,
     },
   };
 }
@@ -565,6 +613,7 @@ async function resolveChiefHandoffApproval({
       scope: run.scope === 'readonly' ? 'readonly' : 'action',
       isVoice: typeof run.isVoice === 'boolean' ? run.isVoice : null,
       clientItemId: run.clientItemId,
+      runId: run.runId,
       voiceprintAudit: run.voiceprintAudit,
       submitInteractiveSessionTurnImpl,
     });
@@ -629,6 +678,8 @@ module.exports = {
   formatHandoffPrompt,
   findPrimaryChiefSession,
   buildDeferredChiefHandoffRunId,
+  latestChiefReply,
+  recentHandoff,
   dispatchChiefHandoffToChief,
   broadcastChiefHandoffInboxChanged,
   createDeferredChiefHandoffApproval,

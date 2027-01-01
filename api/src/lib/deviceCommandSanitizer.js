@@ -73,8 +73,11 @@ function sanitizeDiagnosticsCommand(raw, sanitizeDeviceId) {
 function sanitizeVoiceprintSettings(raw) {
   const policy = String(raw.voiceprintGatePolicy || '').trim().toLowerCase();
   const minScore = sanitizeVoiceprintMinScore(raw.voiceprintMinScore);
+  const owner = ownerSettings(raw);
   return {
-    ...ownerSettings(raw),
+    ...owner,
+    ...(typeof raw.voiceprintAutoDevIntakeHandoff === 'boolean'
+      ? { voiceprintAutoDevIntakeHandoff: Boolean(owner.ownerProfileId && raw.voiceprintAutoDevIntakeHandoff) } : {}),
     ...(ALLOWED_VOICEPRINT_POLICIES.includes(policy) ? { voiceprintGatePolicy: policy } : {}),
     ...(minScore !== null ? { voiceprintMinScore: minScore } : {}),
   };

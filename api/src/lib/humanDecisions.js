@@ -197,6 +197,8 @@ async function createHumanDecision(store, input = {}) {
     approvalId = '',
     hostActionRunId = '',
     chiefHandoffRunId = '',
+    chiefHandoffFingerprint = '',
+    chiefHandoffSince = 0,
     questionId = '',
     questionPayload = null,
     hostId = '',
@@ -267,6 +269,12 @@ async function createHumanDecision(store, input = {}) {
 
     for (const existing of Object.values(items)) {
       if (!existing || existing.status !== 'pending' || existing.memberId !== safeMemberId) continue;
+      // Compare inside the inbox CAS so simultaneous turns cannot both create cards.
+      if (safeChiefHandoffRunId && chiefHandoffFingerprint && existing.chiefHandoffRunId
+        && existing.sourceSessionId === safeSourceSessionId && existing.chiefHandoffFingerprint === chiefHandoffFingerprint
+        && Date.parse(existing.createdAt) >= chiefHandoffSince) {
+        return { ok: true, deduplicated: true, decision: structuredClone(existing) };
+      }
       if (safeApprovalId && existing.approvalId) {
         if (existing.approvalId === safeApprovalId) {
           return { ok: true, deduplicated: true, decision: structuredClone(existing) };
@@ -303,6 +311,7 @@ async function createHumanDecision(store, input = {}) {
       ...(safeApprovalId ? { approvalId: safeApprovalId } : {}),
       ...(safeHostActionRunId ? { hostActionRunId: safeHostActionRunId } : {}),
       ...(safeChiefHandoffRunId ? { chiefHandoffRunId: safeChiefHandoffRunId } : {}),
+      ...(safeChiefHandoffRunId && chiefHandoffFingerprint ? { chiefHandoffFingerprint } : {}),
       ...(safeQuestionId ? { questionId: safeQuestionId } : {}),
       ...(safeQuestionPayload ? { questionPayload: safeQuestionPayload } : {}),
       ...(safeHostId ? { hostId: safeHostId } : {}),
