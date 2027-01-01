@@ -417,7 +417,8 @@ async function handleAppendMessage(request, {
     ...senderMeta,
   };
   if (!persistedMessage) await hideCallbackFailure(store, session, entry);
-  const replyReasoning = attachReplyReasoningMeta(entry, { session, hostAuth, sessionId, turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs, allowResponseEvidence: !isRoom && !orphanRecovery, leasedSuperMaster });
+  const workOrderExecution = isWorkOrderExecution ? classifyTrustedDeliveryState(body) : null;
+  const replyReasoning = attachReplyReasoningMeta(entry, { session, hostAuth, sessionId, turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs, allowResponseEvidence: !isRoom && !orphanRecovery && (!isWorkOrderExecution || (workOrderExecution.phase === 'has_result' && !body.workOrderWait)), leasedSuperMaster });
   require('../lib/turnTrace').emitPersistedTurnTrace({ body, entry, sessionId, hostId: hostAuth.hostId, durationMs, failurePhase });
   const flushRunaway = await prepareRunawayTurnRecorder(store, { session, sessionId, hostId: hostAuth.hostId, body, persistedMessage });
   let message, sourceMessage = null;
@@ -640,13 +641,12 @@ async function handleAppendMessage(request, {
       }
     }
   } else if (isWorkOrderExecution) {
-    const execution = classifyTrustedDeliveryState(body);
     message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
-      ...(execution.reason === 'execution_timed_out' ? { status: 'timed_out' }
-        : execution.phase === 'failed_or_timed_out' && !['failed', 'timed_out', 'cancelled', 'stopped'].includes(entry.status)
+      ...(workOrderExecution.reason === 'execution_timed_out' ? { status: 'timed_out' }
+        : workOrderExecution.phase === 'failed_or_timed_out' && !['failed', 'timed_out', 'cancelled', 'stopped'].includes(entry.status)
         ? { status: 'failed' } : {}),
-      ...(execution.phase === 'has_result' && !entry.status && [body.deliveryState, body.executionState?.phase].includes('has_result')
+      ...(workOrderExecution.phase === 'has_result' && !entry.status && [body.deliveryState, body.executionState?.phase].includes('has_result')
         ? { status: 'completed' } : {}),
       ...(body.deliveryState ? { deliveryState: body.deliveryState } : {}),
       ...(body.executionState ? { executionState: body.executionState } : {}),
