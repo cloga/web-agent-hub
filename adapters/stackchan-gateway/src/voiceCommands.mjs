@@ -684,6 +684,7 @@ export async function executeLayer1VoiceCommand(cmd, {
 
 export async function dispatchTurnWithPhaseFollow({
   sessionId,
+  followPhase = true,
   keyframes = [],
   turnOpts,
   hubClient,
@@ -710,7 +711,7 @@ export async function dispatchTurnWithPhaseFollow({
   try {
     return await runOnce(sessionId);
   } catch (err) {
-    if (!signal?.aborted && err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
+    if (followPhase && !signal?.aborted && err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
       const nextId = String(err.data.nextSessionId).trim();
       sessionRouter.bindSession(nextId, { alias: 'stackchan', reason: 'phase_follow' });
       return runOnce(nextId);

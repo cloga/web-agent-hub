@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { redactLogText } from './logRing.mjs';
 import { extractSpokenSentences, stripAlreadySpokenPrefix } from './spokenFilter.mjs';
-import { parseAgentReplyDirective } from './turnTrace.mjs';
+import { isExplicitWakeOrDirectCall, parseAgentReplyDirective } from './turnTrace.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
 
 const MAX_DEVICES = 64;
@@ -24,12 +24,18 @@ export function resolvePendingTurnOptions(options = {}, env = process.env) {
 }
 
 export function isPendingRecall(text) {
-  return /^(?:stack\s*chan[，,\s]*)?(?:请)?(?:你?刚才说什么|刚才怎么没回|刚才那个|继续说|接着说|还没说完|please continue|continue speaking)[呢吗呀吧？?。！!\s]*$/iu.test(text);
+  return /^(?:stack\s*chan[，,\s]*)?请?(?:你?刚才(?:说了?什么|怎么没回|那个)|(?:继续|接着)说|还没说完|please continue|continue speaking)[呢吗呀吧？?。！!\s]*$/iu.test(text);
 }
 
-function relatedFollowUp(pending, { transcript, speakerMatched, speakerName }) {
-  if (transcript.length > 40 || !speakerMatched || !pending.speakerMatched || speakerName !== pending.speakerName) return false;
-  return /^(?:那.{1,12}呢|还有|以及|再加上|也包括|补充|关于刚才|and\b|also\b|what about\b|including\b)/iu.test(transcript);
+function explicitRequest(text) {
+  return isExplicitWakeOrDirectCall(text) || /^(?:新问题|换个问题|new (?:topic|request)\b)/iu.test(text);
+}
+
+function relatedFollowUp(pending, { transcript = '', speakerMatched, speakerName = '' }) {
+  if (!transcript || transcript.length > 40 || explicitRequest(transcript)) return false;
+  if (!speakerMatched || !pending.speakerMatched || speakerName !== pending.speakerName) return false;
+  return /^(?:那.{1,12}呢|还有|以及|再加上|也包括|补充|关于刚才|and\b|also\b|what about\b|including\b)/iu.test(transcript)
+    || /[，,、：:]$/u.test(pending.transcript);
 }
 
 // Use the same Markdown stripping and length limits as TTS. Short sentences and
@@ -49,6 +55,7 @@ function unspokenText(reply, chunks) {
 }
 
 const clipped = (v, n) => typeof v === 'string' ? redactLogText(v, n) : '';
+const SENSITIVE = /(?:\b(?:authorization|password|token|secret|api[_-]?key)\s*[:=]|\b(?:bearer|basic)\s+|密码|密钥|验证码)/iu;
 // Allowlist disk fields: never serialize the live turn, its audio, or delivered reply.
 function snapshot(p) {
   return {
@@ -71,7 +78,8 @@ export function createPendingTurnRecovery(options = {}) {
     const tmp = `${stateFile}.${randomUUID()}.tmp`;
     try {
       fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
-      const entries = Array.from(slots.values(), ({ entry }) => snapshot(entry));
+      const entries = Array.from(slots.values(), ({ entry }) => snapshot(entry))
+        .filter((p) => !Object.values(p).some((v) => typeof v === 'string' && SENSITIVE.test(v)));
       fs.writeFileSync(tmp, JSON.stringify(entries), { flag: 'wx', mode: 0o600 });
       fs.renameSync(tmp, stateFile);
       return true;
@@ -95,6 +103,7 @@ export function createPendingTurnRecovery(options = {}) {
 
   function retire(slot, action, reason) {
     const { deviceId, sessionId, turnId } = slot.entry;
+    if (slots.get(deviceId) !== slot) return;
     remove(slot);
     turnTrace?.record?.({ deviceId, sessionId, turnId, decision: 'pending_recovery', decisionReason: reason,
       pendingRecovery: describe(slot.entry, action, reason) });
@@ -160,7 +169,7 @@ export function createPendingTurnRecovery(options = {}) {
   // the recovery path, never device-supplied JSON or a later timer for this id.
   function claim(slot, action, reason) {
     const p = slot.entry;
-    if (p.recoveryAttempts >= 1 || !remove(slot)) return null;
+    if (slots.get(p.deviceId) !== slot || p.recoveryAttempts >= 1 || !remove(slot)) return null;
     p.recoveryAttempts++;
     return { pending: p, trace: describe(p, action, reason) };
   }
@@ -171,11 +180,11 @@ export function createPendingTurnRecovery(options = {}) {
     const p = slot.entry;
     if (!input.command && isPendingRecall(input.transcript)) {
       const attempt = claim(slot, 'resumed_recall', 'pending_recall');
-      if (attempt) return { action: 'replay_pending', ...attempt };
+      return attempt ? { action: 'replay_pending', ...attempt } : { action: 'none' };
     } else if (!input.command && p.abortReason === 'device_disconnected' && relatedFollowUp(p, input)) {
       const attempt = claim(slot, 'merged', 'pending_related_follow_up');
-      if (attempt) return { action: 'merge', transcript: joinContinuationTranscript(p.transcript, input.transcript), ...attempt };
-    } else if (!input.command && p.abortReason === 'thinking_barge_in' && input.awaitAgent) {
+      return attempt ? { action: 'merge', transcript: joinContinuationTranscript(p.transcript, input.transcript), ...attempt } : { action: 'none' };
+    } else if (!input.command && p.abortReason === 'thinking_barge_in' && input.awaitAgent && !explicitRequest(input.transcript)) {
       // A gate pass is provisional: the agent may still classify this as background speech.
       return { action: 'none' };
     }
@@ -192,16 +201,17 @@ export function createPendingTurnRecovery(options = {}) {
     clearTimeout(slot.resume);
     slot.resume = setTimeout(() => {
       if (slots.get(device.id) !== slot || !current(device.id, getSessionId())) return;
-      if (device.conn?.readyState !== 'open' || device.activeTurnAbort || device.continuationWatch
+      if (device.conn?.readyState !== 'open' || device.activeTurnAbort || device.continuationWatch || device.continuationPrefix
         || device.replyPlayback || device.activeStreamSpeaker || device._speakingNow || device.sleepTransition
         || (device.listening && (device.mode === 'manual' || device.vad?.hasSpeech?.())) || quiet(device) || isBusy?.(device)) return;
       const attempt = claim(slot, action, reason);
-      if (attempt) void onResume(device, attempt).catch(() => logger?.warn?.('[pending-turn] resume failed'));
+      if (attempt) void Promise.resolve(onResume(device, attempt)).catch(() => logger?.warn?.('[pending-turn] resume failed'));
     }, delay);
     slot.resume.unref?.();
   }
 
   function onHello(device) {
+    if (!slots.has(device.id)) return;
     const slot = current(device.id, getSessionId());
     if (slot?.entry.abortReason === 'device_disconnected' && reconnectAutoResumeDelayMs > 0) {
       schedule(device, slot, reconnectAutoResumeDelayMs, 'resumed_reconnect', 'pending_reconnected');
@@ -216,6 +226,7 @@ export function createPendingTurnRecovery(options = {}) {
   }
 
   function beginIncoming(device) {
+    if (!slots.has(device.id)) return null;
     const slot = current(device.id, getSessionId());
     if (!slot) return null;
     clearTimeout(slot.resume);
@@ -238,5 +249,6 @@ export function createPendingTurnRecovery(options = {}) {
     slots.clear();
   }
 
-  return { enabled, savePending, resolveIncomingAgainstPending, onHello, onDisconnect, beginIncoming, finishIncoming, close };
+  return { enabled, savePending, resolveIncomingAgainstPending, onHello, onDisconnect, beginIncoming, finishIncoming, close,
+    onNoSpeech: (device) => finishIncoming(device, slots.get(device.id), 'empty_asr') };
 }

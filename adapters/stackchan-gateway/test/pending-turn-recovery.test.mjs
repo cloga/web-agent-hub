@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as settle } from 'node:timers/promises';
 import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
+import { createStackChanGateway } from '../src/gateway.mjs';
 import { createListenModeController, createTurnTraceStore } from '../src/turnTrace.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { createPendingTurnRecovery } from '../src/pendingTurnRecovery.mjs';
@@ -33,10 +35,11 @@ test('only eligible unfinished turns occupy the single slot; persistence omits d
     assert.equal(store.savePending({ ...seed, ...invalid }), null);
   }
   store.savePending({ ...seed, transcript: 'REPLACED' });
+  store.savePending({ ...seed, deviceId: 'other', transcript: 'password=PRIVATE_SAMPLE' });
   store.savePending({ ...seed, audio: 'AUDIO_BYTES', token: 'NOT_METADATA', replyText: 'A. **B.** C.', spokenChunks: ['A.', 'B.'] });
   store.close();
   const disk = readFileSync(stateFile, 'utf8');
-  assert.doesNotMatch(disk, /AUDIO_BYTES|NOT_METADATA|REPLACED|replyText|spokenChunks/);
+  assert.doesNotMatch(disk, /AUDIO_BYTES|NOT_METADATA|REPLACED|PRIVATE_SAMPLE|replyText|spokenChunks/);
   if (process.platform !== 'win32') assert.equal(statSync(stateFile).mode & 0o777, 0o600);
   const restored = createPendingTurnRecovery({ stateFile });
   t.after(restored.close);
@@ -69,7 +72,7 @@ function fixture(t, options = {}) {
   const prompts = [], speech = [], messages = [], turnTrace = createTurnTraceStore();
   const listenMode = createListenModeController();
   const state = { sessionId: seed.sessionId, reply: null, gate: 'PASS', blocked: false };
-  const sessionRouter = { getActiveSession: () => ({ sessionId: state.sessionId }) };
+  const sessionRouter = { getActiveSession: () => ({ sessionId: state.sessionId }), bindSession(id) { state.sessionId = id; } };
   const device = { id: seed.deviceId, mode: 'auto', audioFormat: 'pcm', audioChannels: 1, audioSampleRate: 16000,
     audioChunks: [], conn: { readyState: 'open', sendJson: (msg) => messages.push(msg) } };
   const recovery = createPendingTurnRecovery({ ...options, turnTrace, listenMode,
@@ -93,7 +96,11 @@ function fixture(t, options = {}) {
     resolveTargetSession: () => state.resolve?.promise ?? Promise.resolve({ ok: true, sessionId: state.sessionId }),
     speakToDevice: async (_dev, text) => { speech.push(text); },
     hubClient: {
-      sendTurn(_sid, { prompt }) { prompts.push(prompt); return { turnId: `turn-${prompts.length}` }; },
+      sendTurn(_sid, { prompt }) {
+        prompts.push(prompt);
+        if (state.archived) throw Object.assign(new Error(), { code: 'DIRECT_PHASE_ARCHIVED', data: { nextSessionId: 'other' } });
+        return { turnId: `turn-${prompts.length}` };
+      },
       subscribeTurnDeltas(_sid, _tid, { onDelta }) { state.delta = onDelta; },
       waitForTurnReply(_sid, _tid, { signal }) {
         if (state.reply) return { status: 'completed', content: state.reply };
@@ -102,7 +109,7 @@ function fixture(t, options = {}) {
     },
   });
   t.after(() => { device.activeTurnAbort?.abort(); recovery.close(); listenMode.clearDevice(device.id); });
-  const say = (text) => handle(device, { text, vadReason: 'silence' });
+  const say = (text, vadReason = 'silence') => handle(device, { text, vadReason });
   const asr = (text, match) => {
     state.match = match;
     device.listening = true;
@@ -166,6 +173,116 @@ test('streaming abort excludes delivered sentences and does not issue a second H
   assert.deepEqual(f.events()[0], { action: 'created', reason: 'device_disconnected', ageMs: 0, hadPartialReply: true });
 });
 
+test('WebSocket hello resumes only the unspoken fallback TTS chunk while old synthesis is stalled', { timeout: 8000 }, async (t) => {
+  const first = 'Synthetic response segment alpha.';
+  const last = 'Synthetic response segment beta.';
+  const stalled = Promise.withResolvers(), prompts = [], synthesis = [], turnTrace = createTurnTraceStore();
+  const gateway = createStackChanGateway({
+    port: 0, defaultSessionId: seed.sessionId, captureCameraOnListen: false, lanPresenceProbe: false,
+    voicePromptHint: false, turnTrace, thinkingCue: false, downlinkPacing: false, logger: {},
+    pendingTurnRecovery: { reconnectAutoResumeDelayMs: 20 },
+    speechProvider: { configured: true, async synthesize(text) {
+      synthesis.push(text);
+      return text === last && synthesis.length === 2 ? stalled.promise : { audio: Buffer.from('ID3-test') };
+    } },
+    hubClient: {
+      sendTurn(_sid, { prompt }) { prompts.push(prompt); return { turnId: 'original' }; },
+      waitForTurnReply: async () => ({ status: 'completed', content: `${first} ${last}` }),
+      stopTurn: async () => ({}),
+    },
+  });
+  const { address, port } = await gateway.start();
+  t.after(async () => { stalled.resolve({}); await gateway.stop(); });
+  async function connect() {
+    const ws = new WebSocket(`ws://${address}:${port}/ws?deviceId=unit`);
+    t.after(() => ws.close());
+    await once(ws, 'open');
+    const spoken = [], delivered = Promise.withResolvers();
+    ws.addEventListener('message', ({ data }) => {
+      if (typeof data !== 'string') return;
+      const msg = JSON.parse(data);
+      if (msg.state === 'sentence_start') spoken.push(msg.text);
+      if (msg.state === 'sentence_end') delivered.resolve();
+    });
+    ws.send(JSON.stringify({ type: 'hello', version: 1, audio_params: { format: 'pcm' } }));
+    return { ws, spoken, delivered: delivered.promise };
+  }
+  const before = await connect();
+  before.ws.send(JSON.stringify({ type: 'listen', state: 'stop', text: original }));
+  await before.delivered;
+  before.ws.close();
+  await once(before.ws, 'close');
+  const after = await connect();
+  await after.delivered;
+  assert.deepEqual([...before.spoken, ...after.spoken], [first, last]);
+  assert.deepEqual(prompts, [original]);
+  assert.deepEqual(synthesis, [first, last, last]);
+});
+
+test('a failed inactivity probe preserves only gate-approved ASR, never a rejected speaker', async (t) => {
+  const f = fixture(t);
+  const probe = Promise.withResolvers();
+  f.device.conn.probeAlive = () => probe.promise;
+  const turn = f.say(original, 'inactivity');
+  await settle();
+  f.disconnect();
+  probe.resolve(false);
+  await turn;
+  assert.deepEqual(f.prompts, []);
+  assert.equal(f.events()[0].action, 'created');
+  f.reconnect();
+  f.state.reply = 'RESULT';
+  await f.asr('SECONDARY', { shouldDrop: true });
+  await f.tick();
+  assert.deepEqual(f.prompts, []);
+  await f.say('继续说');
+  assert.deepEqual(f.prompts, [original]);
+});
+
+test('no recovery crosses a phase rollover or reuses a stale timer', async (t) => {
+  const f = fixture(t);
+  f.recovery.savePending({ ...seed, abortReason: 'remote_eof' });
+  f.reconnect();
+  f.recovery.savePending({ ...seed, abortReason: 'local_ping_timeout', transcript: 'FRESH' });
+  await f.tick();
+  assert.deepEqual(f.prompts, []);
+  f.state.archived = true;
+  f.reconnect();
+  await f.tick();
+  assert.deepEqual(f.prompts, ['FRESH']);
+  assert.deepEqual(f.speech, []);
+  assert.equal(f.state.sessionId, seed.sessionId);
+  assert.equal(f.events().at(-1).reason, 'pending_session_changed');
+  f.reconnect();
+  await f.tick();
+  assert.deepEqual(f.prompts, ['FRESH']);
+});
+
+test('a quiet command takes precedence over a pending thinking turn', async (t) => {
+  const f = fixture(t);
+  await f.interrupt();
+  await f.asr('旁听模式', { matched: true, speakerName: seed.speakerName, reason: 'matched' });
+  await f.tick();
+  assert.equal(f.listenMode.getState(seed.deviceId).mode, 'passive');
+  assert.equal(f.events().at(-1).reason, 'pending_superseded_command');
+  assert.deepEqual(f.prompts, [original]);
+});
+
+test('thinking recovery waits for quiet and never auto-resumes after a direct new request', async (t) => {
+  const f = fixture(t);
+  await f.interrupt();
+  await f.say('');
+  f.device.vad = { hasSpeech: () => true };
+  await f.tick();
+  assert.deepEqual(f.prompts, [original]);
+  f.device.vad = null;
+  f.state.reply = '[SILENT]';
+  await f.say('NEW REQUEST');
+  await f.tick();
+  assert.deepEqual(f.prompts, [original, 'NEW REQUEST']);
+  assert.equal(f.events().at(-1).reason, 'pending_superseded_new_topic');
+});
+
 for (const decision of ['empty_asr', 'noise_filtered', 'voiceprint_dropped', 'ambient_drop', 'silent']) {
   test(`irrelevant thinking interruption (${decision}) restores the original once`, async (t) => {
     const f = fixture(t);
@@ -212,10 +329,12 @@ for (const guard of ['expired', 'session', 'passive', 'quiet_lock', 'vad', 'play
   });
 }
 
-for (const [text, action, expected] of [['继续说', 'resumed_recall', original], ['接着说', 'resumed_recall', original],
-  ['and SAMPLE_DETAIL', 'merged', `${original} and SAMPLE_DETAIL`], ['UNRELATED_REQUEST', 'discarded', 'UNRELATED_REQUEST'],
-  ['start new phase', 'discarded', null]]) {
-  test(`accepted input before the reconnect timer: ${action} / ${text}`, async (t) => {
+for (const [kind, text, action, expected] of [
+  ['recall', '继续说', 'resumed_recall', original], ['media alias', '接着说', 'resumed_recall', original],
+  ['follow-up', 'and SAMPLE_DETAIL', 'merged', `${original} and SAMPLE_DETAIL`],
+  ['new topic', 'UNRELATED_REQUEST', 'discarded', 'UNRELATED_REQUEST'], ['command', 'start new phase', 'discarded', null],
+]) {
+  test(`accepted ${kind} before the reconnect timer: ${action}`, async (t) => {
     const f = fixture(t);
     f.recovery.savePending(seed);
     f.reconnect();

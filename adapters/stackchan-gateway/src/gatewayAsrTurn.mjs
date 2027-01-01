@@ -266,14 +266,15 @@ export function createGatewayAsrTurnHandler({
       device.continuationMode = false;
     }
 
-    const rawChunks = device.audioChunks;
-    const capture = getTurnCapture?.(device, rawChunks, Boolean(asrSession));
+    const rawChunks = attempt ? [] : device.audioChunks;
+    const capture = attempt ? null : getTurnCapture?.(device, rawChunks, Boolean(asrSession));
     device.asrDebugTurn = null;
     device.audioChunks = [];
     device.audioBytes = 0;
 
     if (vadReason === 'no_speech' && !inlineText && !savedPrefix) {
       asrSession?.abort?.();
+      recovery?.onNoSpeech(device);
       if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') {
         resumeAutoListening(device);
         return;
@@ -309,6 +310,7 @@ export function createGatewayAsrTurnHandler({
     let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null, audioMetrics = null;
     let currentTurnSessionId = '', currentTurnHostId = '', currentTurnId = '';
     const agentTrace = { dispatched: true, reply: '', spoken: '', spokenChunks: [], toolCalls: 0 };
+    let capturePending;
     let resolvedTranscript = '', transcript = inlineText, asrFinal = '';
     const logTrace = (decision, decisionReason, agent) => trace({
       transcript, asrFinal, summary: asrTurnSummary, sttMs, speakerMatch, savedPrefix,
@@ -633,8 +635,10 @@ export function createGatewayAsrTurnHandler({
           return;
         }
       }
-      const capturePending = () => {
-        pendingRecovery = recovery.savePending({ deviceId: device.id, sessionId: currentTurnSessionId || sessionRouter.getActiveSession()?.sessionId,
+      // Capture synchronously: a replacement socket can finish hello while the old dispatch is still settling.
+      const gatedSessionId = recovery?.enabled && sessionRouter.getActiveSession()?.sessionId;
+      capturePending = () => {
+        pendingRecovery = recovery.savePending({ deviceId: device.id, sessionId: currentTurnSessionId || gatedSessionId,
           turnId: currentTurnId, transcript, gatesPassed: true, speakerName: speakerMatch?.speakerName, speakerMatched: speakerMatch?.matched,
           abortReason: abortController.signal.reason?.code, spokenChunks: agentTrace.spokenChunks,
           replyText: agentTrace.replyReady || agentTrace.spokenChunks.length ? agentTrace.reply : '' });
@@ -646,6 +650,7 @@ export function createGatewayAsrTurnHandler({
       const resolved = attempt ? { ok: true, sessionId: currentTurnSessionId } : await resolveTargetSession();
       if (abortController.signal.aborted) return;
       if (!resolved.ok) {
+        abortController.signal.removeEventListener('abort', capturePending);
         resetIfOwner();
         await speakToDevice(device, '请先绑定目标会话或算力节点', { emotion: 'neutral', signal: abortController.signal });
         logTrace('no_target');
@@ -681,7 +686,7 @@ export function createGatewayAsrTurnHandler({
       const useCompactPrompt = prevPromptTurns > 0 && (prevPromptTurns % FULL_VOICE_PROMPT_EVERY_N_TURNS) !== 0;
       const effectiveBindingForTelemetry = turnExec.model ? { ...(cb || {}), model: turnExec.model } : cb;
       const dispatched = await dispatchTurnWithPhaseFollow({
-        sessionId: resolved.sessionId,
+        sessionId: resolved.sessionId, followPhase: !attempt,
         keyframes,
         turnOpts: {
           voiceprintAttestation: buildVoiceprintAttestation(speakerMatch, { hasEarlierAudio, speakerCount: sttResult?.speakerCount }),
@@ -758,7 +763,12 @@ export function createGatewayAsrTurnHandler({
         await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger, signal: abortController.signal });
       }
     } catch (err) {
+      if (capturePending) abortController.signal.removeEventListener('abort', capturePending);
       await stopActiveCue();
+      if (attempt && !abortController.signal.aborted && err?.code === 'DIRECT_PHASE_ARCHIVED') {
+        pendingRecovery = { ...attempt.trace, action: 'expired', reason: 'pending_session_changed' };
+        logTrace('pending_recovery', pendingRecovery.reason); return;
+      }
       if (!abortController.signal.aborted) {
         await reportTurnError({ err, device, sessionId: currentTurnSessionId, hostId: currentTurnHostId,
           sessionRouter, stage, lastDiagnostics, logger, networkAlert, speakToDevice });
