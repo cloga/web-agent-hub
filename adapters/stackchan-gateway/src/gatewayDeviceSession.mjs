@@ -678,8 +678,7 @@ export function createGatewayDeviceSession({
       void onScreenInterrupt?.(id, false);
       clearRiddleMode(replaced);
       cancelPhotoPose(replaced, { clearEmotion: true });
-      physicalInteraction.disconnect(replaced);
-      disconnectAudio(replaced, null);
+      physicalInteraction.disconnect(replaced); disconnectAudio(replaced, null);
       gameCompanion.disconnect(replaced); visionWatch.disconnect(replaced); silentCamera.disconnect(replaced);
     }
     const device = {

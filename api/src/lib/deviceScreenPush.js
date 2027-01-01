@@ -28,7 +28,7 @@ function validDuration(target, seconds, camera = false) {
 // IDs in the queue, then project current camera state at delivery, not dispatch.
 function cameraMetadata(body, kind, sanitizeId) {
   if (!['camera', 'mobile_robot', 'stackchan'].includes(kind)) return {};
-  const health = body.health || {};
+  const health = body.health || body.hardwareHealth || {};
   const mountedCameraId = sanitizeId(body.mountedCameraId || body.cameraDeviceId || health.mountedCameraId || health.cameraDeviceId);
   return { camera: {
     privacyMode: body.privacyMode === true || health.privacyMode === true,
@@ -50,7 +50,8 @@ function deliverCameraCommand(command, devices, gateway, cutoff) {
   const cameraSources = cameraScope.flatMap(({ deviceId, hostId }) => {
     const row = devices[deviceId];
     if (!row || row.hostId !== hostId || !['camera', 'mobile_robot'].includes(row.kind)) return [];
-    return [{ deviceId, kind: row.kind, displayName: row.displayName, online: Date.parse(row.lastSeenAt) >= cutoff, ...row.camera }];
+    const online = row.hardwareReachable !== false && Date.parse(row.lastSeenAt) >= cutoff;
+    return [{ deviceId, kind: row.kind, displayName: row.displayName, online, ...row.camera }];
   });
   return { ...rest, cameraSources, cameraPrivacy: gateway.camera?.privacyMode === true };
 }

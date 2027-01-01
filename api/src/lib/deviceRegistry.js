@@ -585,13 +585,8 @@ async function dispatchDeviceCommand(store, {
       if (error) return { ok: false, status: 400, error };
     }
     const targetIds = selectRelayCommandTargets({
-      existing,
-      siblingRelays,
-      action,
-      payload: checked.payload,
-      isOnline,
-      sanitizeDeviceId,
-      sanitizeSafeId,
+      existing, siblingRelays, action, payload: checked.payload,
+      isOnline, sanitizeDeviceId, sanitizeSafeId,
     });
 
     const bindingOwner = action === 'manage_voiceprints' && checked.payload.action === 'bind_owner';

@@ -117,12 +117,16 @@ test('camera pushes bind target-specific limits, permitted heartbeat metadata an
     kind: 'camera', deviceId: 'lens', health: { privacyMode, streaming: true, streamPort: 1234, url },
   } });
   await beat(false);
+  await recordDeviceHeartbeat(store, { hostId: 'other', body: { kind: 'mobile_robot', deviceId: 'rover',
+    hardwareReachable: false, hardwareHealth: { mountedCameraId: 'lens' } } });
   await recordDeviceHeartbeat(store, { hostId: 'other', body: { kind: 'camera', deviceId: 'excluded' } });
   const { command } = await dispatchDeviceCommand(store, { deviceId, action: 'screen_push', payload: tv,
-    accessibleRelayIds: new Set([deviceId, 'lens']) });
+    accessibleRelayIds: new Set([deviceId, 'lens', 'rover']) });
   await beat(true);
   const [pending] = (await heartbeat()).commands;
-  assert.equal(pending.cameraSources.length, 1);
+  assert.equal(pending.cameraSources.length, 2);
+  assert.equal(pending.cameraSources[1].mountedCameraId, 'lens');
+  assert.equal(pending.cameraSources[1].online, false);
   assert.equal(pending.cameraSources[0].deviceId, 'lens');
   assert.equal(pending.cameraSources[0].privacyMode, true);
   assert.doesNotMatch(JSON.stringify(pending), /https:|excluded|streamPort/);
