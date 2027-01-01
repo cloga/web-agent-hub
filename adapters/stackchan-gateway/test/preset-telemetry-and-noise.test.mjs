@@ -12,9 +12,20 @@ import { createE2eTelemetryStore, recordGatewayE2eTurn } from '../src/e2eTelemet
 import {
   isLikelyBackgroundNoiseTranscript,
   resolveTelemetryPresetKey,
+  resolveTurnExecutionOptions,
 } from '../src/speedPresets.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 import { parseBenchArgs, runBenchmark } from '../scripts/bench-speed-presets.mjs';
+
+test('fast billing intents allow tools without leaving readonly mode', () => {
+  const fast = (transcript) => resolveTurnExecutionOptions({ computeBinding: { speedPreset: 'fast' }, transcript });
+  for (const input of ['Azure 上月花了多少钱', '火山引擎的费用', '账单', '花费', '花销', '开销', '成本', '扣费', 'cloud cost', 'BILLING']) {
+    const options = fast(input);
+    assert.equal(options.toolEscaped, true, input);
+    assert.equal(options.executionMode, 'readonly');
+  }
+  assert.equal(fast('costume').toolEscaped, false);
+});
 
 function connectDevice(port, deviceId = 'noise-test-dev') {
   return new Promise((resolve, reject) => {

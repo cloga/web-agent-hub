@@ -1,3 +1,4 @@
+import { buildCloudCostTool } from './cloud-cost.mjs';
 import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
 import { buildScreenImageTool } from './device-screen-image.mjs';
 
@@ -11,6 +12,7 @@ export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
   'device_show_image',
   'smart_home_list',
   'weather_get',
+  'cloud_cost_get',
   'smart_home_control',
   'music_control',
   'tv_play_video',
@@ -549,6 +551,7 @@ export function buildGlobalConnectorTools(bridge, {
   };
 
   return [
+    buildCloudCostTool(bridge, { sessionId: sid, onTool }),
     buildScreenImageTool((deviceId, payload) => dispatchAndWaitConnectorCommand(bridge, {
       sessionId: sid, deviceId, action: 'device_show_image', payload, signal,
       timeoutMs: Math.max(45_000, commandWaitTimeoutMs), pollIntervalMs: commandPollIntervalMs,

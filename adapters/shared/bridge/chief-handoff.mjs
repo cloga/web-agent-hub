@@ -419,7 +419,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
   if (typeof buildGetHostTelemetryTool === 'function') {
     tools.push(buildGetHostTelemetryTool(bridge, { sessionId, onTool }));
   }
-  return tools;
+  return member?.role === 'owner' ? tools : tools.filter((tool) => tool.name !== 'cloud_cost_get');
 }
 
 export function buildReadSessionReferenceTool(bridge, {
