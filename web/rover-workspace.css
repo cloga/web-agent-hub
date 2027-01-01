@@ -1,0 +1,193 @@
+.rover-ws {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  min-width: 0;
+}
+
+.rover-ws-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.rover-ws-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.rover-ws-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rover-ws-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.rover-ws-badge-online {
+  color: var(--online);
+  border-color: var(--online);
+}
+
+.rover-ws-badge-low {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.rover-ws-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+}
+
+.rover-ws-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  min-width: 0;
+}
+
+.rover-ws-metric-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rover-ws-metric-value {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rover-ws-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.rover-ws-dpad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(68px, 88px));
+  grid-template-rows: repeat(3, 52px);
+  gap: 8px;
+  justify-content: center;
+  width: 100%;
+  max-width: 288px;
+}
+
+.rover-ws-pad-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+}
+
+.rover-ws-pad-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.rover-ws-pad-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rover-ws-stop-btn {
+  background: var(--danger);
+  color: #ffffff;
+  border-color: var(--danger);
+}
+
+.rover-ws-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  min-width: 0;
+}
+
+.rover-ws-seg {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rover-ws-chip {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.rover-ws-chip-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.rover-ws-status {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-height: 18px;
+}
+
+.rover-ws-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 420px) {
+  .rover-ws {
+    padding: 12px;
+  }
+  .rover-ws-dpad {
+    grid-template-columns: repeat(3, minmax(64px, 1fr));
+  }
+}

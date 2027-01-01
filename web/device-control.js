@@ -47,6 +47,7 @@
   function getDeviceTypeLabel(kind) {
     if (kind === 'stackchan') return tNav('deviceTypeStackchan', 'StackChan', 'StackChan');
     if (kind === 'camera') return tNav('deviceTypeCamera', '摄像头', 'Camera');
+    if (kind === 'mobile_robot') return tNav('deviceTypeRover', '智能小车', 'Mobile Robot');
     return kind.slice(0, 1).toUpperCase() + kind.slice(1);
   }
 
@@ -124,7 +125,7 @@
             itemRow.append(dot, createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId), createEl('span', 'sidebar-device-meta', metaLabel));
             itemRow.addEventListener('click', (e) => {
               e.stopPropagation(); closeMobileSidebarIfOpen();
-              if (kind === 'camera') { open({ kind, deviceId: device.deviceId }); return; }
+              if (kind === 'camera' || kind === 'mobile_robot') { open({ kind, deviceId: device.deviceId }); return; }
               const boundSid = getBoundSessionId(device);
               if (boundSid && canSelectBoundSession(boundSid)) { openBoundSession(boundSid, device.deviceId); return; }
               open({ kind, deviceId: device.deviceId });
@@ -547,6 +548,9 @@
       }
       const actions = buildQuickActions(); actions.append(makeDeleteBtn());
       card.append(buildConfigSection(device), actions); return card;
+    }
+    if (normalizeKind(device) === 'mobile_robot' && window.RoverWorkspaceUi?.renderRoverCard) {
+      return window.RoverWorkspaceUi.renderRoverCard(device, { embedded: Boolean(opts?.embedded), isBusy, sendCommand, makeDeleteBtn, setFeedback });
     }
 
     const activeTab = getDeviceTab(device.deviceId), tabBar = createEl('div', 'dc-tab-bar');
