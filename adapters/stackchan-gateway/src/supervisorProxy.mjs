@@ -13,7 +13,7 @@ import { AUDIO_CHANNELS, FOCUS_STATES } from './audioFocus.mjs';
 import { isListeningForTurn } from './playbackBargeIn.mjs';
 import { FORWARDABLE_CONTROL_PATHS } from './supervisorDrain.mjs';
 
-const STRIPPED_HEADERS = new Set([PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER]);
+const STRIPPED_HEADERS = new Set([PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER, 'x-stackchan-drain-forward']);
 const UNSAFE_HEADER_RE = /[\r\n\0]/;
 
 function extractProxyErrorCode(err) {
@@ -275,6 +275,16 @@ export function createSupervisorEdgeProxy({
     let parsed;
     try { parsed = new URL(req.url || '/', 'http://localhost'); }
     catch { return activeTarget; }
+    if (req.method === 'GET' && /^\/screen-image\/[a-f0-9]{48}$/.test(parsed.pathname)) {
+      // Frame URLs have no device ID. Use the actual WebSocket peer, never client headers.
+      let onBlue = false;
+      for (const info of deviceConnections.values()) {
+        if (!info.connected || info.connectionId?.remoteAddress !== req.socket.remoteAddress) continue;
+        if (info.port === activeTarget.port) return activeTarget;
+        if (info.port === drainingTarget.port) onBlue = true;
+      }
+      return onBlue || countHardwareOnPort(activeTarget.port) === 0 ? drainingTarget : activeTarget;
+    }
     if (!DRAIN_HARDWARE_HTTP_PATHS.has(parsed.pathname)) return activeTarget;
     const reqDeviceId = String(req.headers['device-id'] || req.headers['x-device-id'] || parsed.searchParams.get('deviceId') || '')
       .replace(/[\x00-\x1f\x7f]/g, '')

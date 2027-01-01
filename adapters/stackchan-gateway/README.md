@@ -212,6 +212,8 @@ Hub `device_show_image` waits for firmware confirmation. Keep the original Markd
 
 Public JPEG/PNG/WebP/GIF inputs are limited to 8 MiB, 10 seconds and three revalidated redirects. Animated images display their first frame. Local control and stdio can read attachments only from the active Hub-authorized session. Each single-use device-bound download contains a 12-byte `SCIM` header (little-endian uint16 version 1, width 320, height 240, flags 0) and exactly 153600 bytes of little-endian RGB565 pixels.
 
+During a rolling update, the gateway holding the device WebSocket handles the image command and serves the one-use frame. Only internal forwarding retains the Hub-authorized attachment session. The edge proxy routes frame reads by device peer; an older supervisor must load the updated proxy on its next normal restart, not just update its child bundle.
+
 ### Home Assistant TV volume
 
 `smart_home_list` and `smart_home_control` preserve Home Assistant entity IDs up to 255 characters, including long Xiaomi Home `button` IDs. The same bound applies to `tv_play_video` and TV music entity selectors and receipts.

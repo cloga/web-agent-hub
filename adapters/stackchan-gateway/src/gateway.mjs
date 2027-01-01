@@ -367,6 +367,19 @@ export function createStackChanGateway(options = {}) {
     selectTargetDevices, callDeviceMcp: hardwareCtrl.callDeviceMcp, lanUrl, externalPort,
     fetchAttachment: hubClient.fetchScreenAttachment,
   });
+  async function showImage({ __drainForwarded, ...payload } = {}) {
+    if (!__drainForwarded && !selectTargetDevices(payload.deviceId).length) {
+      try {
+        const result = await forwardDeviceControl('/control/show-image', payload.deviceId, payload);
+        if (result?.ok === false && !result.code) return { ok: false, code: 'IMAGE_DEVICE_FAILED' };
+        if (result) return result;
+      } catch (err) {
+        return { ok: false, code: err?.statusCode === 503 ? 'IMAGE_DEVICE_OFFLINE' : 'IMAGE_DEVICE_FAILED' };
+      }
+    }
+    return screenImage.showImage(payload);
+  }
+
   const handleHttpRequest = createGatewayHttpHandler({
     screenImage,
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
@@ -471,7 +484,7 @@ export function createStackChanGateway(options = {}) {
     musicControl, getMusicStatus: musicOutput.getStatus, stageShow, stageControl, getStageState: stage.getState,
     smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
     weatherGet: weatherLocation.weatherGet,
-    showImage: screenImage.showImage,
+    showImage,
     tvPlayVideo: tvVideoRouter.playVideo,
     tvCaptureScreen: tvScreenRemote.captureScreen,
     tvRemoteControl: tvScreenRemote.remoteControl,
