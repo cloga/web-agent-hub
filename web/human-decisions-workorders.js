@@ -273,6 +273,9 @@
   function humanizeBriefText(raw) {
     const text = String(raw || '').trim();
     if (!text) return '';
+    if (/EXECUTION_MODE_ESCALATION_BLOCKED|LEAD_TRIAGE_HANDBACK_SCOPE_DENIED/i.test(text)) {
+      return '原任务以只读模式派发，无法执行宿主机本机命令；安全门禁不允许在原单上自动提权。如需继续，请关闭后以「允许执行」模式新开单；不再需要直接关闭即可。';
+    }
     if (/hub_unified_premerge|pr_ready/i.test(text) && /(?:禁止修改|运维|宿主机|Host\s+Ops|只读)/i.test(text)) {
       return '该运维/只读任务无需修改代码或提 PR，但旧工单误套用了代码 PR 验收门禁，直接关闭即可。';
     }
@@ -286,6 +289,7 @@
     const isNonCode = tags.some((t) => /^(?:Host Ops|Readonly Audit)$/i.test(String(t || '')))
       || /^\[(?:Host Ops|Readonly Audit)\]/i.test(String(decision.title || ''));
     const reason = `${decision.decisionBrief?.whyNeedYou || ''} ${(decision.evidenceLines || []).join(' ')}`;
+    if (/EXECUTION_MODE_ESCALATION_BLOCKED/i.test(reason)) return true;
     return isNonCode && /hub_unified_premerge|pr_ready|未被持久化|未落盘|内存缓冲|物理.{0,8}(?:离线|不可达)|证据缺口/i.test(reason);
   }
 
@@ -455,7 +459,7 @@
       if (target.canRework && !draft?.open) {
         actions.appendChild(ctx.createBtn({
           text: '写意见调整',
-          className: target.canApprove ? 'hd-btn' : 'hd-btn hd-btn-primary',
+          className: (target.canApprove || preferClose) ? 'hd-btn' : 'hd-btn hd-btn-primary',
           disabled: isSubmitting,
           attrs: { 'data-action': 'wo-write-direction' },
           onClick: () => {
