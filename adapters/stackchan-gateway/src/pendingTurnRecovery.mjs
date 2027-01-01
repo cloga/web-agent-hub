@@ -23,17 +23,22 @@ export function resolvePendingTurnOptions(options = {}, env = process.env) {
   };
 }
 
-export function isPendingRecall(text) {
+function isPendingRecall(text) {
   return /^(?:stack\s*chan[，,\s]*)?请?(?:你?刚才(?:说了?什么|怎么没回|那个)|(?:继续|接着)说|还没说完|please continue|continue speaking)[呢吗呀吧？?。！!\s]*$/iu.test(text);
+}
+
+export function isPendingRecallAlias(text, cmd, musicActive) {
+  return isPendingRecall(text) && (cmd.command === 'repeat_last'
+    || (cmd.command === 'media' && cmd.action === 'resume' && !musicActive));
 }
 
 function explicitRequest(text) {
   return isExplicitWakeOrDirectCall(text) || /^(?:新问题|换个问题|new (?:topic|request)\b)/iu.test(text);
 }
 
-function relatedFollowUp(pending, { transcript = '', speakerMatched, speakerName = '' }) {
+function relatedFollowUp(pending, { transcript = '', speakerMatched, speakerName = '', multiSpeaker }) {
   if (!transcript || transcript.length > 40 || explicitRequest(transcript)) return false;
-  if (!speakerMatched || !pending.speakerMatched || speakerName !== pending.speakerName) return false;
+  if (multiSpeaker || !speakerName || !speakerMatched || !pending.speakerMatched || speakerName !== pending.speakerName) return false;
   return /^(?:那.{1,12}呢|还有|以及|再加上|也包括|补充|关于刚才|and\b|also\b|what about\b|including\b)/iu.test(transcript)
     || /[，,、：:]$/u.test(pending.transcript);
 }
@@ -136,7 +141,8 @@ export function createPendingTurnRecovery(options = {}) {
   }
 
   function savePending(input) {
-    const { deviceId, sessionId, turnId = '', speakerName = '', speakerMatched = false, spokenChunks = [] } = input;
+    const { deviceId, sessionId, turnId = '', speakerName = '', spokenChunks = [] } = input;
+    const speakerMatched = input.speakerMatched === true && !input.multiSpeaker;
     const abortReason = DISCONNECTS.has(input.abortReason) ? 'device_disconnected' : input.abortReason;
     const transcript = clipped(input.transcript, 1200);
     if (!enabled || closed || !deviceId || !sessionId || !transcript || input.completed || input.recoveryAttempts >= 1

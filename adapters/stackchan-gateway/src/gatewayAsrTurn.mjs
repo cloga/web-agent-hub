@@ -4,7 +4,7 @@ import { resolveAutoRestFallbackProvider } from './streamingAsr.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, toStreamError, isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
-import { isPendingRecall } from './pendingTurnRecovery.mjs';
+import { isPendingRecallAlias } from './pendingTurnRecovery.mjs';
 import { isContinuousListen, deferPlaybackListening, getBargeInCapture } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { buildVoiceprintAttestation, createAsrDecisionTrace, createUtteranceAudioPrep, hasEnrolledSpeakerProfiles, prepareTurnVoiceprint, recordSpeakerDiagnostics, reportTurnError, recordAgentTurnTelemetry } from './asrTurnDiagnostics.mjs';
@@ -22,12 +22,7 @@ import { getPendingBirthdayBlow, clearBirthdayMode } from './birthdayMode.mjs';
 import { getPendingPlaceChoice, clearPendingPlaceChoice } from './placeScenery.mjs';
 import { getRiddlePromptHint } from './stumpedReaction.mjs';
 import { evaluatePreemptingCommandGate, finishRejectedCommand, isPreemptingCommand } from './preemptingCommandGate.mjs';
-import {
-  parseLayer1VoiceCommand,
-  executeLayer1VoiceCommand,
-  dispatchTurnWithPhaseFollow,
-  maybeAutoRolloverAfterTurn,
-} from './voiceCommands.mjs';
+import { parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow, maybeAutoRolloverAfterTurn } from './voiceCommands.mjs';
 
 const FULL_VOICE_PROMPT_EVERY_N_TURNS = 20;
 const MAX_TRACKED_PROMPT_SESSIONS = 64;
@@ -558,7 +553,7 @@ export function createGatewayAsrTurnHandler({
         return;
       }
 
-      const recall = pending && layer1Cmd.command === 'media' && layer1Cmd.action === 'resume' && isPendingRecall(transcript) && !isMusicActive(musicOutput, audioFocus);
+      const recall = pending && isPendingRecallAlias(transcript, layer1Cmd, isMusicActive(musicOutput, audioFocus));
       if (layer1Cmd.matched && !recall) {
         if (pending) pendingRecovery = recovery.resolveIncomingAgainstPending({ deviceId: device.id,
           sessionId: sessionRouter.getActiveSession()?.sessionId, command: layer1Cmd.command || layer1Cmd.type, transcript }).trace;
@@ -612,9 +607,11 @@ export function createGatewayAsrTurnHandler({
       clearPendingFoodChoice(device);
       clearPendingPlaceChoice(device);
       clearBirthdayMode(device);
+      const pendingSpeaker = { speakerName: speakerMatch?.speakerName, speakerMatched: speakerMatch?.matched && !speakerMatch.sticky,
+        multiSpeaker: hasEarlierAudio || speakerMatch?.multiSpeaker || sttResult?.speakerCount > 1 };
       if (pending) {
         const incoming = recovery.resolveIncomingAgainstPending({ deviceId: device.id, sessionId: sessionRouter.getActiveSession()?.sessionId,
-          transcript, speakerName: speakerMatch?.speakerName || '', speakerMatched: speakerMatch?.matched, awaitAgent: true });
+          transcript, ...pendingSpeaker, awaitAgent: true });
         pendingRecovery = incoming.trace;
         if (incoming.pending) attempt = incoming;
       }
@@ -622,6 +619,7 @@ export function createGatewayAsrTurnHandler({
         const p = attempt.pending;
         currentTurnSessionId = p.sessionId;
         transcript = resolvedTranscript = attempt.transcript || p.transcript;
+        hasEarlierAudio = true;
         speakerMatch = { matched: p.speakerMatched, speakerName: p.speakerName };
         sttResult = null;
         if (attempt.action !== 'merge' && p.remainingReplyText) {
@@ -639,9 +637,10 @@ export function createGatewayAsrTurnHandler({
       const gatedSessionId = recovery?.enabled && sessionRouter.getActiveSession()?.sessionId;
       capturePending = () => {
         pendingRecovery = recovery.savePending({ deviceId: device.id, sessionId: currentTurnSessionId || gatedSessionId,
-          turnId: currentTurnId, transcript, gatesPassed: true, speakerName: speakerMatch?.speakerName, speakerMatched: speakerMatch?.matched,
+          turnId: currentTurnId, transcript, gatesPassed: true, ...pendingSpeaker, completed: agentTrace.completed,
           abortReason: abortController.signal.reason?.code, spokenChunks: agentTrace.spokenChunks,
           replyText: agentTrace.replyReady || agentTrace.spokenChunks.length ? agentTrace.reply : '' });
+        if (pendingRecovery) logTrace('aborted', pendingRecovery.reason);
       };
       if (!attempt && recovery?.enabled) abortController.signal.addEventListener('abort', capturePending, { once: true });
       if (probeBeforeDispatch && (!await livenessProbePromise || abortController.signal.aborted || device.conn.readyState !== 'open')) {

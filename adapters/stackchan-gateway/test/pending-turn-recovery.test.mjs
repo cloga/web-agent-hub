@@ -61,6 +61,7 @@ test('follow-ups require related text and consistent speakers; commands and new 
   assert.equal(resolve({ transcript: 'and SAMPLE_DETAIL' }).action, 'merge');
   assert.notEqual(resolve({ transcript: 'and SAMPLE_DETAIL', speakerName: 'profile-2' }).action, 'merge');
   assert.notEqual(resolve({ transcript: 'and SAMPLE_DETAIL', speakerMatched: false }).action, 'merge');
+  assert.notEqual(resolve({ transcript: 'and SAMPLE_DETAIL', multiSpeaker: true }).action, 'merge');
   assert.equal(resolve({ transcript: 'UNRELATED_REQUEST' }).trace.reason, 'pending_superseded_new_topic');
   for (const command of ['quiet_lock', 'passive', 'stop_speaking', 'new_phase']) {
     assert.equal(resolve({ command }).trace.reason, 'pending_superseded_command');
@@ -80,7 +81,7 @@ function fixture(t, options = {}) {
     onResume: (dev, attempt) => handle(dev, {}, attempt),
   });
   const handle = createGatewayAsrTurnHandler({
-    sessionRouter, turnTrace, listenMode, pendingTurnRecovery: recovery, voicePromptHint: false,
+    sessionRouter, turnTrace, listenMode, pendingTurnRecovery: recovery, voicePromptHint: options.voicePromptHint ?? false,
     downlinkPacing: false, logger: {}, telemetry: { turns: 0 }, lastDiagnostics: {},
     hardwareCtrl: { setFeedbackState() {}, stopPulse() {}, getVolume: () => 50 },
     stage: { updateSubtitle() {} }, werewolf: { isActive: () => false },
@@ -94,15 +95,17 @@ function fixture(t, options = {}) {
     startContinuationWatch(dev, opts) { return (dev.watch = { ...opts, active: true }); },
     stopContinuationWatch(dev) { dev.watch = null; },
     resolveTargetSession: () => state.resolve?.promise ?? Promise.resolve({ ok: true, sessionId: state.sessionId }),
-    speakToDevice: async (_dev, text) => { speech.push(text); },
+    speakToDevice: async (_dev, text) => { speech.push(text); await state.pauseSpeech?.promise; },
     hubClient: {
-      sendTurn(_sid, { prompt }) {
+      sendTurn(_sid, { prompt, voiceprintAttestation }) {
+        state.attestation = voiceprintAttestation;
         prompts.push(prompt);
         if (state.archived) throw Object.assign(new Error(), { code: 'DIRECT_PHASE_ARCHIVED', data: { nextSessionId: 'other' } });
         return { turnId: `turn-${prompts.length}` };
       },
       subscribeTurnDeltas(_sid, _tid, { onDelta }) { state.delta = onDelta; },
       waitForTurnReply(_sid, _tid, { signal }) {
+        if (state.timeout) return { status: 'timeout' };
         if (state.reply) return { status: 'completed', content: state.reply };
         return new Promise((resolve) => signal.addEventListener('abort', () => resolve({ status: 'aborted' }), { once: true }));
       },
@@ -143,6 +146,7 @@ for (const phase of ['pre-dispatch', 'wait']) {
     const turn = f.asr(original, { matched: true, speakerName: 'profile-1' });
     await settle();
     f.disconnect();
+    assert.equal(f.events()[0].action, 'created');
     f.reconnect(); // Must capture synchronously, not when the old promise settles.
     f.state.resolve?.resolve({ ok: true, sessionId: seed.sessionId });
     await turn;
@@ -171,6 +175,44 @@ test('streaming abort excludes delivered sentences and does not issue a second H
   assert.deepEqual(f.speech, ['NEXT.']);
   assert.deepEqual(f.prompts, [original]);
   assert.deepEqual(f.events()[0], { action: 'created', reason: 'device_disconnected', ageMs: 0, hadPartialReply: true });
+});
+
+test('a repeat-last alias recalls only the pending remainder, not the older completed reply', async (t) => {
+  const f = fixture(t);
+  f.device.lastAssistantReply = 'OLDER.';
+  f.recovery.savePending({ ...seed, replyText: 'FIRST. SECOND.', spokenChunks: ['FIRST.'] });
+  f.reconnect();
+  await f.asr('你刚才说什么', { matched: true, speakerName: seed.speakerName });
+  await f.tick();
+  assert.deepEqual(f.prompts, []);
+  assert.deepEqual(f.speech, ['SECOND.']);
+  assert.equal(f.events()[0].action, 'resumed_recall');
+});
+
+test('replayed text cannot borrow a current voiceprint or claim a fresh speaker identification', async (t) => {
+  const f = fixture(t, { voicePromptHint: true });
+  f.recovery.savePending(seed);
+  f.state.reply = 'RESULT';
+  await f.asr('继续说', { matched: true, speakerName: seed.speakerName, evidence: { profileId: 'profile-1' }, segments: [] });
+  assert.match(f.prompts[0], /SAMPLE_REQUEST/);
+  assert.doesNotMatch(f.prompts[0], /profile-1/);
+  assert.equal(f.state.attestation, null);
+});
+
+test('disconnect while announcing a timeout cannot re-dispatch an already settled request', async (t) => {
+  const f = fixture(t);
+  f.state.timeout = true;
+  f.state.pauseSpeech = Promise.withResolvers();
+  const turn = f.say(original);
+  await settle();
+  assert.equal(f.speech.length, 1);
+  f.disconnect();
+  f.state.pauseSpeech.resolve();
+  await turn;
+  f.reconnect();
+  await f.tick();
+  assert.deepEqual(f.prompts, [original]);
+  assert.deepEqual(f.events(), []);
 });
 
 test('WebSocket hello resumes only the unspoken fallback TTS chunk while old synthesis is stalled', { timeout: 8000 }, async (t) => {

@@ -742,6 +742,7 @@ export async function runStreamingTurnReply({
     return { reply, completed: false, metrics: noSpeechMetrics };
   }
   if (reply.status !== 'completed' || !reply.content) {
+    if (agentTrace) agentTrace.completed = true;
     await streamingSpeaker.abort();
     const alreadySpoke = streamingSpeaker.hasSentReplyAudio();
     const handedOff = reply.status === 'timeout' && !signal?.aborted && !alreadySpoke && typeof onBackgroundTimeout === 'function'
@@ -758,16 +759,12 @@ export async function runStreamingTurnReply({
         }
       }
     }
-    return {
-      reply,
-      completed: false,
-      ...(handedOff ? { backgrounded: true } : {}),
-      metrics: noSpeechMetrics,
-    };
+    return { reply, completed: false, ...(handedOff ? { backgrounded: true } : {}), metrics: noSpeechMetrics };
   }
   const { text, stumped } = analyzeStumpedReply(reply.content);
   const directive = parseAgentReplyDirective(text);
   if (directive.silent) {
+    if (agentTrace) agentTrace.completed = true;
     await streamingSpeaker.abort();
     return {
       reply, completed: true, silent: true, enterPassive: directive.enterPassive, silentReason: directive.silentReason || '', spokenText: '',
@@ -781,7 +778,7 @@ export async function runStreamingTurnReply({
   const speakResult = await streamingSpeaker.finish(reply.content, {
     stumped,
     fallbackSpeak: () => stumped
-      ? speakStumpedReply(device, effectiveReplyText, { signal, hardwareCtrl, speakToDevice, logger, ...voice })
+      ? speakStumpedReply(device, effectiveReplyText, { signal, hardwareCtrl, speakToDevice, logger, agentTrace, ...voice })
       : speakToDevice(device, effectiveReplyText, { emotion: 'happy', ...voice, signal, agentTrace }),
   });
   return {
