@@ -10,7 +10,7 @@ import { isToolAllowedUnderLocalEditPolicy, isPermissionAllowedUnderLocalEditPol
 
 test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and allowed in readonly policy', () => {
   assert.deepEqual([...GLOBAL_CONNECTOR_TOOL_NAMES], [
-    'device_show_image', 'smart_home_list', 'weather_get', 'cloud_cost_get', 'smart_home_control', 'music_control', 'tv_play_video', 'tv_capture_screen', 'tv_remote_control',
+    'device_show_image', 'screen_push', 'smart_home_list', 'weather_get', 'cloud_cost_get', 'smart_home_control', 'music_control', 'tv_play_video', 'tv_capture_screen', 'tv_remote_control',
   ]);
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) {
     assert.ok(DEVICE_SENSORY_TOOL_NAMES.includes(name));
@@ -19,6 +19,35 @@ test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and all
   const sensoryTools = buildDeviceSensoryTools({ _hubApiRequest: async () => ({ ok: true, data: { ok: true } }) }, { sessionId: 's_1' });
   const names = new Set(sensoryTools.map((t) => t.name));
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) assert.ok(names.has(name));
+});
+
+test('readonly screen_push requires an advertised command, an explicit target and matching evidence', async () => {
+  const name = 'screen_push';
+  assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName: name, registeredHubTool: true }, 'readonly'), true);
+  const supportedCommands = [];
+  const deviceId = crypto.randomUUID();
+  const posts = [];
+  let receipt = { ok: true };
+  const bridge = { async _hubApiRequest(method, path, body) {
+    if (path.startsWith('/api/devices?')) return { ok: true, data: { ok: true, devices: [{ deviceId, supportedCommands }] } };
+    if (method === 'POST') {
+      posts.push(body);
+      return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd' } } };
+    }
+    return { ok: true, data: { ok: true, status: 'completed', result: receipt } };
+  } };
+  const tool = buildGlobalConnectorTools(bridge, { sessionId: 'current' }).find((item) => item.name === name);
+  const args = { target: 'tv', kind: 'card', title: 'Summary' };
+  assert.equal((await tool.execute({ clear: true })).code, 'SCREEN_INVALID_PARAMS');
+  assert.equal((await tool.execute(args)).code, 'GATEWAY_COMMAND_UNSUPPORTED');
+  assert.equal(posts.length, 0);
+  supportedCommands.push(name);
+  assert.equal((await tool.execute(args)).displayed, false);
+  receipt = { ok: true, target: 'stage', route: 'stage', displayed: true, cleared: false, durationSec: 60, code: 'OK' };
+  assert.equal((await tool.execute(args)).ok, false);
+  Object.assign(receipt, { target: 'tv', route: 'dlna' });
+  assert.equal((await tool.execute({ ...args, deviceId })).displayed, true);
+  assert.deepEqual(posts.at(-1), { sessionId: 'current', action: name, payload: args });
 });
 
 test('screen tool checks the gateway and waits for positive firmware evidence, not merely dispatch', async () => {

@@ -56,7 +56,7 @@ async function sessionHasImage(store, sessionId, url, memberId) {
 function screenGrants(record, now, command, limit) {
   const grants = (Array.isArray(record?.screenImageGrants) ? record.screenImageGrants : [])
     .filter((grant) => Number.isFinite(grant?.until) && grant.until > now);
-  if (command?.action === 'device_show_image' && command.payload.sessionId) {
+  if (['device_show_image', 'screen_push'].includes(command?.action) && command.payload.sessionId) {
     const { sessionId, url } = command.payload;
     grants.push({ memberId: command.requestedBy, sessionId, url, until: now + 120_000 });
   }
@@ -70,4 +70,5 @@ async function hasScreenGrant(store, hostId, sessionId, memberId, url) {
       && grant.memberId === memberId && Number.isFinite(grant.until) && grant.until > Date.now()));
 }
 
-module.exports = { screenPayload, screenResult, sessionHasImage, screenGrants, hasScreenGrant };
+module.exports = { screenPayload, screenResult, sessionHasImage, screenGrants, hasScreenGrant,
+  isScreenImageFailure: (code) => failures.has(code) };

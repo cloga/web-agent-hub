@@ -75,7 +75,7 @@ async function readImage(res, signal) {
   }
 }
 
-function codec(data) {
+export function codec(data) {
   if (data.subarray(0, 3).toString('hex') === 'ffd8ff') return 'mjpeg';
   if (data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') return 'png';
   if (/^GIF8[79]a$/.test(data.toString('latin1', 0, 6))) return 'gif';
@@ -136,27 +136,32 @@ export function encodeFrame(rgba) {
   return frame;
 }
 
-export async function convertImage(data, run = execFile) {
-  const input = codec(data);
-  const rgba = await new Promise((resolve, reject) => {
+export function runImageProcess(data, output, { run = execFile, maxBuffer, cwd, canvas } = {}) {
+  const input = canvas ? ['-f', 'lavfi', '-i', canvas] : ['-f', 'image2pipe', '-c:v', codec(data), '-i', 'pipe:0'];
+  return new Promise((resolve, reject) => {
     const child = run('ffmpeg', [
       '-nostdin', '-v', 'error', '-xerror', '-max_alloc', '134217728', '-protocol_whitelist', 'pipe',
-      '-threads', '1', '-max_pixels', '25000000', '-f', 'image2pipe', '-c:v', input, '-i', 'pipe:0',
-      '-frames:v', '1', '-filter_threads', '1', '-vf',
-      'scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2:black',
-      '-pix_fmt', 'rgba', '-f', 'rawvideo', 'pipe:1',
-    ], { encoding: 'buffer', timeout: 8000, killSignal: 'SIGKILL', maxBuffer: PIXELS * 4, windowsHide: true },
+      '-threads', '1', '-max_pixels', '25000000', ...input,
+      '-frames:v', '1', '-filter_threads', '1', ...output, 'pipe:1',
+    ], { cwd, encoding: 'buffer', timeout: 8000, killSignal: 'SIGKILL', maxBuffer, windowsHide: true },
     (err, stdout) => err ? reject(err) : resolve(stdout));
     // With -frames:v 1 a decoder can finish before consuming the remaining animation.
-    // Only the exit callback and the exact RGBA length can establish success.
-    child.stdin.on('error', (err) => { if (err.code !== 'EPIPE') reject(err); });
+    // Windows reports EOF instead of EPIPE. Still require a clean exit and validate the output.
+    child.stdin.on('error', (err) => { if (err.code !== 'EPIPE' && err.code !== 'EOF') reject(err); });
     child.stdin.end(data);
   }).catch(() => fail('IMAGE_TRANSCODE_FAILED'));
+}
+
+export async function convertImage(data, run = execFile) {
+  const rgba = await runImageProcess(data, [
+    '-vf', 'scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2:black',
+    '-pix_fmt', 'rgba', '-f', 'rawvideo',
+  ], { run, maxBuffer: PIXELS * 4 });
   return encodeFrame(rgba);
 }
 
 const peer = (req) => resolveClientRemoteAddress(req).replace(/^::ffff:/, '');
-const lanIp = (ip) => isIP(ip) === 4 && !ip.startsWith('127.') && isPrivateOrLoopbackAddress(ip);
+export const lanIp = (ip) => isIP(ip) === 4 && !ip.startsWith('127.') && isPrivateOrLoopbackAddress(ip);
 
 function frameOrigin(req, lanUrl, externalPort) {
   if (!isDirectPrivateLanRequest(req) || !lanIp(peer(req))) fail('IMAGE_LAN_REQUIRED');
@@ -210,10 +215,10 @@ export function createFrameStore(now = Date.now) {
 export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, externalPort, fetchAttachment, load = loadImage, convert = convertImage }) {
   const frames = createFrameStore();
   const busy = new Set();
-  async function showImage({ url, deviceId, durationSec = 15, clear = false, sessionId, ...extra } = {}) {
+  async function showImage({ url, deviceId, durationSec = 15, clear = false, sessionId, ...extra } = {}, render) {
     if (Object.keys(extra).length || (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim()))
       || typeof clear !== 'boolean' || !Number.isInteger(durationSec) || durationSec < 3 || durationSec > 120
-      || (!clear && typeof url !== 'string') || (clear && url !== undefined)) return { ok: false, code: 'IMAGE_INVALID_PARAMS' };
+      || (!clear && !render && typeof url !== 'string') || (clear && url !== undefined)) return { ok: false, code: 'IMAGE_INVALID_PARAMS' };
     const targets = selectTargetDevices(deviceId);
     if (targets.length > 1) return { ok: false, code: 'IMAGE_INVALID_PARAMS', error: 'Specify one deviceId.' };
     const [device] = targets;
@@ -228,7 +233,7 @@ export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, 
       if (!clear) {
         const req = device.conn?.req;
         const origin = frameOrigin(req, lanUrl, externalPort);
-        const data = await load(url, sessionId, { fetchAttachment });
+        const data = render ? await render() : await load(url, sessionId, { fetchAttachment });
         const frame = await convert(data);
         id = frames.put(frame, peer(req));
         args.url = `${origin}/screen-image/${id}`;

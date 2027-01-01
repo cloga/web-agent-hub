@@ -190,6 +190,11 @@ function sanitizeHomeworkState(raw) {
 
 export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
   const clients = new Set();
+  let preview;
+  function revokePreview() {
+    clearTimeout(preview?.timer);
+    preview = undefined;
+  }
   const resolvedMediaDir = mediaDir ? path.resolve(String(mediaDir)) : '';
 
   const state = {
@@ -256,10 +261,20 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     }
   }
 
-  function show({ kind, url = '', title = '', text = '', autoplay = true, muted = false } = {}) {
+  function show({ kind, url = '', title = '', text = '', autoplay = true, muted = false } = {}, temporary) {
     if (!STAGE_KINDS.includes(kind)) return { ok: false, error: `Unsupported stage kind: ${String(kind)}` };
     if ((kind === 'video' || kind === 'image') && !isSafeStageMediaUrl(url)) {
       return { ok: false, error: 'Unsafe or invalid stage media URL' };
+    }
+    revokePreview();
+    if (temporary) {
+      preview = temporary;
+      preview.timer = setTimeout(() => {
+        if (preview !== temporary) return;
+        if (state.kind === kind && state.url === url) control({ action: 'clear' });
+        else revokePreview();
+      }, temporary.durationSec * 1000);
+      preview.timer.unref();
     }
     Object.assign(state, {
       kind, url: String(url || '').trim(), title: String(title || ''), text: String(text || ''),
@@ -273,6 +288,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
   function control({ action } = {}) {
     if (!STAGE_CONTROLS.includes(action)) return { ok: false, error: `Unsupported stage control: ${String(action)}` };
     if (action === 'camera_on') {
+      revokePreview();
       Object.assign(state, { kind: 'camera', url: '/stage/camera.mjpeg', title: '小机器人实时画面', text: '', paused: false, updatedAt: now() });
       const snapshot = getState();
       broadcast({ type: 'stage.state', state: snapshot });
@@ -287,6 +303,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
       return { ok: true, action, state: snapshot };
     }
     if (action === 'clear') {
+      revokePreview();
       Object.assign(state, { kind: 'idle', url: '', title: '', text: '', paused: false, updatedAt: now() });
       const snapshot = getState();
       broadcast({ type: 'stage.state', state: snapshot });
@@ -373,6 +390,11 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
   }
 
   function serveMediaFile(filename, req, res) {
+    if (preview?.data && filename === preview.filename && state.kind === 'image' && state.url === STAGE_MEDIA_PREFIX + filename) {
+      res.writeHead(200, { 'Content-Type': preview.mime, 'Content-Length': preview.data.length,
+        'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' });
+      return res.end(req.method === 'HEAD' ? undefined : preview.data);
+    }
     if (!resolvedMediaDir) return sendError(res, 404, 'Stage media directory is not configured');
     if (!isSafeFilename(filename)) return sendError(res, 400, 'Invalid media filename');
     const contentType = MEDIA_MIME_TYPES[path.extname(filename).toLowerCase()];
@@ -480,6 +502,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
   }
 
   function close() {
+    revokePreview();
     for (const conn of Array.from(clients)) {
       try { conn?.close?.(1001, 'Stage shutting down'); } catch { /* ignore */ }
     }

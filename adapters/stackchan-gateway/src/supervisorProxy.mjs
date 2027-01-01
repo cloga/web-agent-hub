@@ -88,6 +88,7 @@ export function computeGatewayActivity({
   musicActive = false,
   visionWatchActive = false,
   gameCompanionActive = false,
+  screenActive = false,
   nowMs = Date.now(),
 } = {}) {
   let activeTurns = 0;
@@ -131,6 +132,7 @@ export function computeGatewayActivity({
   if (music) reasons.push('music');
   if (visionWatchActive) reasons.push('vision_watch');
   if (gameCompanionActive) reasons.push('game_companion');
+  if (screenActive) reasons.push('screen_push');
   return {
     busy: reasons.length > 0,
     reasons,
@@ -401,13 +403,21 @@ export function createSupervisorEdgeProxy({
       }
     };
 
-    const proxyReq = http.request({
-      host: httpBackend.host,
-      port: httpBackend.port,
-      method: req.method,
-      path: req.url,
-      headers,
-    }, (proxyRes) => {
+    // DLNA fetches can straddle a cutover. Only retry a bodyless frame read on a miss.
+    const previous = ['GET', 'HEAD'].includes(req.method) && /^\/tv-screen-image\/[a-f0-9]{48}\.jpg$/.test(req.url)
+      && !headers['content-length'] && !headers['transfer-encoding'] ? drainingTarget : null;
+    function forward(backend) {
+      return http.request({ host: backend.host, port: backend.port, method: req.method, path: req.url, headers },
+        (response) => onResponse(response, backend)).on('error', onError);
+    }
+    let proxyReq = forward(httpBackend);
+    function onResponse(proxyRes, backend) {
+      if (proxyRes.statusCode === 404 && previous && previous.port === drainingTarget?.port && previous.port !== backend.port && !finished) {
+        proxyRes.resume();
+        proxyReq = forward(previous);
+        proxyReq.end();
+        return;
+      }
       if (!res.headersSent) {
         res.writeHead(proxyRes.statusCode || 502, proxyRes.statusMessage, proxyRes.headers);
       }
@@ -416,9 +426,9 @@ export function createSupervisorEdgeProxy({
         try { res.destroy(); } catch { /* ignore */ }
       });
       proxyRes.pipe(res);
-    });
+    }
 
-    proxyReq.on('error', (err) => {
+    function onError(err) {
       markDone();
       if (!res.headersSent) {
         res.writeHead(502, {
@@ -430,7 +440,7 @@ export function createSupervisorEdgeProxy({
       } else {
         try { res.destroy(); } catch { /* ignore */ }
       }
-    });
+    }
 
     res.on('finish', markDone);
     res.on('close', () => {

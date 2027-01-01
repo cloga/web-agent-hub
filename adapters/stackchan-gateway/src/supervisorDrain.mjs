@@ -145,10 +145,12 @@ export function buildRollingUpdatePayload(edgeProxy, retirement) {
   const drainingHwCount = drainingPort > 0
     ? (stats.hardwareTunnelPorts || []).filter((p) => p === drainingPort).length
     : 0;
-  const drainingBackend = drainingPort > 0 && drainingHwCount > 0
+  // Keep HTTP frame reads routable even if the retiring child owns no hardware sockets.
+  const retiring = drainingPort > 0
     ? { host: '127.0.0.1', port: drainingPort }
     : null;
-  edgeProxy.setDrainingTarget?.(drainingBackend);
+  const drainingBackend = drainingHwCount > 0 ? retiring : null;
+  edgeProxy.setDrainingTarget?.(retiring);
   return {
     cutovers: stats.cutovers,
     lastCutoverAt: stats.lastCutoverAt,

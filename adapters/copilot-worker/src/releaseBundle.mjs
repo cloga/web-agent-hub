@@ -51,6 +51,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/bridge/device-photo.mjs',
   'adapters/shared/bridge/phone-tools.mjs',
   'adapters/shared/bridge/device-screen-image.mjs',
+  'adapters/shared/bridge/device-screen-push.mjs',
   'adapters/shared/bridge/tool-attachments.mjs',
   'adapters/shared/bridge/host-action.mjs',
   'adapters/shared/bridge/host-action-runner.mjs',
