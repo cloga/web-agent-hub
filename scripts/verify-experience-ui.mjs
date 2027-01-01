@@ -1,6 +1,45 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+async function verifyRover(evaluate, viewport) {
+  await evaluate(readFileSync(new URL('../web/rover-workspace.js', import.meta.url), 'utf8'));
+  const state = await evaluate(`(async () => {
+    const commandId = 'cmd_0123456789abcdef';
+    let submitted, lookup;
+    const card = RoverWorkspaceUi.renderRoverCard({ deviceId: 'fixture', online: true }, {
+      sendCommand: async (_, action, payload) => {
+        submitted = { action, payload };
+        return { ok: true, commandId, deviceOnline: true };
+      },
+    });
+    const original = window.fetch;
+    try {
+      window.fetch = async url => {
+        lookup = url;
+        return Response.json({ status: 'completed', result: { commandId, action: 'set_led', ok: true, data: { io4: 255, io5: 255 } } });
+      };
+      document.body.appendChild(card);
+      const lamp = card.querySelector('[data-rover-action="toggle-led"]');
+      lamp.click();
+      await Promise.resolve();
+      const pending = lamp.textContent;
+      for (let i = 0; i < 50 && lamp.disabled; i++) await new Promise(r => setTimeout(r, 20));
+      return { pending, label: lamp.textContent, submitted, lookup,
+        status: card.querySelector('.rover-ws-status').textContent,
+        fits: card.scrollWidth <= card.clientWidth && card.clientWidth > 0 && card.clientWidth <= innerWidth };
+    } finally {
+      window.fetch = original;
+      card.remove();
+    }
+  })()`);
+  assert.deepEqual(state.submitted, { action: 'set_led', payload: { brightness: 255 } });
+  assert.equal(state.lookup, '/api/devices/fixture/commands/cmd_0123456789abcdef');
+  assert.deepEqual([state.pending, state.label, state.fits], ['打开车灯', '关闭车灯', true], `${viewport}px rover receipt`);
+  assert.match(state.status, /IO4=255 IO5=255.*12V/);
+}
 
 export async function verifyExperienceUi(evaluate, viewport) {
+  await verifyRover(evaluate, viewport);
   const results = await evaluate(`(async () => {
     const check = (condition, message) => { if (!condition) throw new Error(message); };
     const { state, renderHostUpdateBanner, handleHubEvent, renderMessages, upsertSessionStream,

@@ -1,6 +1,7 @@
 'use strict';
 
 const { isIPv6 } = require('node:net');
+const { createHash } = require('node:crypto');
 const { sanitizeDeviceTelemetry, sanitizeE2eTelemetry, sanitizeE2eRecentRecord } = require('./deviceRelayProjection');
 const { sanitizeLatencySeries } = require('./deviceE2eTelemetry');
 const { sanitizeHardwareHealth } = require('./deviceHealthProjection');
@@ -12,6 +13,8 @@ const { safeToolIdentifier } = require('./toolTelemetry');
 const { redact } = require('./anomalyInbox');
 
 const COMMAND_RESULT_TTL_MS = 5 * 60 * 1000;
+const COMMAND_TRACE_TTL_MS = 30 * 60 * 1000;
+const MAX_COMMAND_TRACES = 24;
 const MAX_COMMAND_RESULTS_PER_DEVICE = 16;
 const CAPTURE_UPLOAD_GRANT_TTL_MS = 2 * 60 * 1000;
 
@@ -236,7 +239,15 @@ function cameraStatus(action, raw) {
 function roverData(action, raw) {
   if (!['drive', 'stop', 'dock', 'set_led', 'get_diagnostics'].includes(action) || !isPlainObject(raw)) return {};
   const data = {};
-  for (const key of ['velocity', 'angularVelocity', 'pwm', 'batteryPct', 'voltage', 'tempC']) {
+  if (['t1', 't13', 't132'].includes(raw.protocol)) data.protocol = raw.protocol;
+  if (raw.httpStatus === 200) data.httpStatus = 200;
+  for (const key of ['io4', 'io5', 'pwm']) {
+    if (Number.isInteger(raw[key]) && raw[key] >= 0 && raw[key] <= 255) data[key] = raw[key];
+  }
+  for (const key of ['left', 'right']) {
+    if (Number.isFinite(raw[key]) && Math.abs(raw[key]) <= 0.5) data[key] = raw[key];
+  }
+  for (const key of ['velocity', 'angularVelocity', 'batteryPct', 'voltage', 'tempC']) {
     if (Number.isFinite(raw[key])) data[key] = raw[key];
   }
   for (const key of ['durationMs', 'effectiveDurationMs', 'watchdogTimeoutMs']) {
@@ -248,7 +259,18 @@ function roverData(action, raw) {
   return Object.keys(data).length ? { data } : {};
 }
 
-function sanitizeCommandResultsInput(raw, now = Date.now()) {
+const ROVER_ERRORS = {
+  ROVER_LOW_BATTERY: '电量过低，已拒绝驱动。',
+  ROVER_HTTP_ERROR: '底盘 HTTP 请求失败。',
+  ROVER_LATE_ACK: 'Drive acknowledgement arrived after stop.',
+  ROVER_UNREACHABLE: '底盘失联或遥测不可用。',
+  ROVER_INVALID_PAYLOAD: '小车参数无效。',
+  ROVER_UNSUPPORTED: '小车不支持该指令。',
+  ROVER_CANCELLED: '适配器已停止。',
+  ROVER_FAILED: '小车执行失败。',
+};
+
+function sanitizeCommandResultsInput(raw, now = Date.now(), rover = false) {
   if (!Array.isArray(raw)) return [];
   const out = [];
   for (const entry of raw) {
@@ -261,6 +283,16 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
     const action = cleanText(entry.action || entry.type || '', 40);
     const requiresAck = !action || GENERIC_DEVICE_ACTIONS.includes(action);
     const ok = entry.ok !== false && (requiresAck ? inner.ok === true : inner.ok !== false);
+    if (rover) {
+      const code = inner.errorCode ?? entry.errorCode;
+      const errorCode = typeof code === 'string' && Object.hasOwn(ROVER_ERRORS, code) ? code
+        : /电量过低|low battery/i.test(error) ? 'ROVER_LOW_BATTERY' : 'ROVER_FAILED';
+      const acknowledged = ok && inner.ok === true;
+      out.push({ commandId, action, ok: acknowledged,
+        ...(!acknowledged && { errorCode, error: ROVER_ERRORS[errorCode] }),
+        ...roverData(action, inner.data), completedAt: sanitizeIso(entry.completedAt) || new Date(now).toISOString() });
+      continue;
+    }
     if (action === 'device_show_image' || action === 'screen_push' || PHONE_COMMANDS.includes(action)) {
       const fields = sanitizeConnectorResultFields(action, entry.ok === false ? { ...inner, ok: false } : inner);
       if (action === 'phone_screenshot' && fields.ok) {
@@ -306,28 +338,93 @@ function isCommandResultFresh(entry, now = Date.now()) {
   return Number.isFinite(ms) && now - ms <= COMMAND_RESULT_TTL_MS;
 }
 
-function mergeCommandResults(existingRaw, incomingRaw, now = Date.now()) {
+function mergeCommandResults(existingRaw, incomingRaw, now = Date.now(), rover = false) {
   const byId = new Map();
   for (const entry of (Array.isArray(existingRaw) ? existingRaw : [])) {
     if (isCommandResultFresh(entry, now)) byId.set(entry.commandId, entry);
   }
-  for (const entry of sanitizeCommandResultsInput(incomingRaw, now)) {
+  for (const entry of sanitizeCommandResultsInput(incomingRaw, now, rover)) {
     byId.set(entry.commandId, entry);
   }
   return [...byId.values()].slice(-MAX_COMMAND_RESULTS_PER_DEVICE);
 }
 
-function findCommandResultInRecords(records, commandId, { isCommandFresh, now = Date.now() }) {
+function isCommandFresh(cmd, now) {
+  return isPlainObject(cmd) && now - Date.parse(cmd.createdAt) <= (cmd.action === 'drive' ? 10000 : 300000);
+}
+
+function liveTraces(record, now) {
+  return (record?.commandTraces || []).filter(t => now - Date.parse(t.createdAt) <= COMMAND_TRACE_TTL_MS)
+    .map(t => t.status === 'pending' && !isCommandFresh(t, now) ? { ...t, status: 'expired' } : t);
+}
+
+function recentRoverTraces(record, now) {
+  return record.kind === 'mobile_robot' ? { commandTraces: liveTraces(record, now).slice(-5) } : {};
+}
+
+function enqueueCommandState(record, command, maxPending, now) {
+  const { commandId, action, createdAt, payload, requestedBy } = command;
+  const pendingCommands = (record.pendingCommands || []).filter(c => isCommandFresh(c, now)
+    && !(action === 'stop' && ['drive', 'patrol'].includes(c.action))).concat(command).slice(-maxPending);
+  const queued = new Set(pendingCommands.map(c => c.commandId));
+  const traces = liveTraces(record, now).map(t => t.status === 'pending' && !queued.has(t.commandId)
+    ? { ...t, status: 'expired' } : t);
+  const payloadSummary = {};
+  const fields = action === 'drive' ? ['velocity', 'angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct']
+    : action === 'set_led' ? ['brightness', 'io4', 'io5', 'red', 'green', 'blue'] : [];
+  for (const key of fields) if (Number.isFinite(payload[key])) payloadSummary[key] = payload[key];
+  traces.push({
+    commandId, deviceId: record.deviceId, action, payloadSummary,
+    requestedBy: requestedBy ? `member_${createHash('sha256').update(requestedBy).digest('hex').slice(0, 16)}` : '',
+    createdAt, deliveredAt: null, completedAt: null, status: 'pending', ok: null, errorCode: '', error: '', data: {},
+  });
+  return { pendingCommands, commandTraces: traces.slice(-MAX_COMMAND_TRACES) };
+}
+
+function heartbeatCommandState(record, incoming, delivered, kind, now) {
+  const traces = liveTraces(record, now);
+  const rover = kind === 'mobile_robot';
+  const receipts = rover && Array.isArray(incoming) ? incoming.slice(0, 8).filter(entry => {
+    const trace = traces.find(t => t.commandId === (entry?.commandId || entry?.id));
+    return !trace || (['pending', 'in_progress'].includes(trace.status) && (!entry.action || entry.action === trace.action));
+  }) : incoming;
+  const commandResults = mergeCommandResults(record?.commandResults, receipts, now, rover);
+  const ids = new Set(delivered.map(c => c.commandId));
+  const commandTraces = traces.map(t => {
+    // Some existing gateways return a result in the same heartbeat that drains the queue.
+    if (t.status === 'pending' && ids.has(t.commandId)) t = { ...t, status: 'in_progress', deliveredAt: new Date(now).toISOString() };
+    if (t.status !== 'in_progress') return t;
+    const result = commandResults.find(r => r.commandId === t.commandId && (!r.action || r.action === t.action));
+    if (!result) return t;
+    // Do not extend retention of attachments, diagnostics, session IDs or free-form errors.
+    return { ...t, status: 'completed', completedAt: result.completedAt, ok: result.ok === true,
+      errorCode: result.errorCode || '', error: result.ok ? '' : ROVER_ERRORS[result.errorCode] || '设备执行失败。',
+      ...roverData(t.action, result.data) };
+  });
+  return { commandResults, commandTraces };
+}
+
+function findCommandResultInRecords(records, commandId, { now = Date.now() }) {
   const safeCmdId = sanitizeSafeId(commandId);
   if (!safeCmdId) return { ok: false, status: 400, error: 'Invalid commandId.' };
 
+  const traces = records.flatMap(rec => liveTraces(rec, now).filter(t => t.commandId === safeCmdId));
   for (const rec of records) {
     if (!rec) continue;
     const results = Array.isArray(rec.commandResults) ? rec.commandResults : [];
     const matched = results.find((r) => r && r.commandId === safeCmdId && isCommandResultFresh(r, now));
-    if (matched) {
+    const trace = traces.find(t => t.deviceId === rec.deviceId);
+    if (matched && trace && trace.status === 'completed' && (!matched.action || trace.action === matched.action)) {
+      return { ...trace, ok: true, trace, result: matched };
+    }
+    if (matched && !trace) {
       return { ok: true, commandId: safeCmdId, status: 'completed', deviceId: rec.deviceId, result: matched };
     }
+  }
+  const trace = ['completed', 'pending', 'in_progress', 'expired'].map(s => traces.find(t => t.status === s)).find(Boolean);
+  if (trace) {
+    // Envelope ok means lookup succeeded; execution ok lives in trace and the legacy result.
+    return { ...trace, ok: true, trace, ...(trace.status === 'completed' && { result: trace }) };
   }
   for (const rec of records) {
     if (!rec) continue;
@@ -347,5 +444,6 @@ module.exports = {
   sanitizeCaptureUploadGrant,
   sanitizeCommandResultsInput,
   mergeCommandResults,
+  isCommandFresh, enqueueCommandState, heartbeatCommandState, recentRoverTraces,
   findCommandResultInRecords,
 };

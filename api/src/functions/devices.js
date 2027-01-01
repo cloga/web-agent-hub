@@ -5,6 +5,7 @@ const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccess
 const { ROLES, sanitizeId, resolveServerProtocolCap, negotiateProtocol } = require('../lib/protocol');
 const { handlePingDevice: handlePingDeviceCore } = require('../lib/reachabilityPing');
 const { getStore } = require('../lib/store');
+const { sendToUser } = require('../lib/webPubSub');
 const {
   CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeDeviceId, sanitizeSafeId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice,
   getDeviceCommandResult, listDevices, projectLogicalDevices, dispatchDeviceCommand, deleteDevice,
@@ -374,6 +375,16 @@ async function handlePostDeviceCommand(request) {
     const code = body.action === 'screen_push' && result.code;
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error, ...(code && { code }) } };
   }
+  for (const { deviceId, hostId } of result.wakeTargets) {
+    if (!hostId) continue;
+    void sendToUser({
+      userId: `host:${hostId}`,
+      signal: AbortSignal.timeout(3000),
+      message: { type: 'device.command.pending', deviceId, commandId: result.command.commandId, action: result.command.action },
+    }).then(({ sent, status }) => {
+      if (!sent && status) console.warn('[devices] wakeup HTTP failure; polling remains active', status);
+    }).catch(() => console.warn('[devices] wakeup unavailable; polling remains active'));
+  }
   return {
     status: 202,
     headers: NO_STORE_HEADERS,
@@ -412,12 +423,12 @@ async function handleGetDeviceCommandResult(request) {
   );
   const res = await getDeviceCommandResult(store, { deviceId, commandId, accessibleRelayIds });
   if (!res.ok) return { status: res.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: res.error } };
-  const action = res.result?.action;
+  const action = res.result?.action || res.action;
   if (PHONE_COMMANDS.includes(action)) {
     const denied = await phoneAccessError(store, caller, action);
     if (denied) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: denied };
   }
-  if (action === 'tv_capture_screen' || action === 'phone_screenshot') {
+  if (res.result && (action === 'tv_capture_screen' || action === 'phone_screenshot')) {
     const sid = readQuerySessionId(request);
     const session = sid && sid === res.result.sessionId ? await store.getSession(sid) : null;
     if (!session || session.archivedAt || session.memberId !== member.memberId || (caller.viaHost && caller.sessionId !== sid)

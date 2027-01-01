@@ -36,7 +36,7 @@ export async function runVision({
     throw new Error('Invalid local stop configuration');
   }
   const rover = dryRun ? undefined : createWaveshareRoverClient({
-    baseUrl,
+    baseUrl, protocol: 't13', invertTurn: false, // Keep the closed loop's calibrated angular response.
     fetchImpl: (url, options) => fetch(url, {
       ...options, redirect: 'error', signal: AbortSignal.any([options.signal, AbortSignal.timeout(160)]),
     }),

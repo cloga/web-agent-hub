@@ -251,10 +251,6 @@
     if (feedbackText) feedbackTimer = setTimeout(() => { feedbackText = ''; feedbackKind = ''; feedbackTimer = null; syncFeedbackNodes(); }, 4000);
   }
 
-  function updateTriggerButton() {
-    updateSidebarTrigger();
-  }
-
   function createEl(tag, className, text) {
     const el = document.createElement(tag);
     if (className) el.className = className;
@@ -271,17 +267,17 @@
   }
 
   async function sendCommand(device, action, payload, successLabel) {
-    if (isBusy || !device?.deviceId) return;
-    isBusy = true; renderViews();
+    const rover = normalizeKind(device) === 'mobile_robot';
+    const failure = error => ({ ok: false, status: 0, commandId: '', deviceOnline: device?.online, error, data: null });
+    if (!device?.deviceId || (isBusy && !(rover && action === 'stop'))) return failure('设备不可用或忙碌中');
+    if (!rover) { isBusy = true; renderViews(); }
     try {
       const res = await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}/command`, {
-        method: 'POST',
-        credentials: 'same-origin',
+        method: 'POST', credentials: 'same-origin', ...(rover && { signal: AbortSignal.timeout(10000) }),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, payload }),
       });
-      let data = null;
-      try { data = await res.json(); } catch { data = null; }
+      const data = await res.json().catch(() => null);
       if (res.ok && action === 'set_speech_provider') {
         if (payload?.provider) device.speechProvider = payload.provider;
         if (payload?.asrProvider || payload?.provider) device.asrProvider = payload.asrProvider || payload.provider;
@@ -314,12 +310,14 @@
         draftBindings.delete(device.deviceId);
         updateSidebarTrigger();
       }
-      setFeedback(res.ok ? successLabel : (data?.error || `指令失败 (${res.status})`), res.ok ? 'ok' : 'error');
-      return res.ok;
-    } catch (err) {
-      setFeedback(err?.message ? `发送指令失败：${err.message}` : '网络错误，未能发送指令', 'error');
-      return false;
-    } finally { isBusy = false; renderViews(); }
+      const ok = res.ok && data?.ok !== false, error = ok ? '' : data?.error || `指令失败 (${res.status})`;
+      if (!rover) setFeedback(ok ? successLabel : error, ok ? 'ok' : 'error');
+      return { ok, status: res.status, commandId: data?.command?.commandId || '', deviceOnline: data?.deviceOnline, error, data };
+    } catch {
+      const result = failure('网络错误，无法确认指令是否送达');
+      if (!rover) setFeedback(result.error, 'error');
+      return result;
+    } finally { if (!rover) { isBusy = false; renderViews(); } }
   }
 
   async function deleteDeviceById(device) {
@@ -337,7 +335,7 @@
         if (activeFilterDeviceId === device.deviceId) activeFilterDeviceId = '';
         if (selectedDeviceId === device.deviceId) selectedDeviceId = '';
         if (sessionDrawerDeviceId === device.deviceId) sessionDrawerDeviceId = '';
-        updateTriggerButton();
+        updateSidebarTrigger();
         setFeedback(`已删除外设「${device.displayName || device.deviceId}」`, 'ok');
       } else setFeedback(data?.error || `删除失败 (${res.status})`, 'error');
     } catch (err) {
@@ -409,7 +407,7 @@
         const autoLink = Boolean(linked?.recommendedHostId && !linked.sameMachine?.some((h) => h.hostId === curHost));
         const modeLabel = mode === 'auto' ? '自动通路（同网直连/跨网公网）' : (mode === 'cloud' ? '强制公网通路' : '仅局域网通路');
         const baseMsg = relayHostId ? `已切换中继 ${relayHostId} · ${modeLabel}` : `已切换为${modeLabel}`;
-        const ok = await sendCommand(device, 'set_relay_mode', { mode, relayHostId }, autoLink ? `${baseMsg}，算力已联动预选同机节点（请点击应用配置）` : baseMsg);
+        const { ok } = await sendCommand(device, 'set_relay_mode', { mode, relayHostId }, autoLink ? `${baseMsg}，算力已联动预选同机节点（请点击应用配置）` : baseMsg);
         if (ok && autoLink) { updateDraft({ hostId: linked.recommendedHostId, model: '', sessionId: '' }); renderViews(); }
       },
     });
@@ -574,7 +572,7 @@
       const vpSec = window.DeviceVoiceprintUi?.renderVoiceprintSection?.({
         deviceId: device.deviceId, defaultOpen: true, diagnostics: device.diagnostics || device, isBusy, canManageOwner,
         handoffAudits: window.HubVoiceprintAudit.forDevice(auditSessions, device.diagnostics?.voiceprints?.deviceId || device.deviceId),
-        onCommand: (a, p, m, deviceId) => sendCommand({ deviceId }, a, p, m), onRefresh: refresh,
+        onCommand: async (a, p, m, deviceId) => (await sendCommand({ deviceId }, a, p, m)).ok, onRefresh: refresh,
       });
       if (vpSec) card.appendChild(vpSec);
     } else if (activeTab === 'diag') {
@@ -743,7 +741,7 @@
     sessions = remote.length > 0 ? remote : (getFixtureSessions().length > 0 ? getFixtureSessions() : sessions);
     const remoteHosts = normalizeHosts(Array.isArray(hostData) ? hostData : hostData?.hosts);
     hosts = remoteHosts.length > 0 ? remoteHosts : (getFixtureHosts().length > 0 ? getFixtureHosts() : hosts);
-    updateTriggerButton();
+    updateSidebarTrigger();
     if (isOpen) renderPopover();
     renderSessionBar();
     return devices;

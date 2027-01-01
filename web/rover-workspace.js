@@ -16,7 +16,7 @@
 
   function getPrefs(deviceId) {
     if (!uiPrefs.has(deviceId)) {
-      uiPrefs.set(deviceId, { speedId: 'normal', durationMs: 1000, ledOn: false, statusText: '' });
+      uiPrefs.set(deviceId, { speedId: 'normal', durationMs: 1000, ledOn: false, ledAt: 0, traces: [] });
     }
     return uiPrefs.get(deviceId);
   }
@@ -26,6 +26,96 @@
     if (className) el.className = className;
     if (text !== undefined && text !== null) el.textContent = String(text);
     return el;
+  }
+
+  async function waitForReceipt(deviceId, commandId, action) {
+    const deadline = Date.now() + 10000;
+    let delay = 150;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(delay, deadline - Date.now())));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`, {
+        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(remaining),
+      });
+      if (!res.ok) throw new Error(`查询回执失败（HTTP ${res.status}）`);
+      const body = await res.json();
+      if (body.status === 'expired') throw new Error('指令已过期或被急停取消');
+      if (body.status === 'completed') {
+        const result = body.result;
+        if (result?.commandId !== commandId || (body.deviceId && body.deviceId !== deviceId)
+          || (result.action && result.action !== action)) throw new Error('指令回执不匹配');
+        return result;
+      }
+      delay = Math.min(1000, Math.round(delay * 1.5));
+    }
+    throw new Error('等待回执超时，请确认小车状态，勿重复发送');
+  }
+
+  function describeResult(label, result) {
+    const data = result.data || {};
+    if (result.ok !== true) return `${result.errorCode ? `[${result.errorCode}] ` : ''}${result.error || '未确认执行成功'}`;
+    if (result.action === 'set_led') {
+      const channels = Number.isInteger(data.io4) && Number.isInteger(data.io5)
+        ? ` IO4=${data.io4} IO5=${data.io5}` : Number.isInteger(data.pwm) ? ` PWM=${data.pwm}` : '';
+      return `车灯指令已下发${channels}（需确认车体已接 12V 车灯）`;
+    }
+    const wheels = Number.isFinite(data.left) && Number.isFinite(data.right) ? ` L=${data.left} R=${data.right}` : '';
+    const duration = Number.isFinite(data.durationMs) ? `（${data.durationMs}ms）` : '';
+    return `执行成功：${label}${wheels}${duration}`;
+  }
+
+  function mergeRecent(prefs, traces) {
+    const labels = { drive: '行驶', stop: '急停', dock: '停车', set_led: '车灯', get_diagnostics: '遥测' };
+    for (const trace of traces) {
+      const existing = prefs.traces.find(t => t.commandId === trace.commandId);
+      if (existing?.local && (!existing.finished || !['completed', 'expired'].includes(trace.status))) continue;
+      const at = Date.parse(trace.createdAt);
+      if (trace.action === 'set_led' && trace.status === 'completed' && trace.ok === true
+        && Number.isInteger(trace.data?.pwm) && at >= prefs.ledAt && !prefs.ledPending) {
+        prefs.ledOn = trace.data.pwm > 0;
+        prefs.ledAt = at;
+      }
+      const label = existing?.label || labels[trace.action] || trace.action;
+      const text = trace.status === 'completed' ? describeResult(label, trace)
+        : trace.status === 'expired' ? '指令已过期' : trace.status === 'pending' ? '排队中' : '执行中';
+      const item = { label, commandId: trace.commandId, text, at, failed: trace.ok === false || trace.status === 'expired' };
+      if (existing) Object.assign(existing, item);
+      else prefs.traces.push(item);
+    }
+    prefs.traces.sort((a, b) => b.at - a.at);
+    prefs.traces.splice(5);
+  }
+
+  async function sendAction(device, ctx, prefs, action, payload, label) {
+    const item = { action, label, text: `正在发送：${label}`, local: true, at: Date.now() };
+    prefs.traces.unshift(item);
+    prefs.traces.splice(5);
+    if (action === 'set_led') prefs.ledPending = true;
+    prefs.update();
+    try {
+      const queued = await ctx.sendCommand(device, action, payload, label);
+      if (!queued?.ok) throw new Error(queued?.error || '指令发送失败');
+      item.commandId = queued.commandId;
+      if (queued.deviceOnline === false) throw new Error('小车离线，无法确认执行');
+      if (!item.commandId) throw new Error('未收到指令编号，无法确认执行');
+      item.text = `排队执行中（${item.commandId}）…`;
+      prefs.update();
+      const result = await waitForReceipt(device.deviceId, item.commandId, action);
+      item.failed = result.ok !== true;
+      item.text = describeResult(label, { ...result, action });
+      if (!item.failed && action === 'set_led') {
+        prefs.ledOn = (result.data?.pwm ?? payload.brightness) > 0;
+        prefs.ledAt = Date.parse(queued.data?.command?.createdAt) || item.at;
+      }
+    } catch (err) {
+      item.failed = true;
+      item.text = err.name === 'TimeoutError' ? '等待回执超时，请确认小车状态' : err.message || '无法确认执行';
+    } finally {
+      item.finished = true;
+      if (action === 'set_led') prefs.ledPending = false;
+      prefs.update();
+    }
   }
 
   function buildDrivePayload(direction, prefs) {
@@ -48,6 +138,7 @@
 
   function renderRoverCard(device, ctx = {}) {
     const prefs = getPrefs(device.deviceId);
+    mergeRecent(prefs, device.commandTraces || []);
     const online = Boolean(device.online);
     const hw = (device.diagnostics?.hardwareHealth && typeof device.diagnostics.hardwareHealth === 'object')
       ? device.diagnostics.hardwareHealth
@@ -60,9 +151,6 @@
       : (typeof hw.battery?.voltageMv === 'number' ? Math.round((hw.battery.voltageMv / 1000) * 100) / 100 : null);
     const tempC = typeof hw.tempC === 'number' ? hw.tempC : null;
     const imu = (hw.imu && typeof hw.imu === 'object') ? hw.imu : null;
-    const roverHost = Array.isArray(device.connectedHardware) && device.connectedHardware[0]?.id
-      ? String(device.connectedHardware[0].id)
-      : '';
     const reachable = device.hardwareReachable !== false;
     const disabled = !online || Boolean(ctx.isBusy);
 
@@ -80,9 +168,6 @@
       titleGroup.appendChild(createEl('span', `rover-ws-badge ${lowClass}`, batText));
     }
     header.appendChild(titleGroup);
-    if (roverHost) {
-      header.appendChild(createEl('span', 'rover-ws-badge', roverHost));
-    }
     card.appendChild(header);
 
     // Telemetry grid
@@ -99,15 +184,10 @@
     addMetric('状态', hw.moving ? '行驶中' : (!reachable ? '底盘失联' : '待机'));
     card.appendChild(metrics);
 
-    const statusLine = createEl('div', 'rover-ws-status', prefs.statusText || '安全保护已启用：单次最长 5s，超时自动急停');
-
-    const sendAction = (action, payload, label) => {
-      prefs.statusText = label;
-      statusLine.textContent = label;
-      if (typeof ctx.sendCommand === 'function') {
-        ctx.sendCommand(device, action, payload, label);
-      }
-    };
+    const statusLine = createEl('div', 'rover-ws-status');
+    statusLine.role = 'status';
+    const history = createEl('ol', 'rover-ws-history');
+    const send = (action, payload, label) => sendAction(device, ctx, prefs, action, payload, label);
 
     // Controls: 3x3 D-pad + Emergency Stop
     const controls = createEl('div', 'rover-ws-controls');
@@ -123,13 +203,13 @@
     };
 
     addSpacer();
-    addPadBtn('前进', 'forward', false, () => sendAction('drive', buildDrivePayload('forward', prefs), '已发送：前进'));
+    addPadBtn('前进', 'forward', false, () => send('drive', buildDrivePayload('forward', prefs), '前进'));
     addSpacer();
-    addPadBtn('左转', 'left', false, () => sendAction('drive', buildDrivePayload('left', prefs), '已发送：左转'));
-    addPadBtn('急停', 'stop', true, () => sendAction('stop', {}, '已发送紧急停止'));
-    addPadBtn('右转', 'right', false, () => sendAction('drive', buildDrivePayload('right', prefs), '已发送：右转'));
+    addPadBtn('左转', 'left', false, () => send('drive', buildDrivePayload('left', prefs), '左转'));
+    addPadBtn('急停', 'stop', true, () => send('stop', {}, '急停'));
+    addPadBtn('右转', 'right', false, () => send('drive', buildDrivePayload('right', prefs), '右转'));
     addSpacer();
-    addPadBtn('后退', 'backward', false, () => sendAction('drive', buildDrivePayload('backward', prefs), '已发送：后退'));
+    addPadBtn('后退', 'backward', false, () => send('drive', buildDrivePayload('backward', prefs), '后退'));
     addSpacer();
 
     controls.appendChild(dpad);
@@ -170,19 +250,29 @@
     }
     optRow.appendChild(durSeg);
 
-    const ledBtn = createEl('button', `rover-ws-chip ${prefs.ledOn ? 'rover-ws-chip-active' : ''}`, prefs.ledOn ? '关闭补光灯' : '打开补光灯');
+    const ledBtn = createEl('button', 'rover-ws-chip');
     ledBtn.type = 'button';
     ledBtn.dataset.roverAction = 'toggle-led';
-    ledBtn.disabled = disabled;
-    ledBtn.addEventListener('click', () => {
-      prefs.ledOn = !prefs.ledOn;
-      ledBtn.textContent = prefs.ledOn ? '关闭补光灯' : '打开补光灯';
-      ledBtn.classList.toggle('rover-ws-chip-active', prefs.ledOn);
-      sendAction('set_led', prefs.ledOn ? { red: 168, green: 168, blue: 168 } : { red: 0, green: 0, blue: 0 }, prefs.ledOn ? '已打开补光灯' : '已关闭补光灯');
-    });
+    ledBtn.addEventListener('click', () => send('set_led', { brightness: prefs.ledOn ? 0 : 255 }, ledBtn.textContent));
     optRow.appendChild(ledBtn);
     controls.appendChild(optRow);
     controls.appendChild(statusLine);
+    controls.appendChild(history);
+    // The device list can re-render while a receipt is outstanding.
+    prefs.update = () => {
+      ledBtn.textContent = prefs.ledOn ? '关闭车灯' : '打开车灯';
+      ledBtn.disabled = disabled || Boolean(prefs.ledPending);
+      ledBtn.classList.toggle('rover-ws-chip-active', prefs.ledOn);
+      const latest = prefs.traces[0];
+      statusLine.textContent = !online ? '小车离线' : latest?.text || '安全保护已启用：看门狗最长 500ms，超时自动急停';
+      statusLine.classList.toggle('rover-ws-error', !online || Boolean(latest?.failed));
+      history.replaceChildren(...prefs.traces.map(t => {
+        const row = createEl('li', 'rover-ws-trace', `${t.commandId || '—'} · ${t.label} · ${t.text}`);
+        row.classList.toggle('rover-ws-error', Boolean(t.failed));
+        return row;
+      }));
+    };
+    prefs.update();
     card.appendChild(controls);
 
     // Footer
@@ -190,7 +280,7 @@
     const diagBtn = createEl('button', 'rover-ws-chip', '刷新底盘遥测');
     diagBtn.type = 'button';
     diagBtn.disabled = disabled;
-    diagBtn.addEventListener('click', () => sendAction('get_diagnostics', {}, '正在刷新底盘遥测…'));
+    diagBtn.addEventListener('click', () => send('get_diagnostics', {}, '刷新底盘遥测'));
     footer.appendChild(diagBtn);
     if (typeof ctx.makeDeleteBtn === 'function') {
       footer.appendChild(ctx.makeDeleteBtn());
