@@ -49,8 +49,8 @@ test('global Chief tools resolve the active session owner, no_tools does not reg
   context.member.deviceCommandMode = 'readonly';
   assert.equal((await command().execute(drive)).ok, true);
   assert.deepEqual(posts[0].payload, { velocity: 0.2, angularVelocity: 0, durationMs: 500, watchdogTimeoutMs: 500, minBatteryPct: 15 });
-  await command().execute({ action: 'drive', payload: { velocity: 0.5 } });
-  assert.equal(posts.at(-1).payload.velocity, 0.35);
+  assert.equal((await command().execute({ action: 'drive', payload: { velocity: 0.5 } })).code, 'DEVICE_INVALID_PARAMS');
+  assert.equal(posts.length, 1);
   context.sessionId = 'other';
   assert.equal(command(), undefined);
 });

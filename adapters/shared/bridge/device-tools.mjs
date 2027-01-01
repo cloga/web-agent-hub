@@ -86,7 +86,7 @@ async function resolveTargetDeviceId(lookup, sessionId, explicitDeviceId = '', p
   return { ok: true, deviceId: byKind.deviceId };
 }
 
-async function sendDeviceCommand(bridge, lookup, { sessionId, deviceId = '', action, payload = {}, preferKind = 'stackchan', signal = lookup.signal }) {
+async function sendDeviceCommand(bridge, lookup, { sessionId, sourceTurnId, deviceId = '', action, payload = {}, preferKind = 'stackchan', signal = lookup.signal }) {
   const resolved = await resolveTargetDeviceId(lookup, sessionId, deviceId, preferKind);
   if (!resolved.ok) {
     lookup.invalidate();
@@ -99,7 +99,7 @@ async function sendDeviceCommand(bridge, lookup, { sessionId, deviceId = '', act
     res = await bridge._hubApiRequest(
       'POST',
       `/api/devices/${encodeURIComponent(resolved.deviceId)}/command`,
-      { sessionId, action, payload },
+      { sessionId, action, payload, ...(sourceTurnId ? { sourceTurnId } : {}) },
       { timeoutMs: 12_000, signal },
     );
   } finally {
@@ -529,7 +529,7 @@ export function buildGlobalConnectorTools(bridge, {
   return [
     ...(allowDevices ? [
       buildListDevices(lookup, notify),
-      buildDeviceCommand(bridge, { sessionId: sid, member: sharedLookup ? member : chief, memberId,
+      buildDeviceCommand(bridge, { sessionId: sid, turnId, member: sharedLookup ? member : chief, memberId,
         executionMode: deviceMode, phaseProfile, signal, lookup,
         dispatch: (client, command) => sendDeviceCommand(client, lookup, command), wait: waitForDeviceCommandResult }),
     ] : []),

@@ -26,15 +26,21 @@ const fields = {
   privacy_mode: { enabled: { type: 'boolean' } },
   get_diagnostics: {},
 };
-const parameters = {
+const shortStep = {
+  ...fields.drive,
+  velocity: { ...fields.drive.velocity, minimum: -0.25, maximum: 0.25 },
+  angularVelocity: { ...fields.drive.angularVelocity, minimum: -1.2, maximum: 1.2 },
+  durationMs: { ...fields.drive.durationMs, maximum: 1500 },
+};
+const commandParameters = drive => ({
   type: 'object', additionalProperties: false, required: ['action'],
   properties: {
     action: { type: 'string', enum: Object.keys(fields) },
     deviceId: { type: 'string', minLength: 1, description: 'Exact accessible ID from list_devices.' },
     kind: { type: 'string', enum: Object.keys(kinds) },
-    payload: { type: 'object', additionalProperties: false, properties: Object.assign({}, ...Object.values(fields)) },
+    payload: { type: 'object', additionalProperties: false, properties: Object.assign({}, ...Object.values(fields), drive) },
   },
-};
+});
 
 function valid(value, rule) {
   if (rule.type === 'boolean') return typeof value === 'boolean';
@@ -47,22 +53,18 @@ function valid(value, rule) {
 
 const record = obj => obj && typeof obj === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(obj));
 
-function parse(args, conservative) {
+function parse(args, parameters, driveRules) {
   if (!record(args) || Object.keys(args).some(k => !Object.hasOwn(parameters.properties, k))) return null;
   const { action, deviceId, kind, payload = {} } = args;
   if (!parameters.properties.action.enum.includes(action) || !record(payload)
     || (kind !== undefined && !parameters.properties.kind.enum.includes(kind))
     || (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim()))) return null;
-  const rules = fields[action];
+  const rules = action === 'drive' ? driveRules : fields[action];
   if (Object.entries(payload).some(([k, v]) => !Object.hasOwn(rules, k) || !valid(v, rules[k]))) return null;
   const out = { ...payload };
   if (action === 'drive') {
     if (!Object.hasOwn(out, 'velocity')) return null;
     for (const [key, rule] of Object.entries(rules)) out[key] ??= rule.default;
-    if (conservative) {
-      out.velocity = Math.max(-0.35, Math.min(0.35, out.velocity));
-      out.durationMs = Math.min(3000, out.durationMs);
-    }
   }
   if ((action === 'move_head' && out.yaw === undefined && out.pitch === undefined)
     || (action === 'set_volume' && out.volume === undefined)
@@ -149,15 +151,21 @@ function receiptError(result) {
 }
 
 export function buildDeviceCommand(bridge, {
-  sessionId, member, memberId, executionMode, phaseProfile, signal, lookup, dispatch, wait,
+  sessionId, turnId, member, memberId, executionMode, phaseProfile, signal, lookup, dispatch, wait,
 }) {
   const owner = member?.role === 'owner' && member.memberId && member.memberId === memberId;
   const conservative = executionMode === 'readonly' || phaseProfile === 'stackchan';
+  const driveRules = conservative ? shortStep : fields.drive;
+  const parameters = commandParameters(driveRules);
   const uncertain = new Set();
   let motion = new AbortController();
 
   async function send(deviceId, action, payload, guard) {
-    const sent = await dispatch(bridge, { sessionId, deviceId, action, payload, signal: guard });
+    const sourceTurnId = action === 'drive' || action === 'set_led' ? turnId : undefined;
+    const sent = await dispatch(bridge, { sessionId, sourceTurnId, deviceId, action, payload, signal: guard });
+    if (sent.code === 'ROVER_VOICEPRINT_REQUIRED') {
+      return failure(sent.code, '本轮未通过 Owner 单人声纹核验，请核对声纹绑定，切勿自动重试。急停无需声纹。');
+    }
     if (!sent.ok || !sent.deviceOnline || !sent.commandId) {
       return failure('DEVICE_UNCONFIRMED', sent.httpStatus === 403 ? 'Device command forbidden.'
         : /battery/i.test(sent.error) ? 'Battery unknown or below minimum.' : 'Dispatch not confirmed.');
@@ -178,9 +186,10 @@ export function buildDeviceCommand(bridge, {
     name: 'device_command', parameters, turnBound: true,
     description: 'Use list_devices first. Omit ID only for a unique online match. Payload: drive requires velocity; '
       + 'set_led RGB or rover brightness alone; move_head yaw or pitch; set_volume volume; stream_control action; '
-      + 'privacy_mode enabled; otherwise {}. Dock on a rover only stops it. Never repeat unconfirmed motion.',
+      + 'privacy_mode enabled; otherwise {}. Dock on a rover only stops it. Never repeat unconfirmed motion.'
+      + (conservative ? ' Drive limits: ±0.25 m/s, ±1.2 rad/s, 1500 ms. Voice rover writes require a current owner match.' : ''),
     async execute(args) {
-      const input = parse(args, conservative);
+      const input = parse(args, parameters, driveRules);
       if (!input) return failure('DEVICE_INVALID_PARAMS', 'Invalid device action or payload.');
       const { action, payload, kind } = input;
       if (action === 'stop') {

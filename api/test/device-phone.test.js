@@ -83,7 +83,7 @@ async function setup(t) {
   return { store, heartbeat, post, read, member, host };
 }
 
-test('rover RPC gates motion by owner, clamps voice/readonly and preempts pending drives', async t => {
+test('rover RPC gates motion by owner, rejects excessive readonly motion and preempts pending drives', async t => {
   const { store, host, post } = await setup(t);
   const beat = (level, now = Date.now()) => recordDeviceHeartbeat(store, { hostId: 'gateway', now, body: {
     deviceId: 'car', kind: 'mobile_robot', hardwareReachable: true, hardwareHealth: { battery: { level } },
@@ -93,12 +93,13 @@ test('rover RPC gates motion by owner, clamps voice/readonly and preempts pendin
   });
   const drive = { velocity: 0.2, angularVelocity: 0, durationMs: 500, watchdogTimeoutMs: 500, minBatteryPct: 15 };
   await beat(65);
-  for (const sid of ['voice', 'read']) {
-    const sent = await command(sid, 'drive', { velocity: -0.5, durationMs: 5000 });
-    assert.equal(sent.status, 202);
-    assert.deepEqual(sent.jsonBody.command.payload, { ...drive, velocity: -0.35, durationMs: 3000 });
-    assert.equal((await command(sid, 'set_led', { brightness: 20 })).status, 202);
-  }
+  assert.equal((await command('voice', 'drive', drive)).jsonBody.code, 'ROVER_VOICEPRINT_REQUIRED');
+  assert.equal((await command('voice', 'set_led', { brightness: 20 })).status, 403);
+  assert.equal((await command('read', 'drive', { velocity: -0.5 })).status, 400);
+  assert.equal((await command('read', 'drive', drive)).status, 202);
+  const standard = await command('desktop', 'drive', { velocity: -0.5, angularVelocity: 2, durationMs: 5000 });
+  assert.equal(standard.status, 202);
+  assert.deepEqual(standard.jsonBody.command.payload, { ...drive, velocity: -0.5, angularVelocity: 2, durationMs: 5000 });
   for (const sid of ['family', 'kid']) {
     assert.equal((await command(sid, 'drive', drive)).status, 403);
     assert.equal((await command(sid, 'set_led', { red: 0, green: 1, blue: 2 })).status, 403);
@@ -142,9 +143,10 @@ test('device discovery and generic dispatch honor capabilities, Chief, host sess
     handlePostDeviceCommand({ headers, params: { deviceId }, json: async () => ({ action, payload, sessionId }) });
   await store.createSession({ sessionId: 'chief', isSuperMaster: true, memberId: 'owner', hostId: 'compute' });
   await store.appendMessage('chief', { role: 'user', executionMode: 'readonly' });
-  const direct = await send('bot', 'chief', 'drive', { velocity: 0.5 });
+  assert.equal((await send('bot', 'chief', 'drive', { velocity: 0.5 })).status, 400);
+  const direct = await send('bot', 'chief', 'drive', { velocity: 0.25 });
   assert.equal(direct.status, 202);
-  assert.equal(direct.jsonBody.command.payload.velocity, 0.35);
+  assert.equal(direct.jsonBody.command.payload.velocity, 0.25);
   await store.appendMessage('chief', { role: 'user', executionMode: 'readonly', chiefReadonly: true });
   for (const [action, payload] of [['stream_control', { action: 'start' }], ['privacy_mode', { enabled: true }]]) {
     for (const role of ['kid', 'family']) {

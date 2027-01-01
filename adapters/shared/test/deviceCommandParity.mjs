@@ -58,15 +58,43 @@ export async function checkDeviceRegistration(fixture, registered, invoke) {
   const status = await invoke('list_devices', {});
   assert.equal(status.devices.find(d => d.deviceId === 'car').telemetry.batteryPct, 65);
   assert.equal(posts.length, 0);
-  const result = await invoke('device_command', { action: 'drive', payload: { velocity: -0.5, durationMs: 5000, watchdogTimeoutMs: 200 } });
+  const conservative = context.executionMode === 'readonly' || context.phaseProfile === 'stackchan';
+  const schema = registered.find(t => t.name === 'device_command').parameters.properties.payload.properties;
+  assert.deepEqual([schema.velocity.maximum, schema.angularVelocity.maximum, schema.durationMs.maximum],
+    conservative ? [0.25, 1.2, 1500] : [0.5, 2, 5000]);
+  const step = conservative ? { velocity: -0.25, angularVelocity: 1.2, durationMs: 1500 }
+    : { velocity: -0.5, angularVelocity: 2, durationMs: 5000 };
+  if (conservative) {
+    for (const fields of [{ velocity: 0.251 }, { velocity: -0.251 }, { angularVelocity: -1.201 }, { durationMs: 1501 }]) {
+      const result = await invoke('device_command', { action: 'drive', payload: { ...step, ...fields } });
+      assert.equal(result.code, 'DEVICE_INVALID_PARAMS');
+    }
+    assert.equal(posts.length, 0);
+  }
+  const result = await invoke('device_command', { action: 'drive', payload: { ...step, watchdogTimeoutMs: 200 } });
   assert.equal(result.ok, true);
   assert.equal(result.effectiveDurationMs, 200);
   assert.doesNotMatch(JSON.stringify(result), /omit-me/);
-  const conservative = context.executionMode === 'readonly' || context.phaseProfile === 'stackchan';
-  assert.deepEqual(posts[0], { path: '/api/devices/car/command', action: 'drive', sessionId: 'current',
-    payload: { velocity: conservative ? -0.35 : -0.5, angularVelocity: 0, durationMs: conservative ? 3000 : 5000,
-      watchdogTimeoutMs: 200, minBatteryPct: 15 } });
+  assert.deepEqual(posts[0], { path: '/api/devices/car/command', action: 'drive', sessionId: 'current', sourceTurnId: 'turn',
+    payload: { ...step, watchdogTimeoutMs: 200, minBatteryPct: 15 } });
+  const led = { action: 'set_led', deviceId: 'car', payload: { brightness: 10 } };
+  assert.equal((await invoke('device_command', led)).ok, true);
+  assert.equal(posts[1].sourceTurnId, 'turn');
+  if (conservative) {
+    const request = fixture.bridge._hubApiRequest;
+    fixture.bridge._hubApiRequest = (method, path, body) => method === 'POST' && ['drive', 'set_led'].includes(body.action)
+      ? { ok: false, httpStatus: 403, data: { code: 'ROVER_VOICEPRINT_REQUIRED', error: 'omit-me' } }
+      : request(method, path, body);
+    for (const args of [led, { action: 'drive', payload: step }]) {
+      const blocked = await invoke('device_command', args);
+      assert.equal(blocked.code, 'ROVER_VOICEPRINT_REQUIRED');
+      assert.equal(blocked.doNotRetry, true);
+      assert.match(blocked.error, /声纹/);
+      assert.doesNotMatch(JSON.stringify(blocked), /omit-me/);
+    }
+  }
   assert.equal((await invoke('device_command', { action: 'stop' })).ok, true);
+  assert.equal((await invoke('device_command', { action: 'get_diagnostics', deviceId: 'car' })).ok, true);
   assert.equal(approvals.length, 0);
-  assert.deepEqual(posts.map(p => p.action), ['drive', 'stop']);
+  assert.deepEqual(posts.map(p => p.action), ['drive', 'set_led', 'stop', 'get_diagnostics']);
 }

@@ -17,8 +17,7 @@ const {
   normalizeBoardId, normalizeOtaChannel, selectEdgeRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse,
 } = require('../lib/deviceOtaRouter');
 const { normalizeDeviceKind, GENERIC_DEVICE_ACTIONS, genericCapabilities, agentPayload } = require('../lib/deviceCapabilities');
-const { isVoiceFrontDeskSession } = require('../lib/chiefHandoffPolicy');
-const { isSessionBoundToStackChan } = require('../lib/directPhase');
+const { roverGuard, VOICEPRINT_REQUIRED } = require('../lib/deviceVoiceRoverGuard');
 const { sessionHasImage } = require('../lib/deviceScreenImage');
 const { PHONE_COMMANDS } = require('../lib/devicePhoneSanitizer');
 const { phoneAccessError } = require('../lib/devicePhoneAccess');
@@ -147,16 +146,6 @@ function withConnectorCapabilities(projection, byId, siblingRelays) {
   };
 }
 
-async function conservativeDrive(store, { session, sessionId }) {
-  if (isVoiceFrontDeskSession(session) || session.executionMode === 'readonly') return true;
-  const active = Object.keys(session.queueActiveTurns || {});
-  const user = (await store.listMessages(sessionId, 20)).findLast(message => message.role === 'user');
-  return !user || (active.length && (active.length !== 1 || active[0] !== user.turnId))
-    || !['hitl', 'autopilot'].includes(user.executionMode) || user.superMasterOrchestrateOnly || user.voiceTurn === true
-    || user.phaseProfile === 'stackchan' || String(user.content || '').includes('[StackChan 语音对话]')
-    || await isSessionBoundToStackChan(store, sessionId, { failClosed: true });
-}
-
 async function handleGetDevices(request) {
   const store = getStore();
   const caller = await resolveCallerMemberForDevices(request, store);
@@ -257,14 +246,18 @@ async function handlePostDeviceCommand(request) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden' } };
   }
   const kind = normalizeDeviceKind(device.kind);
+  let rover;
+  if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led'].includes(body.action)) {
+    rover = await roverGuard(store, caller, body.sourceTurnId);
+    if (!rover) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: VOICEPRINT_REQUIRED };
+  }
   const ownerOnly = (kind === 'mobile_robot' && ['drive', 'patrol', 'set_led'].includes(body.action))
     || (kind === 'camera' && ['privacy_mode', 'stream_control'].includes(body.action));
   if (ownerOnly && (member.role !== ROLES.OWNER || (viaHost && body.sessionId !== caller.sessionId))) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Device command requires the calling owner session.' } };
   }
   if (viaHost && GENERIC_DEVICE_ACTIONS.includes(body.action)) {
-    const conservative = body.action === 'drive' && await conservativeDrive(store, caller);
-    effectivePayload = agentPayload(kind, body.action, effectivePayload, conservative);
+    effectivePayload = agentPayload(kind, body.action, effectivePayload, rover?.conservative);
     const envelopeKeys = ['sessionId', 'action', 'payload', 'sourceMessageId', 'sourceTurnId'];
     if (!effectivePayload || Object.keys(body).some(key => !envelopeKeys.includes(key))) {
       return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid device command payload.' } };
@@ -367,6 +360,7 @@ async function handlePostDeviceCommand(request) {
   const result = await dispatchDeviceCommand(store, {
     deviceId,
     expectedKind: device.kind, viaHost,
+    permitsRover: rover?.permits,
     action: body.action,
     payload: effectivePayload,
     requestedBy,
@@ -376,6 +370,7 @@ async function handlePostDeviceCommand(request) {
     ...(captureUploadGrant !== undefined ? { captureUploadGrant } : {}),
   });
   if (!result.ok) {
+    if (result.code === VOICEPRINT_REQUIRED.code) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: VOICEPRINT_REQUIRED };
     const code = body.action === 'screen_push' && result.code;
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error, ...(code && { code }) } };
   }

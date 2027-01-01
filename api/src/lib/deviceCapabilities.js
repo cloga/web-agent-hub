@@ -118,10 +118,8 @@ function agentPayload(kind, action, payload = {}, conservative = false) {
         || value < DRIVE_BOUNDS[key].min || value > DRIVE_BOUNDS[key].max)
       || (payload.minBatteryPct ?? 15) < 15) return null;
     const drive = { durationMs: 500, watchdogTimeoutMs: 500, angularVelocity: 0, minBatteryPct: 15, ...payload };
-    if (conservative) {
-      drive.velocity = Math.max(-0.35, Math.min(0.35, drive.velocity));
-      drive.durationMs = Math.min(3000, drive.durationMs);
-    }
+    if (conservative && (Math.abs(drive.velocity) > 0.25 || Math.abs(drive.angularVelocity) > 1.2
+      || drive.durationMs > 1500)) return null;
     return drive;
   }
   if (action === 'set_led' && payload.brightness !== undefined && kind !== 'mobile_robot') return null;

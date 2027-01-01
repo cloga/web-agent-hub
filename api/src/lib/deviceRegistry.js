@@ -541,7 +541,7 @@ async function getDevice(store, deviceId, { now = Date.now() } = {}) {
 
 async function dispatchDeviceCommand(store, {
   deviceId,
-  expectedKind, viaHost = false,
+  expectedKind, viaHost = false, permitsRover,
   action,
   payload = {},
   requestedBy = '',
@@ -582,6 +582,7 @@ async function dispatchDeviceCommand(store, {
       return Boolean(Number.isFinite(ms) && now - ms <= DEVICE_ONLINE_WINDOW_MS);
     };
     if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led'].includes(action)) {
+      if (!await permitsRover?.(registry.devices)) return { ok: false, status: 403, code: 'ROVER_VOICEPRINT_REQUIRED' };
       const error = checkAgentRoverCommand(action, payload, existing, isOnline(existing));
       if (error) return { ok: false, status: 400, error };
     }
