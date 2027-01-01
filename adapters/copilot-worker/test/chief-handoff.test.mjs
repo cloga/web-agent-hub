@@ -366,7 +366,34 @@ test('handoff_to_chief(scope=readonly) reports pendingApproval/privacyGated clea
   assert.match(out.message, /隐私|待你拍板/);
 });
 
-test('voice turns force handoff_to_chief(scope=readonly) fire-and-forget and clamp same-turn read_chief_handoff_result polling to zero wait (#1541)', async () => {
+test('categorized voice requests wait only for a confirmed auto handoff; pending approval never polls', async () => {
+  const methods = [];
+  const tool = buildHandoffToChiefTool({
+    async _hubApiRequest(method, path, body) {
+      methods.push(method);
+      if (method === 'GET') return { ok: true, data: { status: 'completed', reply: '在线' } };
+      assert.equal(body.readonlyCategory, 'host_service_diagnostics');
+      return { ok: true, data: methods.length === 1
+        ? { status: 'pending_approval', decisionId: 'dec_1', fallbackReason: 'voiceprint_unverified' }
+        : { authMode: 'voiceprint_owner_auto', turnId: 't_auto' } };
+    },
+  }, { sessionId: 's_voice', turnId: 't_source', isVoiceTurn: true, executionMode: 'readonly' });
+  assert.deepEqual(tool.parameters.properties.readonlyCategory.enum, [
+    'log_inspection', 'host_service_diagnostics', 'device_asr_diagnostics', 'work_order_pr_status', 'code_config_readonly',
+  ]);
+  const args = { summary: '查主机', prompt: '查主机在线态', scope: 'readonly', readonlyCategory: 'host_service_diagnostics' };
+  const pending = await tool.execute(args);
+  assert.equal(pending.approved, false);
+  assert.equal(pending.decisionId, 'dec_1');
+  assert.equal(pending.fallbackReason, 'voiceprint_unverified');
+  assert.match(pending.message, /待你拍板.*批准/);
+  assert.equal(pending.doNotPollInSameTurn, true);
+  assert.deepEqual(methods, ['POST']);
+  assert.equal((await tool.execute(args)).reply, '在线');
+  assert.deepEqual(methods, ['POST', 'POST', 'GET']);
+});
+
+test('uncategorized voice turns force handoff_to_chief(scope=readonly) fire-and-forget and clamp same-turn read_chief_handoff_result polling to zero wait (#1541)', async () => {
   const apiCalls = [];
   const bridge = {
     async _hubApiRequest(method, url, body) {

@@ -7,6 +7,7 @@
   let devices = [], sessions = [], hosts = [], speechCapabilities = null;
   let isOpen = false, isBusy = false, focusSetupOnOpen = false;
   let canManageOwner = false;
+  let auditSessions = [];
   let sectionCollapsed = window.HubWorkspaceShell?.initialSectionCollapsed?.('devices', true) ?? true;
   let activeFilterKind = '', activeFilterDeviceId = '', pendingDeleteDeviceId = '';
   let activeChatSessionId = null, selectedDeviceId = '', sessionDrawerDeviceId = '';
@@ -568,6 +569,7 @@
     } else if (activeTab === 'voiceprint') {
       const vpSec = window.DeviceVoiceprintUi?.renderVoiceprintSection?.({
         deviceId: device.deviceId, defaultOpen: true, diagnostics: device.diagnostics || device, isBusy, canManageOwner,
+        handoffAudits: window.HubVoiceprintAudit.forDevice(auditSessions, device.diagnostics?.voiceprints?.deviceId || device.deviceId),
         onCommand: (a, p, m, deviceId) => sendCommand({ deviceId }, a, p, m), onRefresh: refresh,
       });
       if (vpSec) card.appendChild(vpSec);
@@ -731,7 +733,9 @@
     if (devData) devices = Array.isArray(devData.devices) ? devData.devices : [];
     const normalizedCaps = window.DeviceWorkspaceUi?.normalizeSpeechCapabilities?.(capData);
     if (normalizedCaps) speechCapabilities = normalizedCaps;
-    const remote = normalizeSessions(Array.isArray(sessData) ? sessData : sessData?.sessions);
+    const rawSessions = Array.isArray(sessData) ? sessData : sessData?.sessions;
+    auditSessions = canManageOwner && Array.isArray(rawSessions) ? rawSessions.filter((s) => s?.chiefHandoffs?.length) : [];
+    const remote = normalizeSessions(rawSessions);
     sessions = remote.length > 0 ? remote : (getFixtureSessions().length > 0 ? getFixtureSessions() : sessions);
     const remoteHosts = normalizeHosts(Array.isArray(hostData) ? hostData : hostData?.hosts);
     hosts = remoteHosts.length > 0 ? remoteHosts : (getFixtureHosts().length > 0 ? getFixtureHosts() : hosts);

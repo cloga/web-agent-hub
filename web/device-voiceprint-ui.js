@@ -229,7 +229,7 @@
 
   const voiceprintOpenState = new Map();
 
-  function renderVoiceprintSection({ diagnostics = null, deviceId = '', defaultOpen = false, onCommand = null, onRefresh = null, isBusy = false, canManageOwner = false } = {}) {
+  function renderVoiceprintSection({ diagnostics = null, deviceId = '', defaultOpen = false, onCommand = null, onRefresh = null, isBusy = false, canManageOwner = false, handoffAudits = [] } = {}) {
     const vp = resolveVoiceprintData(diagnostics);
     const validProfiles = vp.profiles
       .map((p) => ({
@@ -269,7 +269,7 @@
       const ok = await onCommand('manage_voiceprints', payload, successMsg, targetId);
       if (ok && typeof onRefresh === 'function') onRefresh();
     };
-    const owner = window.createDeviceVoiceprintOwnerUi({ el, vp, canManage: canManageOwner === true, isBusy, run: runVpCmd });
+    const owner = window.createDeviceVoiceprintOwnerUi({ el, vp, canManage: canManageOwner === true, isBusy, run: runVpCmd, handoffAudits });
     owner.appendSettings(body);
 
     const policyRow = el('div', 'dvp-control-row');

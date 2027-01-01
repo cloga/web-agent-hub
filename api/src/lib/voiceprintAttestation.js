@@ -65,15 +65,23 @@ function voiceprintTurnPatch(session, turnId, evidence) {
 }
 
 // Historical evidence does not grant ongoing consent. Recheck the current binding on every use.
-async function readVerifiedOwnerTurn(store, sourceSessionId, sourceTurnId) {
-  const session = await store.getSession(sourceSessionId);
+function verifiedOwnerTurn(session, sourceTurnId, record) {
+  const sourceSessionId = session?.sessionId;
   const e = session?.turnVoiceprintAttestations?.[sourceTurnId];
-  if (e?.verifiedOwner !== true || e.sourceSessionId !== sourceSessionId || e.sourceTurnId !== sourceTurnId) return null;
-  const record = (await store.getDeviceRegistry())?.value?.devices?.[e.deviceId];
+  if (e?.verifiedOwner !== true || e.sourceSessionId !== sourceSessionId || e.sourceTurnId !== sourceTurnId
+    || e.handoffClaim || !Number.isFinite(Date.parse(e.verifiedAt))) return null;
   const grant = record?.authorizedGrant;
-  if (!grant || findMemberById(grant.memberId)?.role !== ROLES.OWNER
+  if (!grant || grant.memberId !== session.memberId || findMemberById(grant.memberId)?.role !== ROLES.OWNER
+    || (grant.allowedHostId && grant.allowedHostId !== session.hostId)
     || (grant.allowedSessionId !== sourceSessionId && grant.createdSessionId !== sourceSessionId)) return null;
   return rejection(e, { deviceId: record.deviceId, deviceKind: record.kind, desiredConfig: confirmedOwnerSettings(record) }, Date.now()) ? null : e;
 }
 
-module.exports = { sanitizeVoiceprintAttestation, voiceprintTurnPatch, readVerifiedOwnerTurn };
+async function readVerifiedOwnerTurn(store, sourceSessionId, sourceTurnId) {
+  const session = await store.getSession(sourceSessionId);
+  const e = session?.turnVoiceprintAttestations?.[sourceTurnId];
+  if (!e || session.sessionId !== sourceSessionId) return null;
+  return verifiedOwnerTurn(session, sourceTurnId, (await store.getDeviceRegistry())?.value?.devices?.[e.deviceId]);
+}
+
+module.exports = { sanitizeVoiceprintAttestation, voiceprintTurnPatch, readVerifiedOwnerTurn, verifiedOwnerTurn };

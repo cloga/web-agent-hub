@@ -12,7 +12,7 @@ const { handleChiefHandoff, handleChiefHandoffReadback } = require('../src/funct
 const { handleListHumanDecisions, handleResolveHumanDecision } = require('../src/functions/decisions');
 const { handlePubsubCommand } = require('../src/functions/pubsub');
 const { signSessionToken } = require('../src/lib/auth');
-const { buildDeferredChiefHandoffRunId, createDeferredChiefHandoffApproval } = require('../src/lib/chiefHandoffApproval');
+const { buildDeferredChiefHandoffRunId, createDeferredChiefHandoffApproval, resolveChiefHandoffApproval } = require('../src/lib/chiefHandoffApproval');
 require('../src/functions/sessions');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 Module._load = origLoad;
@@ -563,7 +563,6 @@ test('Option B deferred approval creates Decision Inbox card without dispatching
 
 test('Critic R1 regressions: AzureStorageStore mutateSuperMasterRun parity, cross-surface dispatch_failed reconciliation, and reject-race terminal handling', async (t) => {
   const { AzureStorageStore } = require('../src/lib/azureStorageStore');
-  const { resolveChiefHandoffApproval } = require('../src/lib/chiefHandoffApproval');
 
   // Finding 1 regression: AzureStorageStore.mutateSuperMasterRun must succeed on chief_handoff runs (both with results:[] and legacy runs omitting results)
   const rows = new Map();
@@ -848,18 +847,18 @@ test('approved action Chief handoff registers callback, pushes completion/failur
     title: 'StackChan Frontdesk',
     chatPreferences: { executionMode: 'readonly' },
   });
-  const roActRes = await handleChiefHandoff(makeRequest({
-    sourceSessionId: 's_ro_frontdesk',
-    sourceTurnId: 't_ro_frontdesk_cb',
-    summary: '后台代改代码',
-    prompt: '请派单修改配置',
-    scope: 'action',
-    userApproved: true,
-  }));
-  assert.equal(roActRes.status, 202);
+  async function approveVoiceAction(sourceSessionId, sourceTurnId, summary, prompt) {
+    const deferred = await handleChiefHandoff(makeRequest({ sourceSessionId, sourceTurnId, summary, prompt, scope: 'action', userApproved: true }));
+    assert.equal(deferred.jsonBody.status, 'pending_approval');
+    const approved = await resolveChiefHandoffApproval({ store, runId: deferred.jsonBody.runId,
+      member: { memberId: 'owner-1', role: 'owner' }, decision: 'allowed-once' });
+    assert.equal(approved.dispatched, true);
+    return approved.turnId;
+  }
+  const roTurnId = await approveVoiceAction('s_ro_frontdesk', 't_ro_frontdesk_cb', '后台代改代码', '请派单修改配置');
   const cbRo = await publishChiefHandoffCallbacksIfNeeded(store, {
     chiefSession: await store.getSession('s_chief'),
-    turnIds: [roActRes.jsonBody.turnId],
+    turnIds: [roTurnId],
     message: { role: 'assistant', content: 'PR 已合入。' },
     sendToGroup,
     enqueueSessionTurnImpl,
@@ -940,16 +939,7 @@ test('approved action Chief handoff registers callback, pushes completion/failur
     phaseProfile: 'stackchan',
     chatPreferences: { executionMode: 'autopilot' },
   });
-  const scActRes = await handleChiefHandoff(makeRequest({
-    sourceSessionId: 's_stackchan_voice',
-    sourceTurnId: 't_sc_voice_cb',
-    summary: '语音前台转交任务',
-    prompt: '排查语音网关',
-    scope: 'action',
-    userApproved: true,
-  }));
-  assert.equal(scActRes.status, 202);
-  const { turnId: voiceTurnId } = scActRes.jsonBody;
+  const voiceTurnId = await approveVoiceAction('s_stackchan_voice', 't_sc_voice_cb', '语音前台转交任务', '排查语音网关');
   await store.createSession({ sessionId: 's_remote_exec', memberId: 'owner-1', hostId: 'host-b', title: 'Remote execution', workOrderId: 'wo_1' });
   await store.createWorkOrder('s_chief', {
     workOrderId: 'wo_1', roomId: 's_chief', sourceTurnId: voiceTurnId, createdBy: { memberId: 'owner-1' },
@@ -961,7 +951,7 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   const longBody = '长报告正文。'.repeat(500);
   const cbSc = await publishChiefHandoffCallbacksIfNeeded(store, {
     chiefSession: await store.getSession('s_chief'),
-    turnIds: [scActRes.jsonBody.turnId],
+    turnIds: [voiceTurnId],
     message: { role: 'assistant', content: longBody },
     sendToGroup,
     enqueueSessionTurnImpl,

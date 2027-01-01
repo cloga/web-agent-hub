@@ -6,6 +6,8 @@ const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { handleGetDevices, handlePostDeviceHeartbeat, handlePostDeviceCommand } = require('../src/functions/devices');
 const { handleSubmitTurn } = require('../src/functions/sessionTurnIngress');
+const { handleChiefHandoff } = require('../src/functions/chiefHandoff');
+const { resolveChiefHandoffApproval } = require('../src/lib/chiefHandoffApproval');
 
 const deviceId = 'stackchan-desk';
 const profile = { id: 'p1', name: 'Alex', isOwnerBound: true };
@@ -57,6 +59,148 @@ async function fixture(t, grantee = 'owner') {
   };
   return { store, sessionId, owner, kid, host, gateway, command, beat, turn };
 }
+
+async function handoffFixture(t) {
+  const f = await fixture(t);
+  const chief = await f.store.createSession({ memberId: 'owner', hostId: 'compute', title: 'Chief', isSuperMaster: true });
+  await f.command(f.owner, { action: 'bind_owner', id: profile.id });
+  await f.command(f.owner, { action: 'set_auto_handoff', enabled: true });
+  await f.beat();
+  const send = async (sourceTurnId, fields = {}) => {
+    const res = await handleChiefHandoff({ headers: f.host, json: async () => ({
+      sourceSessionId: f.sessionId, sourceTurnId, scope: 'readonly', readonlyCategory: 'log_inspection',
+      summary: '查脱敏日志', prompt: '查网关报错时间线', ...fields,
+    }) });
+    assert.equal(res.status, 202, JSON.stringify(res.jsonBody));
+    return res.jsonBody;
+  };
+  return { ...f, chief, send };
+}
+
+test('voice Chief handoff consumes exact owner evidence once and audits both immediate and queued readonly turns', async (t) => {
+  const { store, gateway, sessionId, turn, chief, send } = await handoffFixture(t);
+  const cases = [
+    ['log_inspection', '查网关报错时间线'], ['host_service_diagnostics', '检查主机端口和网络路由'],
+    ['device_asr_diagnostics', '查设备 ASR/TTS 断链'], ['work_order_pr_status', 'Check PR and firmware build status'],
+    ['code_config_readonly', '只读分析代码根因，说明配置项'],
+  ];
+  for (const [i, [readonlyCategory, prompt]] of cases.entries()) {
+    const { turnId, entry } = await turn(gateway);
+    const result = await send(turnId, { readonlyCategory, prompt });
+    assert.equal(result.authMode, 'voiceprint_owner_auto');
+    assert.equal(result.queued, i > 0);
+    assert.ok(result.turnId);
+    const source = await store.getSession(sessionId);
+    const target = await store.getSession(chief.sessionId);
+    const receipt = source.chiefHandoffs.find((r) => r.handoffTurnId === result.turnId);
+    assert.equal(receipt.scope, 'readonly');
+    const audit = receipt.voiceprintAudit;
+    assert.deepEqual(audit, target.chiefHandoffs.find((r) => r.handoffTurnId === result.turnId).voiceprintAudit);
+    assert.deepEqual(audit, {
+      auditId: audit.auditId, deviceId, authMode: 'voiceprint_owner_auto', profileId: profile.id, profileName: profile.name,
+      score: entry.score, margin: entry.margin, readonlyCategory, summary: '查脱敏日志', promptPreview: prompt,
+      verifiedAt: entry.verifiedAt, sourceSessionId: sessionId, sourceTurnId: turnId, handoffTurnId: result.turnId,
+    });
+    const body = i ? target.queuedTurns.at(-1) : (await store.getPendingTurn('compute', result.turnId)).envelope.payload;
+    assert.equal(body.executionMode, 'readonly');
+    assert.ok(audit.auditId && body.prompt.includes(audit.auditId));
+    assert.match(body.prompt, /Owner 声纹/);
+    assert.doesNotMatch(body.prompt, /Alex|verifiedOwner/);
+  }
+});
+
+test('concurrent voice handoffs authorize only one dispatch; replay cannot reuse the receipt', async (t) => {
+  const { store, turn, gateway, send, chief } = await handoffFixture(t);
+  const { turnId } = await turn(gateway);
+  const results = await Promise.all([send(turnId), send(turnId, { prompt: '查另一台主机日志' })]);
+  assert.equal(results.filter((r) => r.authMode === 'voiceprint_owner_auto').length, 1);
+  const replay = results.find((r) => r.status === 'pending_approval');
+  assert.equal(replay.fallbackReason, 'voiceprint_replayed');
+  assert.equal((await send(turnId)).decisionId, replay.decisionId);
+  assert.equal((await store.getSession(chief.sessionId)).chiefHandoffs.length, 1);
+});
+
+test('voice Chief gate ignores client approvals and evidence, rejects unsafe audio, stale consent and write-shaped queries', async (t) => {
+  const { store, turn, gateway, send, chief, owner, command, sessionId } = await handoffFixture(t);
+  const check = async (turnId, fields, reason) => {
+    const res = await send(turnId, { ...fields, userApproved: true, verifiedOwner: true, voiceprintAttestation: proof() });
+    assert.equal(res.status, 'pending_approval', JSON.stringify(fields));
+    assert.ok(res.decisionId);
+    assert.equal(res.fallbackReason, reason);
+    const run = await store.getSuperMasterRun(res.runId);
+    assert.equal(run.scope, fields.scope || 'readonly');
+    assert.equal(run.fallbackReason, reason);
+    assert.equal((await store.getSession(sessionId)).chiefHandoffs.at(-1).voiceprintAudit.fallbackReason, reason);
+    await resolveChiefHandoffApproval({ store, runId: res.runId, decision: 'rejected', member: { memberId: 'owner', role: 'owner' } });
+  };
+  await check('missing', {}, 'voiceprint_unverified');
+  for (const bad of [{ stickyUsed: true }, { reason: 'partial_coverage' }, { multiSpeaker: true }, { score: 0.2 }, { margin: 0.01 }]) {
+    await check((await turn(gateway, bad)).turnId, {}, 'voiceprint_unverified');
+  }
+  for (const value of [undefined, ' log_inspection', 'other', ['log_inspection']]) {
+    await check((await turn(gateway)).turnId, { readonlyCategory: value }, 'category_not_allowlisted');
+  }
+  for (const prompt of ['改代码', '修改配置', '派写单', '部署', '重启', '提交 PR', '关闭声纹开关', 'fix the bug', 'open a PR', 'change the route']) {
+    await check((await turn(gateway)).turnId, { prompt }, 'write_intent');
+  }
+  await check((await turn(gateway)).turnId, { summary: '按需重启服务' }, 'write_intent');
+  await check((await turn(gateway)).turnId, { prompt: '查询密钥' }, 'privacy_sensitive');
+  await check((await turn(gateway)).turnId, { scope: 'action' }, 'action_requires_approval');
+  const { turnId, entry } = await turn(gateway);
+  await check(`${turnId}!`, {}, 'voiceprint_unverified');
+  const stale = await turn(gateway);
+  await store.updateSession(sessionId, { turnVoiceprintAttestations: {
+    [stale.turnId]: { ...stale.entry, verifiedAt: new Date(Date.now() - 61000).toISOString() },
+    [turnId]: entry,
+  } });
+  await check(stale.turnId, {}, 'voiceprint_unverified');
+  const off = await turn(gateway);
+  const unbound = await turn(gateway);
+  await command(owner, { action: 'set_auto_handoff', enabled: false });
+  await check(off.turnId, {}, 'auto_handoff_disabled');
+  await command(owner, { action: 'set_auto_handoff', enabled: true });
+  await command(owner, { action: 'unbind_owner' });
+  await check(unbound.turnId, {}, 'owner_not_bound');
+  assert.equal((await store.listMessages(chief.sessionId)).length, 0);
+});
+
+test('manual voice fallback keeps readonly scope through approval; rejection does not dispatch', async (t) => {
+  const { store, send, chief, sessionId } = await handoffFixture(t);
+  for (const decision of ['rejected', 'allowed-once']) {
+    const deferred = await send(`turn_${decision}`);
+    const result = await resolveChiefHandoffApproval({
+      store, runId: deferred.runId, decision, member: { memberId: 'owner', role: 'owner' },
+    });
+    assert.equal(result.dispatched, decision === 'allowed-once');
+    if (result.dispatched) {
+      assert.equal((await store.getPendingTurn('compute', result.turnId)).envelope.payload.executionMode, 'readonly');
+      const receipt = (await store.getSession(chief.sessionId)).chiefHandoffs[0];
+      assert.equal(receipt.voiceprintAudit.fallbackReason, 'voiceprint_unverified');
+      assert.equal(receipt.voiceprintAudit.handoffTurnId, result.turnId);
+      assert.deepEqual((await store.getSession(sessionId)).chiefHandoffs.at(-1), receipt);
+    }
+  }
+  assert.equal((await store.listMessages(chief.sessionId)).length, 1);
+});
+
+test('live verification fails closed on changed owner, revoked grant or unavailable registry', async (t) => {
+  const { store, turn, gateway, send, chief } = await handoffFixture(t);
+  const ids = [];
+  for (let i = 0; i < 3; i++) ids.push((await turn(gateway)).turnId);
+  const read = store.getDeviceRegistry.bind(store);
+  const registry = await read();
+  registry.value.devices[deviceId].desiredConfig.ownerProfileId = 'other';
+  await store.saveDeviceRegistry(registry.etag, registry.value);
+  assert.equal((await send(ids[0])).fallbackReason, 'owner_not_bound');
+  const changed = await read();
+  changed.value.devices[deviceId].authorizedGrant = null;
+  changed.value.devices[deviceId].desiredConfig = config;
+  await store.saveDeviceRegistry(changed.etag, changed.value);
+  assert.equal((await send(ids[1])).fallbackReason, 'voiceprint_unverified');
+  store.getDeviceRegistry = async () => { throw new Error('Registry unavailable'); };
+  assert.equal((await send(ids[2])).fallbackReason, 'device_registry_unavailable');
+  assert.equal((await store.listMessages(chief.sessionId)).length, 0);
+});
 
 test('only direct owners can change the binding or preference; heartbeat cannot grant either', async (t) => {
   const { owner, kid, host, command, beat, gateway, turn } = await fixture(t);
