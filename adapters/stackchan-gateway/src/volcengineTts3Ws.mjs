@@ -117,6 +117,7 @@ export function openVolcengineTts3BidirectionalSession({
   const sessionId = crypto.randomUUID();
   const outboundQueue = [];
   const audioQueue = [];
+  const flushCallbacks = [];
 
   let ws = null;
   let ready = false;
@@ -312,6 +313,7 @@ export function openVolcengineTts3BidirectionalSession({
 
       if (msg.event === 'final') {
         if (sentAnyText || inputFinished) armInactivityTimer();
+        if (msg.reason === 'TTS_STREAM_FINAL_REASON_FLUSHED') flushCallbacks.shift()?.(emittedBytes);
         if (msg.reason === 'TTS_STREAM_FINAL_REASON_CLOSED') {
           if (sentAnyText && emittedBytes === 0) {
             fail(makeWsError('Volcengine 3.0 bidirectional TTS returned empty audio.', { code: 'SPEECH_EMPTY_AUDIO' }));
@@ -367,8 +369,9 @@ export function openVolcengineTts3BidirectionalSession({
     return enqueueOrSend({ event: 'text', content: clean });
   }
 
-  function flush() {
+  function flush(onFlushed = null) {
     if (closed || aborted || inputFinished) return false;
+    flushCallbacks.push(onFlushed);
     return enqueueOrSend({ event: 'flush' });
   }
 

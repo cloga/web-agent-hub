@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { redactLogText } from './logRing.mjs';
-import { extractSpokenSentences, stripAlreadySpokenPrefix } from './spokenFilter.mjs';
-import { isExplicitWakeOrDirectCall, parseAgentReplyDirective } from './turnTrace.mjs';
+import { stripWakeWordPrefix } from './smartSpeakerCommands.mjs';
+import { extractSpokenSentences, splitCompletedStreamingSentences, stripAlreadySpokenPrefix } from './spokenFilter.mjs';
+import { stripStumpedMarkers } from './stumpedReaction.mjs';
+import { isBareWakeWord, isExplicitWakeOrDirectCall, normalizeWakePrefix, parseAgentReplyDirective } from './turnTrace.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
 
 const MAX_DEVICES = 64;
@@ -24,7 +26,9 @@ export function resolvePendingTurnOptions(options = {}, env = process.env) {
 }
 
 function isPendingRecall(text) {
-  return /^(?:stack\s*chan[，,\s]*)?请?(?:你?刚才(?:说了?什么|怎么没回|那个)|(?:继续|接着)说|还没说完|please continue|continue speaking)[呢吗呀吧？?。！!\s]*$/iu.test(text);
+  const clean = stripWakeWordPrefix(normalizeWakePrefix(String(text || '').trim()));
+  const cue = /(?:请你?)?(?:你?刚才(?:说了?什么|怎么没回|那个)|(?:继续|接着)说|还没说完|please continue|continue speaking)[呢吗呀吧啊]*$/iu.exec(clean);
+  return Boolean(cue && (!cue.index || isBareWakeWord(clean.slice(0, cue.index))));
 }
 
 export function isPendingRecallAlias(text, cmd, musicActive) {
@@ -43,20 +47,22 @@ function relatedFollowUp(pending, { transcript = '', speakerMatched, speakerName
     || /[，,、：:]$/u.test(pending.transcript);
 }
 
-// Use the same Markdown stripping and length limits as TTS. Short sentences and
-// coalesced CJK chunks do not necessarily have the same separators as the final.
-function unspokenText(reply, chunks) {
+const fingerprint = (s) => createHash('sha256').update(s.replace(/[\p{P}\s]/gu, '').toLowerCase()).digest('hex');
+const sentences = (chunks) => chunks.flatMap((c) => extractSpokenSentences(stripStumpedMarkers(c)).sentences);
+
+// Match both the original prefix and individual repeated sentences. Persist only
+// fingerprints so an unfinished retry after restart need not store spoken text.
+export function unspokenText(reply, { spokenChunks, heard = [] }) {
   const { text } = extractSpokenSentences(reply);
-  if (!chunks.length) return text;
-  const delivered = chunks.flatMap((c) => extractSpokenSentences(c).sentences);
+  if (!spokenChunks.length && !heard.length) return text;
+  const delivered = sentences(spokenChunks);
   let rest = text;
   for (const sentence of delivered) {
     rest = sentence.length < 6 && rest.startsWith(sentence)
       ? rest.slice(sentence.length).trim() : stripAlreadySpokenPrefix(rest, [sentence]);
   }
-  const key = (s) => s.replace(/[\p{P}\s]/gu, '').toLowerCase();
-  const heard = new Set(delivered.map(key));
-  return extractSpokenSentences(rest).sentences.filter((s) => !heard.has(key(s))).join(' ');
+  const excluded = new Set([...heard, ...delivered.map(fingerprint)]);
+  return extractSpokenSentences(rest).sentences.filter((s) => !excluded.has(fingerprint(s))).join(' ');
 }
 
 const clipped = (v, n) => typeof v === 'string' ? redactLogText(v, n) : '';
@@ -68,6 +74,7 @@ function snapshot(p) {
     speakerName: clipped(p.speakerName, 60), speakerMatched: p.speakerMatched === true,
     abortReason: p.abortReason, createdAtMs: p.createdAtMs, expiresAtMs: p.expiresAtMs,
     transcript: clipped(p.transcript, 1200), remainingReplyText: clipped(p.remainingReplyText, 1200),
+    heard: Array.isArray(p.heard) ? p.heard.filter((s) => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)).slice(0, 32) : [],
     hadPartialReply: Boolean(p.hadPartialReply), recoveryAttempts: 0,
   };
 }
@@ -147,16 +154,20 @@ export function createPendingTurnRecovery(options = {}) {
     const transcript = clipped(input.transcript, 1200);
     if (!enabled || closed || !deviceId || !sessionId || !transcript || input.completed || input.recoveryAttempts >= 1
       || !(input.gatesPassed || input.dispatched) || !['device_disconnected', 'thinking_barge_in'].includes(abortReason)) return null;
-    const directive = parseAgentReplyDirective(input.replyText);
+    const directive = parseAgentReplyDirective(stripStumpedMarkers(input.replyText));
     if (directive.silent) return null;
-    const replyText = directive.spokenText;
-    const remainingReplyText = unspokenText(replyText, spokenChunks);
-    // No known suffix is safer than redispatching a question that was already answered.
-    if (spokenChunks.length && !remainingReplyText) return null;
+    // Deltas are drafts until the Hub final arrives. Keep only complete sentences
+    // from a stream that actually started playback, never a trailing fragment.
+    const final = input.replyReady !== false;
+    const replyText = final ? directive.spokenText : spokenChunks.length
+      ? splitCompletedStreamingSentences(`${directive.spokenText} `).readyRaw.trim() : '';
+    const remainingReplyText = unspokenText(replyText, { spokenChunks });
+    if (final && spokenChunks.length && !remainingReplyText) return null;
     const createdAtMs = Date.now();
     const entry = { deviceId, sessionId, turnId, transcript, speakerName, speakerMatched, abortReason,
       createdAtMs, expiresAtMs: createdAtMs + ttlMs, replyText, spokenChunks: [...spokenChunks],
-      remainingReplyText, hadPartialReply: spokenChunks.length > 0, recoveryAttempts: 0 };
+      remainingReplyText, heard: sentences(spokenChunks).map(fingerprint),
+      hadPartialReply: spokenChunks.length > 0, recoveryAttempts: 0 };
     install(entry);
     persist();
     return describe(entry, 'created', abortReason);

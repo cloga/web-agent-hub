@@ -687,8 +687,8 @@ export async function speakToDevice(
                 sentenceStarted = true;
                 return true;
               },
+              onChunkStarted: () => agentTrace?.spokenChunks?.push(sentence),
               onFirstPacket: ({ firstPacketMs }) => {
-                agentTrace?.spokenChunks?.push(sentence);
                 if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
                 const at = Date.now();
                 firstAudioAt ??= at;

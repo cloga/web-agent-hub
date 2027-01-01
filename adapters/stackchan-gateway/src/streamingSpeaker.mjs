@@ -90,18 +90,12 @@ export function createStreamingSpeaker({
   let enqueuedSentences = 0;
   let coalesceBuf = '';
   let activeStreamAbort = null;
-  let bidiSentences = [];
-  let bidiSubtitle = '';
-  let bidiHandedOff = false;
-  let bidiWaitBeforeWorker = null;
+  let bidiSentences = [], bidiSubtitle = '', bidiHandedOff = false, bidiWaitBeforeWorker = null;
+  const trackBidi = agentTrace?.spokenChunks;
   const allowDirectStream = canUseDirectStreamingTts({ device, speechProvider, audioCodec });
-  const bidi = canSynth && canUseBidirectionalTts({ device, speechProvider, audioCodec, voice })
+  const bidi = canSynth && !agentTrace?.filterReplay && canUseBidirectionalTts({ device, speechProvider, audioCodec, voice })
     ? createBidirectionalTtsDownlinkSession({
-        ...downlinkOpts,
-        device,
-        synthOpts,
-        speechProvider,
-        audioCodec,
+        ...downlinkOpts, device, synthOpts, speechProvider, audioCodec,
         expectedAudioEpoch: () => audioEpoch,
         onBeforeFirstPacket: async () => {
           if (bidiHandedOff || suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
@@ -109,13 +103,22 @@ export function createStreamingSpeaker({
           if (bidiHandedOff || suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
           ensureTtsStarted();
           if (isStaleEpoch()) return false;
-          bidiSubtitle = bidiSentences[bidiSentences.length - 1] || '';
+          bidiSubtitle = bidiSentences[trackBidi ? 0 : bidiSentences.length - 1] || '';
           if (bidiSubtitle) startSentence(bidiSubtitle);
           await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, settleAbort.signal);
           return !(suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
         },
+        onChunkStarted: trackBidi ? (index) => {
+          const text = bidiSentences[index];
+          if (!text) return;
+          trackBidi.push(text);
+          if (index > 0) {
+            device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
+            bidiSubtitle = text;
+            startSentence(text);
+          }
+        } : null,
         onFirstPacket: ({ firstPacketMs }) => {
-          agentTrace?.spokenChunks?.push(...bidiSentences);
           if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
           const at = Date.now();
           firstAudioAt ??= at;
@@ -299,8 +302,8 @@ export function createStreamingSpeaker({
                     await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, streamCtrl.signal);
                     return !(suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
                   },
+                  onChunkStarted: () => agentTrace?.spokenChunks?.push(item.sentence),
                   onFirstPacket: ({ firstPacketMs }) => {
-                    agentTrace?.spokenChunks?.push(item.sentence);
                     if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
                     const at = Date.now();
                     firstAudioAt ??= at;
@@ -408,22 +411,24 @@ export function createStreamingSpeaker({
     fillPrefetchWindow();
   }
 
+  function finishBidiPlayback(result) {
+    sentPackets += result.sentPackets;
+    if (typeof device.downlinkPackets === 'number') device.downlinkPackets += result.sentPackets;
+    if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+      device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
+      bidiSubtitle = '';
+      spokenSentences += bidiSentences.length;
+      bidiSentences = [];
+    }
+  }
+
   function schedulePostStartBidiDrain() {
     if (bidiHandedOff || !bidi) return;
     bidiHandedOff = true;
     bidiWaitBeforeWorker = (async () => {
       const r = await bidi.finish();
       bidiChunk?.end();
-      sentPackets += r.sentPackets;
-      if (typeof device.downlinkPackets === 'number') device.downlinkPackets += r.sentPackets;
-      if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
-        device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
-        bidiSubtitle = '';
-      }
-      if (bidiSentences.length > 0) {
-        spokenSentences += bidiSentences.length;
-        bidiSentences = [];
-      }
+      finishBidiPlayback(r);
     })();
   }
 
@@ -443,10 +448,9 @@ export function createStreamingSpeaker({
     if (bidi && !bidiHandedOff && !bidi.isUnavailable() && queue.length === 0 && inFlightCount === 0 && bidi.pushText(clean)) {
       bidiChunk ??= pauses.startChunk(enqueuedAt);
       bidiSentences.push(clean);
-      if (startedTts && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+      if (!trackBidi && startedTts && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
         if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
         bidiSubtitle = clean;
-        if (firstAudioAt !== null) agentTrace?.spokenChunks?.push(clean);
         startSentence(clean);
       }
       return 1;
@@ -530,6 +534,7 @@ export function createStreamingSpeaker({
     noteSuppression(reason);
     if (suppressMidTurnStreaming) return;
     suppressMidTurnStreaming = true;
+    if (agentTrace && !agentTrace.replyReady) agentTrace.reply = '';
     pendingRaw = '';
     coalesceBuf = '';
     queue.length = 0;
@@ -548,7 +553,7 @@ export function createStreamingSpeaker({
   }
 
   function pushDelta({ delta = '', textEpoch = activeEpoch, textEnd = null, archivedText = undefined } = {}) {
-    if (finishing || missedPrefix || suppressMidTurnStreaming || effectiveSignal.aborted) return;
+    if (finishing || missedPrefix || suppressMidTurnStreaming || effectiveSignal.aborted || agentTrace?.filterReplay) return;
     const nextEpoch = Number.isFinite(Number(textEpoch)) ? Number(textEpoch) : activeEpoch;
     if (nextEpoch !== activeEpoch || archivedText !== undefined) {
       // A textEpoch advance / archivedText reset signals multi-step tool commentary;
@@ -571,7 +576,7 @@ export function createStreamingSpeaker({
     }
     epochRawReceived += delta.length;
     epochFullText += delta;
-    if (agentTrace) agentTrace.reply = epochFullText;
+    if (agentTrace) agentTrace.reply = stripStumpedMarkers(epochFullText);
     pendingRaw += delta;
     if (!startedTts && countAllocatedSentences() === 0 && isPotentialControlPrefix(stripStumpedMarkers(epochFullText))) return;
     const { readyRaw, remainder } = splitCompletedStreamingSentences(pendingRaw, { earlySplit: countAllocatedSentences() === 0 });
@@ -636,15 +641,8 @@ export function createStreamingSpeaker({
           handoffBidiPreAudio();
           startWorkerIfNeeded();
         } else {
-          sentPackets += bidiRes.sentPackets;
-          if (typeof device.downlinkPackets === 'number') device.downlinkPackets += bidiRes.sentPackets;
+          finishBidiPlayback(bidiRes);
           if (bidiRes.error) recordTtsFailure(bidiRes.error);
-          if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
-            device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
-            bidiSubtitle = '';
-            spokenSentences += bidiSentences.length;
-            bidiSentences = [];
-          }
           if (startedTts && !workerPromise && queue.length === 0 && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
             await pacer.drain(effectiveSignal);
           }
@@ -766,12 +764,15 @@ export async function runStreamingTurnReply({
   if (directive.silent) {
     if (agentTrace) agentTrace.completed = true;
     await streamingSpeaker.abort();
-    return {
-      reply, completed: true, silent: true, enterPassive: directive.enterPassive, silentReason: directive.silentReason || '', spokenText: '',
-      metrics: noSpeechMetrics,
-    };
+    return { reply, completed: true, silent: true, enterPassive: directive.enterPassive,
+      silentReason: directive.silentReason || '', spokenText: '', metrics: noSpeechMetrics };
   }
-  const effectiveReplyText = directive.spokenText || (stumped ? STUMPED_LINE : text);
+  const spoken = directive.spokenText || (stumped ? STUMPED_LINE : text);
+  const effectiveReplyText = agentTrace?.filterReplay ? agentTrace.filterReplay(spoken) : spoken;
+  if (!effectiveReplyText) {
+    await streamingSpeaker.abort();
+    return { reply: { ...reply, content: '' }, completed: true, spokenText: '', metrics: noSpeechMetrics };
+  }
   if (agentTrace) { agentTrace.reply = effectiveReplyText; agentTrace.replyReady = true; }
   const voice = { ...(rate ? { rate } : {}), ...(speed != null ? { speed } : {}), ...(pitch != null && pitch !== '' ? { pitch } : {}) };
   stage.updateSubtitle({ author: 'StackChan', text: effectiveReplyText, emotion: stumped ? stumpedEmotion(device) : 'happy', session: sessionRouter.getActiveSession() });
@@ -784,8 +785,7 @@ export async function runStreamingTurnReply({
   return {
     reply: { ...reply, content: text || effectiveReplyText }, completed: true, silent: false, enterPassive: directive.enterPassive, spokenText: effectiveReplyText,
     metrics: {
-      ...speakResult,
-      ...baseAgentMetrics, streamed: Boolean(speakResult?.streamed), spokenSentences: speakResult?.spokenSentences ?? 0,
+      ...speakResult, ...baseAgentMetrics, streamed: Boolean(speakResult?.streamed), spokenSentences: speakResult?.spokenSentences ?? 0,
       sentPackets: speakResult?.sentPackets ?? 0, ttsFirstMs: speakResult?.ttsFirstMs ?? null, ttsTotalMs: speakResult?.ttsTotalMs ?? null,
       ttsMuted: speakResult?.ttsMuted === true,
       ttsUnderruns: speakResult?.ttsUnderruns ?? null, ttsMaxGapMs: speakResult?.ttsMaxGapMs ?? null, firstAudioAt: speakResult?.firstAudioAt ?? null,

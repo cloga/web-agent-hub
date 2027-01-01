@@ -4,7 +4,7 @@ import { resolveAutoRestFallbackProvider } from './streamingAsr.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, toStreamError, isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
-import { isPendingRecallAlias } from './pendingTurnRecovery.mjs';
+import { isPendingRecallAlias, unspokenText } from './pendingTurnRecovery.mjs';
 import { isContinuousListen, deferPlaybackListening, getBargeInCapture } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { buildVoiceprintAttestation, createAsrDecisionTrace, createUtteranceAudioPrep, hasEnrolledSpeakerProfiles, prepareTurnVoiceprint, recordSpeakerDiagnostics, reportTurnError, recordAgentTurnTelemetry } from './asrTurnDiagnostics.mjs';
@@ -304,7 +304,7 @@ export function createGatewayAsrTurnHandler({
       attempts: inactivityProbeAttempts, signal: abortController.signal, logger });
     let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null, audioMetrics = null;
     let currentTurnSessionId = '', currentTurnHostId = '', currentTurnId = '';
-    const agentTrace = { dispatched: true, reply: '', spoken: '', spokenChunks: [], toolCalls: 0 };
+    const agentTrace = { dispatched: true, reply: '', spoken: '', spokenChunks: recovery?.enabled ? [] : null, toolCalls: 0 };
     let capturePending;
     let resolvedTranscript = '', transcript = inlineText, asrFinal = '';
     const logTrace = (decision, decisionReason, agent) => trace({
@@ -622,6 +622,7 @@ export function createGatewayAsrTurnHandler({
         hasEarlierAudio = true;
         speakerMatch = { matched: p.speakerMatched, speakerName: p.speakerName };
         sttResult = null;
+        if (p.hadPartialReply) agentTrace.filterReplay = (reply) => unspokenText(reply, p);
         if (attempt.action !== 'merge' && p.remainingReplyText) {
           disarmOwnWatch();
           await speakToDevice(device, p.remainingReplyText, { emotion: 'happy', signal: abortController.signal });
@@ -639,7 +640,7 @@ export function createGatewayAsrTurnHandler({
         pendingRecovery = recovery.savePending({ deviceId: device.id, sessionId: currentTurnSessionId || gatedSessionId,
           turnId: currentTurnId, transcript, gatesPassed: true, ...pendingSpeaker, completed: agentTrace.completed,
           abortReason: abortController.signal.reason?.code, spokenChunks: agentTrace.spokenChunks,
-          replyText: agentTrace.replyReady || agentTrace.spokenChunks.length ? agentTrace.reply : '' });
+          replyText: agentTrace.reply, replyReady: agentTrace.replyReady === true });
         if (pendingRecovery && currentTurnId) logTrace('aborted', pendingRecovery.reason);
       };
       if (!attempt && recovery?.enabled) abortController.signal.addEventListener('abort', capturePending, { once: true });

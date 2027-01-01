@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +11,8 @@ import { createStackChanGateway } from '../src/gateway.mjs';
 import { createListenModeController, createTurnTraceStore } from '../src/turnTrace.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { createPendingTurnRecovery } from '../src/pendingTurnRecovery.mjs';
+import { openVolcengineTts3BidirectionalSession } from '../src/volcengineTts3Ws.mjs';
+import { createStreamingSpeaker } from '../src/streamingSpeaker.mjs';
 
 const original = 'SAMPLE_REQUEST';
 const seed = { deviceId: 'unit', sessionId: 'session', turnId: 'turn', transcript: original,
@@ -69,7 +72,7 @@ test('follow-ups require related text and consistent speakers; commands and new 
 });
 
 function fixture(t, options = {}) {
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100_000 });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: options.now ?? 100_000 });
   const prompts = [], speech = [], messages = [], turnTrace = createTurnTraceStore();
   const listenMode = createListenModeController();
   const state = { sessionId: seed.sessionId, reply: null, gate: 'PASS', blocked: false };
@@ -82,6 +85,7 @@ function fixture(t, options = {}) {
   });
   const handle = createGatewayAsrTurnHandler({
     sessionRouter, turnTrace, listenMode, pendingTurnRecovery: recovery, voicePromptHint: options.voicePromptHint ?? false,
+    speechProvider: options.speechProvider, audioCodec: options.audioCodec,
     downlinkPacing: false, logger: {}, telemetry: { turns: 0 }, lastDiagnostics: {},
     hardwareCtrl: { setFeedbackState() {}, stopPulse() {}, getVolume: () => 50 },
     stage: { updateSubtitle() {} }, werewolf: { isActive: () => false },
@@ -103,9 +107,10 @@ function fixture(t, options = {}) {
         if (state.archived) throw Object.assign(new Error(), { code: 'DIRECT_PHASE_ARCHIVED', data: { nextSessionId: 'other' } });
         return { turnId: `turn-${prompts.length}` };
       },
-      subscribeTurnDeltas(_sid, _tid, { onDelta }) { state.delta = onDelta; },
+      subscribeTurnDeltas(_sid, _tid, { onDelta, onTool }) { state.delta = onDelta; state.tool = onTool; },
       waitForTurnReply(_sid, _tid, { signal }) {
         if (state.timeout) return { status: 'timeout' };
+        if (state.retryDelta) state.delta({ delta: state.retryDelta });
         if (state.reply) return { status: 'completed', content: state.reply };
         return new Promise((resolve) => signal.addEventListener('abort', () => resolve({ status: 'aborted' }), { once: true }));
       },
@@ -176,6 +181,182 @@ test('streaming abort excludes delivered sentences and does not issue a second H
   assert.deepEqual(f.prompts, [original]);
   assert.deepEqual(f.events()[0], { action: 'created', reason: 'device_disconnected', ageMs: 0, hadPartialReply: true });
 });
+
+for (const [kind, cue] of [
+  ['repeat', '你刚才说什么'], ['continue', '继续说'], ['media', '接着说'], ['unanswered', '刚才怎么没回'],
+  ['reference', '刚才那个'], ['unfinished', '还没说完'],
+]) {
+  test(`addressed ${kind} cue wins over alias and new-topic handling`, async (t) => {
+    const f = fixture(t);
+    f.device.lastAssistantReply = 'OLD.';
+    f.recovery.savePending({ ...seed, replyText: 'FIRST. SECOND.', spokenChunks: ['FIRST.'] });
+    f.state.reply = 'UNEXPECTED';
+    f.reconnect();
+    await f.asr(`小智，${cue}？`, { matched: true, speakerName: seed.speakerName });
+    await f.tick();
+    assert.deepEqual(f.speech, ['SECOND.']);
+    assert.deepEqual(f.prompts, []);
+    assert.equal(f.events()[0].action, 'resumed_recall');
+  });
+}
+
+test('wake aliases normalize only in address position; commands and unrelated text remain authoritative', (t) => {
+  const store = createPendingTurnRecovery();
+  t.after(store.close);
+  const decide = (transcript, command) => {
+    store.savePending(seed);
+    return store.resolveIncomingAgainstPending({ ...seed, transcript, command }).action;
+  };
+  for (const prefix of ['嗨小智，', '小志', '小智小智：请你', '语音助手，', 'Hey StackChan, ', 'Stack Chan: ']) {
+    assert.equal(decide(`${prefix}继续说`), 'replay_pending');
+  }
+  assert.equal(decide('SAMPLE 小智，继续说'), 'discard');
+  assert.equal(decide('小智，继续说 SAMPLE'), 'discard');
+  assert.equal(decide('小智，继续说', 'quiet_lock'), 'discard');
+});
+
+test('marked streaming text is stripped before diffing and only a complete unspoken sentence resumes', async (t) => {
+  const f = fixture(t);
+  const turn = f.say(original);
+  await settle();
+  f.state.delta({ delta: '[STUM' });
+  f.state.delta({ delta: 'PED] **FIRST.** NEXT. UNFIN' });
+  await settle();
+  f.disconnect();
+  await turn;
+  f.reconnect();
+  await f.tick();
+  assert.deepEqual(f.prompts, [original]);
+  assert.deepEqual(f.speech, ['NEXT.']);
+});
+
+for (const kind of ['fragment', 'no-tail', 'epoch', 'archive', 'tool']) {
+  test(`unfinished stream (${kind}) retries once without speaking a stale prefix or clipped fragment`, async (t) => {
+    const f = fixture(t);
+    const turn = f.say(original);
+    await settle();
+    f.state.delta({ delta: kind === 'fragment' ? 'FIRST. UNFIN' : kind === 'no-tail' ? 'FIRST. ' : 'FIRST. STALE. ' });
+    await settle();
+    if (kind === 'epoch') f.state.delta({ textEpoch: 1, delta: 'DRAFT.' });
+    if (kind === 'archive') f.state.delta({ archivedText: 'FIRST.' });
+    if (kind === 'tool') f.state.tool({ phase: 'start', name: 'synthetic' });
+    f.disconnect();
+    await turn;
+    f.state.retryDelta = 'FIRST. ';
+    f.state.reply = 'FIRST. FINAL.';
+    f.reconnect();
+    await f.tick();
+    f.reconnect();
+    await f.tick();
+    assert.deepEqual(f.prompts, [original, original]);
+    assert.deepEqual(f.messages.filter((m) => m.state === 'sentence_start').map((m) => m.text), ['FIRST.']);
+    assert.deepEqual(f.speech, ['FINAL.']);
+  });
+}
+
+test('unfinished retry survives restart without persisting drafts or spoken sentences', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pending-retry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'state.json');
+  const store = createPendingTurnRecovery({ stateFile });
+  store.savePending({ ...seed, replyReady: false, replyText: '[STUMPED] FIRST. UNFIN', spokenChunks: ['FIRST.'] });
+  store.close();
+  assert.doesNotMatch(readFileSync(stateFile, 'utf8'), /STUMPED|FIRST|UNFIN/);
+  const f = fixture(t, { stateFile, now: Date.now() });
+  f.state.reply = 'First! FINAL.';
+  f.reconnect();
+  await f.tick();
+  assert.deepEqual(f.prompts, [original]);
+  assert.deepEqual(f.speech, ['FINAL.']);
+});
+
+test('a direct-stream lead-in packet alone cannot count as delivered speech', async () => {
+  const frames = new PassThrough({ objectMode: true });
+  const agentTrace = { spoken: '', spokenChunks: [] };
+  const speaker = createStreamingSpeaker({
+    agentTrace, downlinkPacing: false, leadInSilenceMs: 100,
+    device: { audioFormat: 'opus', audioFrameDurationMs: 60, conn: { readyState: 'open', sendJson() {}, sendBinary() {} } },
+    speechProvider: { configured: true, synthesize: assert.fail, synthesizeStream: async () => ({
+      format: 'pcm', sampleRate: 16000, channels: 1, chunks: [Buffer.alloc(3840, 1)],
+    }) },
+    audioCodec: { createPcmStreamEncoder: () => ({
+      writePcm() {}, endInput() {}, abort() { frames.end(); }, [Symbol.asyncIterator]: () => frames[Symbol.asyncIterator](),
+    }) }, logger: {},
+  });
+  try {
+    speaker.pushDelta({ delta: 'FIRST. ' });
+    frames.write(Buffer.from([1]));
+    await settle();
+    assert.deepEqual(agentTrace.spokenChunks, []);
+    frames.write(Buffer.from([2]));
+    await settle();
+    assert.deepEqual(agentTrace.spokenChunks, ['FIRST.']);
+  } finally {
+    frames.end();
+    await speaker.abort();
+  }
+});
+
+for (const timing of ['prequeued', 'late', 'second-started']) {
+  test(`bidi disconnect (${timing}) uses sent audio, not text queued or PCM buffered upstream`, async (t) => {
+    let ws;
+    class SyntheticSocket extends EventTarget {
+      constructor() { super(); ws = this; }
+      sent = [];
+      readyState = 1;
+      send(data) { this.sent.push(JSON.parse(data).event); }
+      close() { this.readyState = 3; }
+      receive(message) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })); }
+    }
+    const frames = new PassThrough({ objectMode: true });
+    const f = fixture(t, {
+      speechProvider: {
+        configured: true, synthesize: assert.fail,
+        openBidirectionalTtsStream: ({ signal }) => openVolcengineTts3BidirectionalSession({
+          signal, apiKey: 'sample', voice: 'unit', wsImpl: SyntheticSocket,
+        }),
+      },
+      audioCodec: { createPcmStreamEncoder: () => ({
+        writePcm() {}, endInput() { frames.end(); }, abort() { frames.end(); },
+        [Symbol.asyncIterator]: () => frames[Symbol.asyncIterator](),
+      }) },
+    });
+    let packets = 0;
+    f.device.audioFormat = 'opus';
+    f.device.conn.sendBinary = () => { packets++; };
+    const turn = f.say(original);
+    await settle();
+    ws.dispatchEvent(new Event('open'));
+    ws.receive({ event: 'ready' });
+    const send = (word) => f.state.delta({ delta: `${word}. ` });
+    send('FIRST');
+    if (timing !== 'late') send('SECOND');
+    await settle();
+    const audio = () => ws.receive({ event: 'audio', audio: Buffer.alloc(3840, 1).toString('base64') });
+    const flushed = () => ws.receive({ event: 'final', reason: 'TTS_STREAM_FINAL_REASON_FLUSHED' });
+    audio();
+    frames.write(Buffer.from([1]));
+    await settle();
+    if (timing === 'late') send('SECOND');
+    send('THIRD');
+    flushed();
+    audio();
+    flushed();
+    audio();
+    await settle();
+    assert.equal(packets, 1);
+    frames.write(Buffer.from([2])); // 120 ms, exactly the first sentence boundary.
+    if (timing === 'second-started') frames.write(Buffer.from([3]));
+    await settle();
+    f.disconnect();
+    await turn;
+    f.reconnect();
+    await f.tick();
+    assert.deepEqual(f.prompts, [original]);
+    assert.deepEqual(f.speech, [timing === 'second-started' ? 'THIRD.' : 'SECOND. THIRD.']);
+    assert.equal(ws.sent.filter((event) => event === 'flush').length, 3);
+  });
+}
 
 test('a repeat-last alias recalls only the pending remainder, not the older completed reply', async (t) => {
   const f = fixture(t);

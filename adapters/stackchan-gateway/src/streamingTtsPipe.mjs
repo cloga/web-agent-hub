@@ -7,6 +7,7 @@ const OPUS_HEAD = Buffer.from('OpusHead', 'ascii');
 const OPUS_TAGS = Buffer.from('OpusTags', 'ascii');
 const MAX_OGG_BUFFER_BYTES = 2 * 1024 * 1024;
 const MAX_STDERR_BYTES = 512;
+const opusFrameMs = (ms) => [10, 20, 40, 60].includes(Number(ms)) ? Number(ms) : 60;
 
 export function resolveStreamingFfmpegBin(ffmpegPath = '') {
   const clean = String(ffmpegPath || '').trim();
@@ -113,7 +114,7 @@ export function createStreamingPcm16ToOpusEncoder({
   const safeInSr = Math.max(8000, Math.min(48000, Math.floor(Number(inputSampleRate) || safeOutSr)));
   const safeOutCh = Math.max(1, Math.min(2, Math.floor(Number(channels) || 1)));
   const safeInCh = Math.max(1, Math.min(2, Math.floor(Number(inputChannels) || 1)));
-  const safeFrameMs = [10, 20, 40, 60].includes(Number(frameDurationMs)) ? Number(frameDurationMs) : 60;
+  const safeFrameMs = opusFrameMs(frameDurationMs);
   const volFilter = buildVolumeFilterArg(volume);
 
   const args = [
@@ -318,6 +319,7 @@ export async function streamDirectTtsToDevice({
   drain = false,
   onBeforeFirstPacket = null,
   onFirstPacket = null,
+  onChunkStarted = null,
   logger = console,
 } = {}) {
   if (!canUseDirectStreamingTts({ device, speechProvider, audioCodec })) {
@@ -382,10 +384,12 @@ export async function streamDirectTtsToDevice({
       ? audioCodec.createPcmStreamEncoder(encOpts)
       : createStreamingPcm16ToOpusEncoder(encOpts);
 
+    let leadInPending = buildLeadInSilencePcm16(encOpts.inputSampleRate, encOpts.inputChannels, leadInSilenceMs);
+    const bytesPerFrame = encOpts.inputSampleRate * encOpts.inputChannels * 2 * opusFrameMs(frameDurationMs) / 1000;
+    const firstSpeechPacket = Math.floor(leadInPending.length / bytesPerFrame) + 1;
     let producerError = null;
     const pumpPromise = (async () => {
       try {
-        let leadInPending = buildLeadInSilencePcm16(encOpts.inputSampleRate, encOpts.inputChannels, leadInSilenceMs);
         for await (const pcmChunk of streamRes.chunks) {
           if (isStaleOrAborted() || streamAbort.signal.aborted) {
             if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Stale audioEpoch'));
@@ -436,6 +440,7 @@ export async function streamDirectTtsToDevice({
             firstPacketMs = Math.max(0, Date.now() - startedAt);
             onFirstPacket?.({ firstPacketMs, provider: streamRes.provider || 'volcengine' });
           }
+          if (count === firstSpeechPacket) onChunkStarted?.(0);
         },
         sendPacket,
       });
@@ -518,6 +523,7 @@ export function createBidirectionalTtsDownlinkSession({
   leadInSilenceMs = pacing ? DEFAULT_LEAD_IN_SILENCE_MS : 0,
   onBeforeFirstPacket = null,
   onFirstPacket = null,
+  onChunkStarted = null,
   onFallbackNeeded = null,
   logger = console,
 } = {}) {
@@ -551,6 +557,15 @@ export function createBidirectionalTtsDownlinkSession({
   let fallbackNotified = false;
   let pumpPromise = null;
   const preOpenTexts = [];
+  // FLUSHED gives the end of a text batch in source PCM, not a playback ack.
+  // Advance the next batch only when a sent Opus frame crosses that offset.
+  const starts = [0];
+  let nextChunk = 0;
+  const sendText = (text) => {
+    if (!wsSession.sendText(text)) return false;
+    if (onChunkStarted) wsSession.flush?.((bytes) => starts.push(bytes));
+    return true;
+  };
 
   const notifyFallbackOnce = (err = null, { force = false } = {}) => {
     if (fallbackNotified || (!force && aborted) || isStaleOrAborted() || sentPackets > 0 || beforeHookRan) return;
@@ -591,7 +606,7 @@ export function createBidirectionalTtsDownlinkSession({
       }
       wsSession = session;
       while (preOpenTexts.length > 0 && !aborted) {
-        wsSession.sendText(preOpenTexts.shift());
+        sendText(preOpenTexts.shift());
       }
       if (finishRequested && !aborted) {
         wsSession.finishInput();
@@ -639,12 +654,16 @@ export function createBidirectionalTtsDownlinkSession({
           ? audioCodec.createPcmStreamEncoder(encOpts)
           : createStreamingPcm16ToOpusEncoder(encOpts);
 
+        const bytesPerFrame = encOpts.inputSampleRate * encOpts.inputChannels * 2 * opusFrameMs(frameDurationMs) / 1000;
+        let fedBytes = 0;
+        let leadInPending = buildLeadInSilencePcm16(encOpts.inputSampleRate, encOpts.inputChannels, leadInSilenceMs);
+        const leadBytes = leadInPending.length;
         let producerError = null;
         const feedPcm = (async () => {
           try {
-            let leadInPending = buildLeadInSilencePcm16(encOpts.inputSampleRate, encOpts.inputChannels, leadInSilenceMs);
             for await (const pcmChunk of session) {
               if (aborted || isStaleOrAborted() || sessionAbort.signal.aborted) { teardownNow(true); return; }
+              fedBytes += pcmChunk.length;
               const outChunk = leadInPending.length > 0 && pcmChunk?.length > 0 ? Buffer.concat([leadInPending, pcmChunk]) : pcmChunk;
               if (leadInPending.length > 0 && pcmChunk?.length > 0) leadInPending = Buffer.alloc(0);
               await encoder.writePcm(outChunk);
@@ -676,6 +695,10 @@ export function createBidirectionalTtsDownlinkSession({
               if (count === 1) {
                 firstPacketMs = firstTextAt !== null ? Math.max(0, Date.now() - firstTextAt) : 0;
                 onFirstPacket?.({ firstPacketMs, provider: session.provider || 'volcengine' });
+              }
+              const delivered = Math.min(fedBytes, count * bytesPerFrame - leadBytes);
+              while (onChunkStarted && nextChunk < starts.length && delivered > starts[nextChunk]) {
+                onChunkStarted(nextChunk++);
               }
             },
             sendPacket,
@@ -735,7 +758,7 @@ export function createBidirectionalTtsDownlinkSession({
     if (openDone && (openUnavailable || !wsSession || wsSession.isClosed())) return false;
     if (firstTextAt === null) firstTextAt = Date.now();
     if (wsSession) {
-      if (!wsSession.sendText(clean)) return false;
+      if (!sendText(clean)) return false;
     } else {
       preOpenTexts.push(clean);
     }
