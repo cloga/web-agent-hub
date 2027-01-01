@@ -90,6 +90,7 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
 
   await adapter.heartbeatOnce();
   assert.equal(heartbeats[0].kind, 'mobile_robot');
+  assert.deepEqual(heartbeats[0].supportedCommands, ['drive', 'stop', 'dock', 'set_led', 'get_diagnostics']);
   assert.equal(heartbeats[0].hardwareReachable, true);
   assert.equal(heartbeats[0].hardwareHealth.battery.level, 65);
   assert.equal(heartbeats[0].hardwareHealth.packVoltageV, 11.4);
@@ -105,6 +106,8 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
   await adapter.heartbeatOnce();
   assert.equal(heartbeats[1].commandResults.length, 2);
   assert.equal(heartbeats[1].commandResults[0].ok, true);
+  assert.equal(heartbeats[1].commandResults[0].action, 'drive');
+  assert.equal(heartbeats[1].commandResults[0].data.effectiveDurationMs, 60);
 
   // Low battery blocks drive
   batteryPct = 10;
@@ -136,6 +139,10 @@ test('rover watchdog runs even before the drive acknowledgement, never drives on
   assert.ok(!calls.includes('drive'));
   assert.equal((await unknown).ok, false);
   await adapter.refreshTelemetry();
+  for (const payload of [{ angularVelocity: 1 }, { velocity: '0.1' }, { velocity: 0.1, angularVelocity: 2.1 }]) {
+    assert.equal((await adapter.executeCommand({ action: 'drive', payload })).ok, false);
+  }
+  assert.ok(!calls.includes('drive'));
   calls.length = 0;
   const pending = drive();
   t.mock.timers.tick(100);

@@ -39,6 +39,7 @@ export const SENSORY_CONNECTOR_ACTIONS = Object.freeze({
 });
 export const SUPPORTED_CONNECTOR_COMMANDS = Object.freeze([
   ...connectorHandlers.keys(),
+  'move_head', 'set_led', 'set_volume',
   ...Object.keys(SENSORY_CONNECTOR_ACTIONS),
   ...Object.values(SENSORY_CONNECTOR_ACTIONS),
 ]);

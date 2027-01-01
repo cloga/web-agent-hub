@@ -16,10 +16,11 @@ const {
   safeTokenEqual, normalizeMac, parseAllowedMacSet, extractRequestEgressIp, sanitizeDeviceLanIpv4,
   normalizeBoardId, normalizeOtaChannel, selectEdgeRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse,
 } = require('../lib/deviceOtaRouter');
-const { normalizeDeviceKind } = require('../lib/deviceCapabilities');
+const { normalizeDeviceKind, GENERIC_DEVICE_ACTIONS, genericCapabilities, agentPayload } = require('../lib/deviceCapabilities');
+const { roverGuard, VOICEPRINT_REQUIRED } = require('../lib/deviceVoiceRoverGuard');
 const { sessionHasImage } = require('../lib/deviceScreenImage');
 const { PHONE_COMMANDS } = require('../lib/devicePhoneSanitizer');
-const { phoneAccessError, hasWritableOwnerTurn } = require('../lib/devicePhoneAccess');
+const { phoneAccessError } = require('../lib/devicePhoneAccess');
 const { CHIEF_READONLY, deniesChiefMutation } = require('../lib/chiefTurnAccess');
 const { NETEASE_AUTH_MUTATION_ACTIONS, BILIBILI_AUTH_MUTATION_ACTIONS, isKidBlockedSmartHomeControl } = require('../lib/deviceConnectorSanitizer');
 const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
@@ -30,8 +31,8 @@ const MAX_HEARTBEAT_USAGE_DELTA_ENTRIES = 24;
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set([
   ...PHONE_COMMANDS,
-  'drive', 'stop',
-  'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics',
+  ...GENERIC_DEVICE_ACTIONS,
+  'capture_photo', 'speak', 'bind_werewolf', 'unbind_werewolf',
   'smart_home_status', 'smart_home_list', 'smart_home_control', 'music_control', 'netease_status', 'bilibili_status',
   'weather_get', 'device_show_image', 'screen_push',
   'music_assistant_status', 'music_assistant_players', 'music_assistant_play', 'music_assistant_control',
@@ -139,6 +140,7 @@ function withConnectorCapabilities(projection, byId, siblingRelays) {
   const target = byId.get(targetId);
   return {
     ...view,
+    capabilities: genericCapabilities(device.kind, target.supportedCommands),
     ...(target.version ? { connectorGatewayVersion: target.version } : {}),
     ...(target.supportedCommands ? { supportedCommands: target.supportedCommands } : {}),
   };
@@ -243,9 +245,22 @@ async function handlePostDeviceCommand(request) {
   if (!canMemberAccessAgentNode(member, device.hostId, agentNode)) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden' } };
   }
-  if (normalizeDeviceKind(device.kind) === 'mobile_robot' && ['drive', 'set_led'].includes(body.action)) {
-    if (member.role !== ROLES.OWNER || (viaHost && (body.sessionId !== caller.sessionId || !await hasWritableOwnerTurn(store, caller)))) {
-      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Writable rover owner session required.' } };
+  const kind = normalizeDeviceKind(device.kind);
+  let rover;
+  if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led'].includes(body.action)) {
+    rover = await roverGuard(store, caller, body.sourceTurnId);
+    if (!rover) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: VOICEPRINT_REQUIRED };
+  }
+  const ownerOnly = (kind === 'mobile_robot' && ['drive', 'patrol', 'set_led'].includes(body.action))
+    || (kind === 'camera' && ['privacy_mode', 'stream_control'].includes(body.action));
+  if (ownerOnly && (member.role !== ROLES.OWNER || (viaHost && body.sessionId !== caller.sessionId))) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Device command requires the calling owner session.' } };
+  }
+  if (viaHost && GENERIC_DEVICE_ACTIONS.includes(body.action)) {
+    effectivePayload = agentPayload(kind, body.action, effectivePayload, rover?.conservative);
+    const envelopeKeys = ['sessionId', 'action', 'payload', 'sourceMessageId', 'sourceTurnId'];
+    if (!effectivePayload || Object.keys(body).some(key => !envelopeKeys.includes(key))) {
+      return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid device command payload.' } };
     }
   }
   if (body.action === 'trigger_update' && member.role !== ROLES.OWNER) {
@@ -345,6 +360,7 @@ async function handlePostDeviceCommand(request) {
   const result = await dispatchDeviceCommand(store, {
     deviceId,
     expectedKind: device.kind, viaHost,
+    permitsRover: rover?.permits,
     action: body.action,
     payload: effectivePayload,
     requestedBy,
@@ -354,6 +370,7 @@ async function handlePostDeviceCommand(request) {
     ...(captureUploadGrant !== undefined ? { captureUploadGrant } : {}),
   });
   if (!result.ok) {
+    if (result.code === VOICEPRINT_REQUIRED.code) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: VOICEPRINT_REQUIRED };
     const code = body.action === 'screen_push' && result.code;
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error, ...(code && { code }) } };
   }

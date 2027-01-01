@@ -3,7 +3,7 @@ import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
 import { buildDeviceDiagnosticsTool } from './device-diagnostics.mjs';
 import { buildScreenImageTool } from './device-screen-image.mjs';
 import { buildPhoneTools } from './phone-tools.mjs';
-import { buildRoverTools } from './rover-tools.mjs';
+import { buildDeviceCommand, buildListDevices } from './device-command.mjs';
 import { buildScreenPushTools } from './device-screen-push.mjs';
 
 const TV_REMOTE_ACTIONS = Object.freeze([
@@ -20,10 +20,9 @@ export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
 ]);
 
 export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
-  'list_devices', 'device_get_diagnostics', 'device_take_photo',
+  'list_devices', 'device_command', 'device_get_diagnostics', 'device_take_photo',
   'device_move_head', 'device_set_led', 'device_set_volume',
   'werewolf_start_game', 'werewolf_get_status', 'werewolf_stop_game',
-  'rover_status', 'rover_stop',
   ...GLOBAL_CONNECTOR_TOOL_NAMES,
 ]);
 
@@ -87,7 +86,7 @@ async function resolveTargetDeviceId(lookup, sessionId, explicitDeviceId = '', p
   return { ok: true, deviceId: byKind.deviceId };
 }
 
-async function sendDeviceCommand(bridge, lookup, { sessionId, deviceId = '', action, payload = {}, preferKind = 'stackchan' }) {
+async function sendDeviceCommand(bridge, lookup, { sessionId, sourceTurnId, deviceId = '', action, payload = {}, preferKind = 'stackchan', signal = lookup.signal }) {
   const resolved = await resolveTargetDeviceId(lookup, sessionId, deviceId, preferKind);
   if (!resolved.ok) {
     lookup.invalidate();
@@ -100,8 +99,8 @@ async function sendDeviceCommand(bridge, lookup, { sessionId, deviceId = '', act
     res = await bridge._hubApiRequest(
       'POST',
       `/api/devices/${encodeURIComponent(resolved.deviceId)}/command`,
-      { sessionId, action, payload },
-      { timeoutMs: 12_000, signal: lookup.signal },
+      { sessionId, action, payload, ...(sourceTurnId ? { sourceTurnId } : {}) },
+      { timeoutMs: 12_000, signal },
     );
   } finally {
     if (mutation || !res?.ok || res.data?.ok !== true || !res.data.deviceOnline) lookup.invalidate();
@@ -207,7 +206,7 @@ export function buildDeviceSensoryTools(bridge, {
   sessionId,
   member, executionMode, phaseProfile,
   turnId = '',
-  memberId = '',
+  memberId = member?.memberId || '',
   workspaceDir = '',
   signal = null,
   onTool = null,
@@ -223,38 +222,9 @@ export function buildDeviceSensoryTools(bridge, {
   const dispatchDeviceCommand = (client, command) => sendDeviceCommand(client, lookup, command);
 
   return [
-    {
-      name: 'list_devices',
-      description: 'List accessible physical devices (StackChan, cameras and mobile robots), including online status, connected hardware, volume, and bound session.',
-      parameters: { type: 'object', additionalProperties: false, properties: {
-        includeDiagnostics: { type: 'boolean', default: false, description: 'Include detailed diagnostics only when needed.' },
-      } },
-      async execute({ includeDiagnostics = false } = {}) {
-        notify('查询可用物理外设状态…');
-        const res = await lookup.list();
-        if (!res.ok) return { ok: false, error: res.error };
-        return {
-          ok: true,
-          devices: res.devices.map((d) => ({
-            deviceId: d.deviceId,
-            displayName: d.displayName,
-            kind: d.kind,
-            online: d.online,
-            hardwareCount: Array.isArray(d.connectedHardware) ? d.connectedHardware.length : 0,
-            volume: d.volume,
-            activeSessionId: d.activeSession?.sessionId || '',
-            ...(d.activeRelay?.displayName ? { activeRelay: d.activeRelay.displayName } : {}),
-            ...(Array.isArray(d.relays) && d.relays.length > 0 ? { relayCount: d.relays.length } : {}),
-            ...(includeDiagnostics === true && d.diagnostics ? { diagnostics: d.diagnostics } : {}),
-          })),
-        };
-      },
-    },
     buildDeviceDiagnosticsTool({
       bridge, sessionId: sid, signal, lookup, notify, dispatchDeviceCommand, waitForDeviceCommandResult,
     }),
-    ...buildRoverTools(bridge, { sessionId: sid, turnId, member, memberId, executionMode, phaseProfile,
-      signal, lookup, dispatchDeviceCommand, waitForDeviceCommandResult }),
     buildDevicePhotoTool({
       bridge, sessionId: sid, turnId, memberId, workspaceDir, signal, onToolAttachments,
       photoWaitTimeoutMs, photoPollIntervalMs, notify, dispatchDeviceCommand, waitForDeviceCommandResult,
@@ -520,7 +490,7 @@ export function buildGlobalConnectorTools(bridge, {
   sessionId,
   member, executionMode, phaseProfile,
   turnId = '',
-  memberId = '',
+  memberId = member?.memberId || '',
   workspaceDir = '',
   onToolAttachments = null,
   signal = null,
@@ -533,6 +503,11 @@ export function buildGlobalConnectorTools(bridge, {
   if (!sid) return [];
   const lookup = sharedLookup ?? createDeviceLookup(bridge, sid, deviceCacheTtlMs, signal);
   const notify = (text) => { if (typeof onTool === 'function') onTool(text); };
+  // Chief also runs background callbacks. Only a matching interactive envelope grants physical tools.
+  const active = bridge.activeTurns?.get(turnId);
+  const chief = active?.sessionId === sid && active.member?.memberId === memberId ? active.member : null;
+  const deviceMode = sharedLookup ? executionMode : chief?.deviceCommandMode;
+  const allowDevices = executionMode !== 'no_tools' && (sharedLookup || ['readonly', 'hitl', 'autopilot'].includes(deviceMode));
   const dispatchAndWaitConnectorCommand = async (client, command) => {
     let result;
     try {
@@ -552,6 +527,12 @@ export function buildGlobalConnectorTools(bridge, {
   };
 
   return [
+    ...(allowDevices ? [
+      buildListDevices(lookup, notify),
+      buildDeviceCommand(bridge, { sessionId: sid, turnId, member: sharedLookup ? member : chief, memberId,
+        executionMode: deviceMode, phaseProfile, signal, lookup,
+        dispatch: (client, command) => sendDeviceCommand(client, lookup, command), wait: waitForDeviceCommandResult }),
+    ] : []),
     buildCloudCostTool(bridge, { sessionId: sid, onTool }),
     buildScreenImageTool((deviceId, payload) => runConnector('device_show_image', deviceId, payload, '等待设备显示图片回执超时。')),
     ...buildScreenPushTools(bridge, { sessionId: sid, turnId, member, dispatch: runConnector }),

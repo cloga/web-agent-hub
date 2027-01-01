@@ -87,7 +87,7 @@ function sanitizeSupportedCommands(raw) {
     commands.add(command);
     if (commands.size === 64) break;
   }
-  return commands.size > 0 ? [...commands] : undefined;
+  return commands.size > 0 || raw.length === 0 ? [...commands] : undefined;
 }
 
 function isPlainObject(value) {

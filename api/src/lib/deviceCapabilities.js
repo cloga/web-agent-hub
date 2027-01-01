@@ -81,6 +81,52 @@ const ALLOWED_SPEED_PRESETS = Object.freeze(['', 'fast', 'balanced', 'deep']);
 
 const MOBILE_ROBOT_COMMAND_ACTIONS = Object.freeze(['drive', 'patrol', 'stop', 'dock']);
 
+const AGENT_FIELDS = Object.freeze({
+  drive: ['velocity', 'angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct'],
+  stop: [], dock: [],
+  set_led: ['red', 'green', 'blue', 'brightness'],
+  move_head: ['yaw', 'pitch', 'speed'],
+  set_volume: ['volume'],
+  stream_control: ['action', 'fps', 'resolution'],
+  privacy_mode: ['enabled'],
+  get_diagnostics: ['sections', 'logLimit', 'asrLimit', 'relayId'],
+});
+const GENERIC_DEVICE_ACTIONS = Object.freeze(Object.keys(AGENT_FIELDS));
+
+function genericCapabilities(kind, supported) {
+  const normalized = normalizeDeviceKind(kind);
+  if (!Object.hasOwn(DEVICE_KIND_CAPABILITIES, normalized)) return [];
+  return GENERIC_DEVICE_ACTIONS.filter(action => isCommandAllowedForKind(normalized, action)
+    && (!Array.isArray(supported) || supported.includes(action)));
+}
+
+function cameraTelemetry(raw) {
+  return {
+    streaming: typeof raw?.streaming === 'boolean' ? raw.streaming : null,
+    privacyMode: typeof raw?.privacyMode === 'boolean' ? raw.privacyMode : null,
+  };
+}
+
+// Validate before the legacy controller sanitizer can coerce numbers or strip unknown fields.
+function agentPayload(kind, action, payload = {}, conservative = false) {
+  if (!Object.hasOwn(AGENT_FIELDS, action) || !payload || typeof payload !== 'object' || Array.isArray(payload)
+    || Object.keys(payload).some(key => !AGENT_FIELDS[action].includes(key))) return null;
+  if (action === 'drive') {
+    if (!Number.isFinite(payload.velocity) || Math.abs(payload.velocity) > 0.5
+      || Object.entries(payload).some(([key, value]) => !Number.isFinite(value)
+        || (!['velocity', 'angularVelocity'].includes(key) && !Number.isInteger(value))
+        || value < DRIVE_BOUNDS[key].min || value > DRIVE_BOUNDS[key].max)
+      || (payload.minBatteryPct ?? 15) < 15) return null;
+    const drive = { durationMs: 500, watchdogTimeoutMs: 500, angularVelocity: 0, minBatteryPct: 15, ...payload };
+    if (conservative && (Math.abs(drive.velocity) > 0.25 || Math.abs(drive.angularVelocity) > 1.2
+      || drive.durationMs > 1500)) return null;
+    return drive;
+  }
+  if (action === 'set_led' && payload.brightness !== undefined && kind !== 'mobile_robot') return null;
+  if (['set_led', 'set_volume', 'move_head'].includes(action) && !Object.values(payload).every(Number.isInteger)) return null;
+  return payload;
+}
+
 const DRIVE_BOUNDS = Object.freeze({
   velocity: Object.freeze({ min: -1.0, max: 1.0 }),
   durationMs: Object.freeze({ min: 50, max: 5000 }),
@@ -96,20 +142,13 @@ const PATROL_BOUNDS = Object.freeze({
   minBatteryPct: Object.freeze({ min: 10, max: 100 }),
 });
 
-// Agent motion is intentionally narrower than the manual controller's API envelope.
+// Recheck inside the registry CAS loop, against the latest heartbeat.
 function checkAgentRoverCommand(action, payload, device, online) {
   if (!online || device.hardwareReachable === false) return 'Rover is offline or unreachable.';
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return 'Invalid rover payload.';
-  if (action === 'set_led') {
-    if (Object.hasOwn(payload, 'brightness')) return null; // The kind-specific sanitizer already checked this shape.
-    return Object.keys(payload).length === 3 && ['red', 'green', 'blue'].every(key => Number.isInteger(payload[key]))
-      ? null : 'Invalid rover LED channels.';
-  }
-  if (Object.entries(payload).some(([key, value]) => !Object.hasOwn(DRIVE_BOUNDS, key)
-    || !Number.isFinite(value) || (!['velocity', 'angularVelocity'].includes(key) && !Number.isInteger(value)))
-    || Math.abs(payload.velocity) > 0.5 || (payload.minBatteryPct ?? 15) < 15) return 'Invalid agent drive limits.';
+  if (!agentPayload('mobile_robot', action, payload)) return 'Invalid rover command.';
+  if (action === 'set_led') return null;
   const level = device.diagnostics?.hardwareHealth?.battery?.level;
-  if (!Number.isFinite(level) || level < (payload.minBatteryPct ?? 15)) return 'Rover battery unknown or below minimum.';
+  if (!Number.isFinite(level) || level > 100 || level < (payload.minBatteryPct ?? 15)) return 'Rover battery unknown or below minimum.';
   return null;
 }
 
@@ -196,6 +235,7 @@ function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
 }
 
 module.exports = {
+  GENERIC_DEVICE_ACTIONS, genericCapabilities, agentPayload, cameraTelemetry,
   CORE_DEVICE_COMMANDS,
   CONNECTOR_DEVICE_COMMANDS,
   DEVICE_KIND_CAPABILITIES,
