@@ -116,6 +116,7 @@ function createCommandPayloadSanitizer({
     if (action === 'stream_control' || action === 'privacy_mode') return sanitizeCameraControl(action, rawPayload);
     if (action === 'get_diagnostics') return sanitizeDiagnosticsCommand(rawPayload, sanitizeDeviceId);
     if (CONNECTOR_COMMAND_ACTIONS.has(action)) return sanitizeConnectorCommandPayload(action, {}, rawPayload);
+    if (MOBILE_ROBOT_COMMAND_ACTIONS.includes(action)) return sanitizeMobileRobotCommand(action, {}, rawPayload);
     const out = {};
     for (const [key, val] of Object.entries(rawPayload)) {
       if (Object.keys(out).length >= 16) break;
@@ -404,9 +405,6 @@ function createCommandPayloadSanitizer({
         out.target = effectiveTarget;
         if (effectiveNewName) out.newName = effectiveNewName;
       }
-    }
-    if (MOBILE_ROBOT_COMMAND_ACTIONS.includes(action)) {
-      return sanitizeMobileRobotCommand(action, out, rawPayload);
     }
     return { ok: true, payload: out };
   };

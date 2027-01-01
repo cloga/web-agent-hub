@@ -1,22 +1,32 @@
 (function () {
+  'use strict';
+
   const SPEED_PRESETS = [
     { id: 'slow', label: '慢速 0.15', velocity: 0.15, angular: 0.45 },
     { id: 'normal', label: '常规 0.25', velocity: 0.25, angular: 0.7 },
     { id: 'fast', label: '快速 0.40', velocity: 0.4, angular: 1.0 },
   ];
-  const DURATION_PRESETS = [
-    { ms: 500, label: '0.5s' },
-    { ms: 1000, label: '1.0s' },
-    { ms: 2000, label: '2.0s' },
-  ];
+  const DURATION_PRESETS = [{ ms: 500, label: '0.5s' }, { ms: 1000, label: '1.0s' }, { ms: 2000, label: '2.0s' }];
+  const LED_PRESETS = [{ brightness: 0, label: '关' }, { brightness: 85, label: '弱' }, { brightness: 170, label: '中' }, { brightness: 255, label: '强' }];
+  const CONTROL_MODES = [{ id: 'tap', label: '点按定距' }, { id: 'hold', label: '按住直行' }];
+  const COMPASS_SECTORS = ['北', '东北', '东', '东南', '南', '西南', '西', '西北'];
+  const DIRECTION_LABELS = { forward: '前进', backward: '后退', left: '左转', right: '右转' };
+  const KEY_TO_DIRECTION = { w: 'forward', arrowup: 'forward', s: 'backward', arrowdown: 'backward', a: 'left', arrowleft: 'left', d: 'right', arrowright: 'right' };
   const DEFAULT_WATCHDOG_MS = 500;
   const DEFAULT_MIN_BATTERY_PCT = 15;
+  const HOLD_DRIVE_DURATION_MS = 1200;
+  const HOLD_RENEW_INTERVAL_MS = 700;
+  const LIVE_TELEMETRY_POLL_MS = 3000;
+  const RECEIPT_POLL_INTERVAL_MS = 400;
+  const RECEIPT_TIMEOUT_MS = 6000;
+  const OLED_MAX_LEN = 24;
 
   const uiPrefs = new Map();
+  const activeControllers = new Map();
 
   function getPrefs(deviceId) {
     if (!uiPrefs.has(deviceId)) {
-      uiPrefs.set(deviceId, { speedId: 'normal', durationMs: 1000, ledOn: false, ledAt: 0, traces: [] });
+      uiPrefs.set(deviceId, { speedId: 'normal', durationMs: 1000, controlMode: 'tap', ledBrightness: 0, ledAt: 0, traces: [], oledLine: 0, oledText: '', statusText: '', statusTone: '' });
     }
     return uiPrefs.get(deviceId);
   }
@@ -26,30 +36,6 @@
     if (className) el.className = className;
     if (text !== undefined && text !== null) el.textContent = String(text);
     return el;
-  }
-
-  async function waitForReceipt(deviceId, commandId, action) {
-    const deadline = Date.now() + 10000;
-    let delay = 150;
-    while (Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, Math.min(delay, deadline - Date.now())));
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`, {
-        credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(remaining),
-      });
-      if (!res.ok) throw new Error(`查询回执失败（HTTP ${res.status}）`);
-      const body = await res.json();
-      if (body.status === 'expired') throw new Error('指令已过期或被急停取消');
-      if (body.status === 'completed') {
-        const result = body.result;
-        if (result?.commandId !== commandId || (body.deviceId && body.deviceId !== deviceId)
-          || (result.action && result.action !== action)) throw new Error('指令回执不匹配');
-        return result;
-      }
-      delay = Math.min(1000, Math.round(delay * 1.5));
-    }
-    throw new Error('等待回执超时，请确认小车状态，勿重复发送');
   }
 
   function describeResult(label, result) {
@@ -73,7 +59,7 @@
       const at = Date.parse(trace.createdAt);
       if (trace.action === 'set_led' && trace.status === 'completed' && trace.ok === true
         && Number.isInteger(trace.data?.pwm) && at >= prefs.ledAt && !prefs.ledPending) {
-        prefs.ledOn = trace.data.pwm > 0;
+        prefs.ledBrightness = trace.data.pwm;
         prefs.ledAt = at;
       }
       const label = existing?.label || labels[trace.action] || trace.action;
@@ -87,40 +73,56 @@
     prefs.traces.splice(5);
   }
 
-  async function sendAction(device, ctx, prefs, action, payload, label) {
-    const item = { action, label, text: `正在发送：${label}`, local: true, at: Date.now() };
-    prefs.traces.unshift(item);
-    prefs.traces.splice(5);
-    if (action === 'set_led') prefs.ledPending = true;
-    prefs.update();
-    try {
-      const queued = await ctx.sendCommand(device, action, payload, label);
-      if (!queued?.ok) throw new Error(queued?.error || '指令发送失败');
-      item.commandId = queued.commandId;
-      if (queued.deviceOnline === false) throw new Error('小车离线，无法确认执行');
-      if (!item.commandId) throw new Error('未收到指令编号，无法确认执行');
-      item.text = `排队执行中（${item.commandId}）…`;
-      prefs.update();
-      const result = await waitForReceipt(device.deviceId, item.commandId, action);
-      item.failed = result.ok !== true;
-      item.text = describeResult(label, { ...result, action });
-      if (!item.failed && action === 'set_led') {
-        prefs.ledOn = (result.data?.pwm ?? payload.brightness) > 0;
-        prefs.ledAt = Date.parse(queued.data?.command?.createdAt) || item.at;
-      }
-    } catch (err) {
-      item.failed = true;
-      item.text = err.name === 'TimeoutError' ? '等待回执超时，请确认小车状态' : err.message || '无法确认执行';
-    } finally {
-      item.finished = true;
-      if (action === 'set_led') prefs.ledPending = false;
-      prefs.update();
+  function buildChipRow({ label, items, activeValue, dataKey, onSelect }) {
+    const row = createEl('div', 'rover-ws-row');
+    row.appendChild(createEl('span', 'rover-ws-metric-label', label));
+    const seg = createEl('div', 'rover-ws-seg');
+    const chips = [];
+    for (const item of items) {
+      const valStr = String(item.value);
+      const chip = createEl('button', `rover-ws-chip${valStr === String(activeValue) ? ' rover-ws-chip-active' : ''}`, item.label);
+      chip.type = 'button';
+      chip.dataset[dataKey] = valStr;
+      chip.addEventListener('click', () => {
+        for (const c of chips) c.classList.toggle('rover-ws-chip-active', c.dataset[dataKey] === valStr);
+        onSelect(item);
+      });
+      chips.push(chip);
+      seg.appendChild(chip);
     }
+    row.appendChild(seg);
+    return { row, chips };
   }
 
-  function buildDrivePayload(direction, prefs) {
+  function createPadSvg(kind) {
+    if (typeof document.createElementNS !== 'function') return null;
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'rover-ws-pad-icon');
+    svg.setAttribute('viewBox', '0 0 20 20');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    const paths = {
+      forward: 'M10 15V5M5.5 9.5L10 5l4.5 4.5',
+      backward: 'M10 5v10M5.5 10.5L10 15l4.5-4.5',
+      left: 'M15 10H5M9.5 5.5L5 10l4.5 4.5',
+      right: 'M5 10h10M10.5 5.5L15 10l-4.5 4.5',
+      stop: 'M7 3h6l4 4v6l-4 4H7l-4-4V7l4-4z',
+    };
+    const pathEl = document.createElementNS(ns, 'path');
+    pathEl.setAttribute('d', paths[kind] || paths.stop);
+    pathEl.setAttribute('stroke', 'currentColor');
+    pathEl.setAttribute('stroke-width', '1.8');
+    pathEl.setAttribute('stroke-linecap', 'round');
+    pathEl.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(pathEl);
+    return svg;
+  }
+
+  function buildDrivePayload(direction, prefs, durationOverrideMs = null) {
     const preset = SPEED_PRESETS.find((p) => p.id === prefs.speedId) || SPEED_PRESETS[1];
-    const durationMs = Math.max(50, Math.min(5000, Number(prefs.durationMs) || 1000));
+    const rawDur = durationOverrideMs !== null && durationOverrideMs !== undefined ? durationOverrideMs : prefs.durationMs;
+    const durationMs = Math.max(50, Math.min(5000, Number(rawDur) || 1000));
     let velocity = 0;
     let angularVelocity = 0;
     if (direction === 'forward') velocity = preset.velocity;
@@ -136,11 +138,40 @@
     };
   }
 
-  function renderRoverCard(device, ctx = {}) {
-    const prefs = getPrefs(device.deviceId);
-    mergeRecent(prefs, device.commandTraces || []);
-    const online = Boolean(device.online);
-    const hw = (device.diagnostics?.hardwareHealth && typeof device.diagnostics.hardwareHealth === 'object')
+  function classifyTilt(imu) {
+    if (!imu || typeof imu !== 'object') return { label: '无姿态', tone: 'muted', maxDeg: null };
+    const roll = Number(imu.roll);
+    const pitch = Number(imu.pitch);
+    if (!Number.isFinite(roll) && !Number.isFinite(pitch)) return { label: '无姿态', tone: 'muted', maxDeg: null };
+    const maxDeg = Math.round(Math.max(Number.isFinite(roll) ? Math.abs(roll) : 0, Number.isFinite(pitch) ? Math.abs(pitch) : 0) * 10) / 10;
+    if (maxDeg >= 30) return { label: `高倾角 ${maxDeg}°`, tone: 'danger', maxDeg };
+    if (maxDeg >= 15) return { label: `坡度 ${maxDeg}°`, tone: 'warn', maxDeg };
+    return { label: `平稳 ${maxDeg}°`, tone: 'ok', maxDeg };
+  }
+
+  function formatCompassHeading(yaw) {
+    const num = Number(yaw);
+    if (!Number.isFinite(num)) return '--';
+    const norm = ((num % 360) + 360) % 360;
+    const idx = Math.round(norm / 45) % 8;
+    return `${COMPASS_SECTORS[idx]} ${Math.round(num)}°`;
+  }
+
+  function formatUptime(seconds) {
+    const s = Math.floor(Number(seconds));
+    if (!Number.isFinite(s) || s <= 0) return '';
+    if (s < 60) return `运行 ${s}s`;
+    const mins = Math.floor(s / 60);
+    if (mins < 60) return `运行 ${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    return remM > 0 ? `运行 ${hrs}h ${remM}m` : `运行 ${hrs}h`;
+  }
+
+  function extractRoverTelemetry(device) {
+    const online = Boolean(device?.online);
+    const reachable = device?.hardwareReachable !== false;
+    const hw = (device?.diagnostics?.hardwareHealth && typeof device.diagnostics.hardwareHealth === 'object')
       ? device.diagnostics.hardwareHealth
       : {};
     const batteryPct = typeof hw.batteryLevel === 'number'
@@ -151,121 +182,531 @@
       : (typeof hw.battery?.voltageMv === 'number' ? Math.round((hw.battery.voltageMv / 1000) * 100) / 100 : null);
     const tempC = typeof hw.tempC === 'number' ? hw.tempC : null;
     const imu = (hw.imu && typeof hw.imu === 'object') ? hw.imu : null;
-    const reachable = device.hardwareReachable !== false;
-    const disabled = !online || Boolean(ctx.isBusy);
+    const uptimeS = typeof hw.uptimeS === 'number' && hw.uptimeS > 0 ? hw.uptimeS : null;
+    const roverHost = Array.isArray(device?.connectedHardware) && device.connectedHardware[0]?.id
+      ? String(device.connectedHardware[0].id)
+      : '';
+    const presenceLabels = window.DeviceWorkspaceUi?.getPresenceLabels?.(device, false);
+    const presence = presenceLabels?.presence || (!online || !reachable ? 'offline' : 'online');
+    const badgeText = presenceLabels?.badge || (presence === 'online' ? '在线' : '离线');
+    const healthLabel = String(device?.diagnostics?.availability?.primaryAttribution?.label || '').trim();
+    const stateText = !online ? '网关离线' : (!reachable ? '底盘失联' : (hw.moving ? '行驶中' : '待机'));
+    const canDrive = online && reachable;
+    return {
+      online,
+      reachable,
+      canDrive,
+      presence,
+      badgeText,
+      batteryPct,
+      voltage,
+      tempC,
+      imu,
+      moving: Boolean(hw.moving),
+      uptimeS,
+      roverHost,
+      healthLabel,
+      stateText,
+      tilt: classifyTilt(imu),
+      heading: imu && imu.yaw !== null && imu.yaw !== undefined ? formatCompassHeading(imu.yaw) : '--',
+    };
+  }
+
+  function isEditableTarget(target) {
+    if (!target || typeof target !== 'object') return false;
+    const tag = String(target.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function delayMs(ms, signal) {
+    return new Promise((resolve) => {
+      if (signal?.aborted) { resolve(); return; }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener?.('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+    });
+  }
+
+  function stopDevice(deviceId, opts = {}) {
+    const id = String(deviceId || '').trim();
+    if (!id) return;
+    const ctrl = activeControllers.get(id);
+    if (ctrl) {
+      ctrl.dispose();
+      activeControllers.delete(id);
+    }
+    if (opts?.dispose) uiPrefs.delete(id);
+  }
+
+  function stopAll() {
+    for (const [, ctrl] of activeControllers.entries()) {
+      ctrl.dispose();
+    }
+    activeControllers.clear();
+  }
+
+  function renderRoverCard(device, ctx = {}) {
+    const deviceId = String(device?.deviceId || '');
+    stopDevice(deviceId);
+
+    const prefs = getPrefs(deviceId);
+    mergeRecent(prefs, device.commandTraces || []);
+    let currentDevice = device;
+    let tel = extractRoverTelemetry(currentDevice);
+    let disposed = false;
+    let seenConnected = false;
+    let holdDirection = '';
+    let holdTimer = null;
+    let livePollTimer = null;
+    let livePollInFlight = false;
+    let pollAbort = null;
+    let commandSeq = 0;
+
+    const fetchFn = typeof ctx.fetchImpl === 'function'
+      ? ctx.fetchImpl
+      : (typeof ctx.sendCommand === 'function' ? null : (typeof fetch === 'function' ? fetch.bind(globalThis) : null));
+    const receiptPollMs = Number(ctx.receiptPollMs) > 0 ? Number(ctx.receiptPollMs) : RECEIPT_POLL_INTERVAL_MS;
+    const receiptTimeoutMs = Number(ctx.receiptTimeoutMs) > 0 ? Number(ctx.receiptTimeoutMs) : RECEIPT_TIMEOUT_MS;
+    const livePollMs = ctx.livePollMs === 0 ? 0 : (Number(ctx.livePollMs) > 0 ? Number(ctx.livePollMs) : LIVE_TELEMETRY_POLL_MS);
 
     const card = createEl('section', 'rover-ws');
-    card.dataset.roverWorkspace = device.deviceId;
+    card.dataset.roverWorkspace = deviceId;
 
     // Header
     const header = createEl('div', 'rover-ws-header');
     const titleGroup = createEl('div', 'rover-ws-title-group');
-    titleGroup.appendChild(createEl('h3', 'rover-ws-title', device.displayName || device.deviceId));
-    titleGroup.appendChild(createEl('span', `rover-ws-badge ${online ? 'rover-ws-badge-online' : ''}`, online ? '在线' : '离线'));
-    if (batteryPct !== null) {
-      const batText = voltage !== null ? `${batteryPct}% · ${voltage.toFixed(2)}V` : `${batteryPct}%`;
-      const lowClass = batteryPct < DEFAULT_MIN_BATTERY_PCT ? 'rover-ws-badge-low' : '';
-      titleGroup.appendChild(createEl('span', `rover-ws-badge ${lowClass}`, batText));
-    }
+    titleGroup.appendChild(createEl('h3', 'rover-ws-title', currentDevice.displayName || deviceId));
+    const presenceBadge = createEl('span', `rover-ws-badge is-${tel.presence}`, tel.badgeText);
+    presenceBadge.dataset.roverPresenceBadge = '1';
+    titleGroup.appendChild(presenceBadge);
+
+    const batPill = createEl('span', 'rover-ws-badge', '');
+    batPill.dataset.roverBatteryBadge = '1';
+    titleGroup.appendChild(batPill);
     header.appendChild(titleGroup);
+
+    const metaGroup = createEl('div', 'rover-ws-meta-group');
+    const hostBadge = createEl('span', 'rover-ws-badge', '');
+    hostBadge.dataset.roverHostBadge = '1';
+    metaGroup.appendChild(hostBadge);
+    const uptimeBadge = createEl('span', 'rover-ws-badge', '');
+    uptimeBadge.dataset.roverUptimeBadge = '1';
+    metaGroup.appendChild(uptimeBadge);
+    header.appendChild(metaGroup);
     card.appendChild(header);
 
-    // Telemetry grid
+    // Telemetry Dashboard
     const metrics = createEl('div', 'rover-ws-metrics');
-    const addMetric = (label, value) => {
-      const box = createEl('div', 'rover-ws-metric');
-      box.appendChild(createEl('span', 'rover-ws-metric-label', label));
-      box.appendChild(createEl('span', 'rover-ws-metric-value', value));
-      metrics.appendChild(box);
-    };
-    addMetric('电量 / 电压', batteryPct !== null ? `${batteryPct}% (${voltage !== null ? `${voltage.toFixed(2)}V` : '--'})` : '未上报');
-    addMetric('姿态 (R/P/Y)', imu && imu.yaw !== null ? `${imu.roll ?? 0}° / ${imu.pitch ?? 0}° / ${imu.yaw ?? 0}°` : '--');
-    addMetric('温度', tempC !== null ? `${tempC}°C` : '--');
-    addMetric('状态', hw.moving ? '行驶中' : (!reachable ? '底盘失联' : '待机'));
+
+    // 1. Battery & Voltage Gauge
+    const batCard = createEl('div', 'rover-ws-metric');
+    batCard.appendChild(createEl('span', 'rover-ws-metric-label', '电量 / 电压'));
+    const batValEl = createEl('span', 'rover-ws-metric-value', '');
+    batValEl.dataset.roverMetric = 'battery';
+    batCard.appendChild(batValEl);
+    const batBar = createEl('progress', 'rover-ws-bat-bar');
+    batBar.max = 100;
+    batBar.value = 0;
+    batBar.dataset.roverBatteryBar = '1';
+    batCard.appendChild(batBar);
+    metrics.appendChild(batCard);
+
+    // 2. Attitude & Tilt Risk
+    const imuCard = createEl('div', 'rover-ws-metric');
+    const imuTop = createEl('div', 'rover-ws-metric-top');
+    imuTop.appendChild(createEl('span', 'rover-ws-metric-label', '姿态 (R/P/Y)'));
+    const tiltPill = createEl('span', 'rover-ws-tilt-pill', '');
+    tiltPill.dataset.roverTiltPill = '1';
+    imuTop.appendChild(tiltPill);
+    imuCard.appendChild(imuTop);
+    const imuValEl = createEl('span', 'rover-ws-metric-value', '');
+    imuValEl.dataset.roverMetric = 'imu';
+    imuCard.appendChild(imuValEl);
+    const headingSub = createEl('span', 'rover-ws-metric-sub', '');
+    headingSub.dataset.roverHeading = '1';
+    imuCard.appendChild(headingSub);
+    metrics.appendChild(imuCard);
+
+    // 3. Temperature & Chassis State
+    const stateCard = createEl('div', 'rover-ws-metric');
+    stateCard.appendChild(createEl('span', 'rover-ws-metric-label', '底盘状态 / 温度'));
+    const stateValEl = createEl('span', 'rover-ws-metric-value', '');
+    stateValEl.dataset.roverMetric = 'state';
+    stateCard.appendChild(stateValEl);
+    const tempSub = createEl('span', 'rover-ws-metric-sub', '');
+    tempSub.dataset.roverMetric = 'temp';
+    stateCard.appendChild(tempSub);
+    metrics.appendChild(stateCard);
+
     card.appendChild(metrics);
 
-    const statusLine = createEl('div', 'rover-ws-status');
-    statusLine.role = 'status';
-    const history = createEl('ol', 'rover-ws-history');
-    const send = (action, payload, label) => sendAction(device, ctx, prefs, action, payload, label);
+    // Status & Receipt Line
+    const statusLine = createEl(
+      'div',
+      `rover-ws-status${prefs.statusTone ? ` is-${prefs.statusTone}` : ''}`,
+      prefs.statusText || '安全保护已启用：单次最长 5s，超时自动急停 · 桌面支持 WASD / 方向键 + Space 急停',
+    );
+    statusLine.dataset.roverStatus = '1';
+    statusLine.setAttribute?.('role', 'status');
 
-    // Controls: 3x3 D-pad + Emergency Stop
+    function setStatus(text, tone = '') {
+      prefs.statusText = text;
+      prefs.statusTone = tone;
+      statusLine.textContent = text;
+      statusLine.classList.toggle('is-ok', tone === 'ok');
+      statusLine.classList.toggle('is-error', tone === 'error');
+      statusLine.classList.toggle('is-pending', tone === 'pending');
+    }
+
+    const dirButtons = new Map();
+    let stopBtn = null;
+    let diagBtn = null;
+    let oledSendBtn = null;
+    let oledClearBtn = null;
+    const ledButtons = [];
+
+    function syncControlAvailability() {
+      const driveDisabled = !tel.canDrive || Boolean(ctx.isBusy);
+      for (const [, btn] of dirButtons.entries()) btn.disabled = driveDisabled;
+      if (stopBtn) stopBtn.disabled = !tel.online;
+      for (const btn of ledButtons) btn.disabled = driveDisabled;
+      if (oledSendBtn) oledSendBtn.disabled = driveDisabled;
+      if (oledClearBtn) oledClearBtn.disabled = driveDisabled;
+      if (diagBtn) diagBtn.disabled = !tel.online;
+    }
+
+    function applyTelemetryToDom(nextDevice, updatedLabel = '') {
+      currentDevice = nextDevice;
+      tel = extractRoverTelemetry(currentDevice);
+
+      presenceBadge.textContent = tel.badgeText;
+      presenceBadge.className = `rover-ws-badge is-${tel.presence}`;
+
+      if (tel.batteryPct !== null) {
+        const batText = tel.voltage !== null ? `${tel.batteryPct}% · ${tel.voltage.toFixed(2)}V` : `${tel.batteryPct}%`;
+        batPill.textContent = batText;
+        batPill.className = `rover-ws-badge${tel.batteryPct < DEFAULT_MIN_BATTERY_PCT ? ' rover-ws-badge-low' : ''}`;
+        batValEl.textContent = batText;
+        batBar.value = Math.max(0, Math.min(100, tel.batteryPct));
+        batBar.className = `rover-ws-bat-bar ${tel.batteryPct < DEFAULT_MIN_BATTERY_PCT ? 'is-low' : (tel.batteryPct < 30 ? 'is-warn' : 'is-ok')}`;
+      } else {
+        batPill.textContent = '电量未上报';
+        batPill.className = 'rover-ws-badge';
+        batValEl.textContent = '未上报';
+        batBar.value = 0;
+        batBar.className = 'rover-ws-bat-bar';
+      }
+
+      hostBadge.textContent = tel.roverHost || 'Wi-Fi 底盘';
+      uptimeBadge.textContent = formatUptime(tel.uptimeS) || tel.healthLabel || '安全守护中';
+
+      tiltPill.textContent = tel.tilt.label;
+      tiltPill.className = `rover-ws-tilt-pill is-${tel.tilt.tone}`;
+      imuValEl.textContent = tel.imu && tel.imu.yaw !== null && tel.imu.yaw !== undefined
+        ? `${tel.imu.roll ?? 0}° / ${tel.imu.pitch ?? 0}° / ${tel.imu.yaw ?? 0}°`
+        : '--';
+      headingSub.textContent = `航向：${tel.heading}`;
+
+      stateValEl.textContent = tel.stateText;
+      const tempPart = tel.tempC !== null ? `${tel.tempC}°C` : '温度 --';
+      tempSub.textContent = updatedLabel ? `${tempPart} · ${updatedLabel}` : tempPart;
+
+      syncControlAvailability();
+    }
+
+    async function refreshTelemetryInPlace() {
+      if (disposed || !fetchFn || livePollInFlight) return false;
+      livePollInFlight = true;
+      try {
+        const res = await fetchFn('/api/devices', { credentials: 'same-origin' });
+        if (!res || !res.ok) return false;
+        const data = await res.json().catch(() => null);
+        const list = Array.isArray(data?.devices) ? data.devices : [];
+        const fresh = list.find((d) => d && d.deviceId === deviceId);
+        if (fresh && !disposed) {
+          applyTelemetryToDom(fresh, '刚更新');
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      } finally {
+        livePollInFlight = false;
+      }
+    }
+
+    async function pollCommandReceipt(commandId, pendingLabel, seq, signal) {
+      if (!fetchFn || !commandId) return;
+      const deadline = Date.now() + receiptTimeoutMs;
+      while (!disposed && !signal?.aborted && Date.now() < deadline) {
+        await delayMs(receiptPollMs, signal);
+        if (disposed || signal?.aborted || seq !== commandSeq) return;
+        try {
+          const res = await fetchFn(
+            `/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`,
+            { method: 'GET', credentials: 'same-origin', ...(signal ? { signal } : {}) },
+          );
+          if (!res || !res.ok) continue;
+          const data = await res.json().catch(() => null);
+          if (data?.status === 'completed') {
+            const result = data.result || {};
+            if (result.ok === false) {
+              const errMsg = result.error || '底盘执行失败';
+              setStatus(`✗ ${errMsg}`, 'error');
+              ctx.setFeedback?.(errMsg, 'error');
+            } else {
+              const okText = pendingLabel.replace(/^已发送[:：]?|^正在/, '✓ 已完成：');
+              setStatus(okText, 'ok');
+            }
+            void refreshTelemetryInPlace();
+            return;
+          }
+        } catch {
+          if (signal?.aborted) return;
+        }
+      }
+    }
+
+    async function sendAction(action, payload, label, opts = {}) {
+      const isStop = action === 'stop';
+      if (isStop) stopHoldLoop({ sendStop: false });
+      if (pollAbort) { pollAbort.abort(); pollAbort = null; }
+      const seq = ++commandSeq;
+      setStatus(label, isStop ? 'ok' : 'pending');
+
+      if (!fetchFn) {
+        ctx.sendCommand?.(currentDevice, action, payload, label, { bypassBusy: isStop || opts.bypassBusy === true });
+        return true;
+      }
+
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      if (controller && !opts.skipReceipt) pollAbort = controller;
+
+      try {
+        const res = await fetchFn(`/api/devices/${encodeURIComponent(deviceId)}/command`, {
+          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, payload }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          const errText = data?.error || `指令失败 (${res.status})`;
+          setStatus(`✗ ${errText}`, 'error');
+          ctx.setFeedback?.(errText, 'error');
+          return false;
+        }
+        const cmdId = data?.command?.commandId || '';
+        if (cmdId && !opts.skipReceipt) void pollCommandReceipt(cmdId, label, seq, controller?.signal);
+        else if (action === 'get_diagnostics') void refreshTelemetryInPlace();
+        return true;
+      } catch (err) {
+        const errText = err?.message ? `发送指令失败：${err.message}` : '网络错误，未能发送指令';
+        setStatus(`✗ ${errText}`, 'error');
+        ctx.setFeedback?.(errText, 'error');
+        return false;
+      }
+    }
+
+    function stopHoldLoop({ sendStop = true } = {}) {
+      const wasHolding = Boolean(holdDirection || holdTimer);
+      if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+      if (holdDirection) {
+        dirButtons.get(holdDirection)?.classList?.toggle('is-pressed', false);
+        holdDirection = '';
+      }
+      if (wasHolding && sendStop && tel.online) void sendAction('stop', {}, '已松手急停', { bypassBusy: true });
+    }
+
+    function startHoldLoop(direction) {
+      if (!tel.canDrive) return;
+      if (holdDirection === direction) return;
+      stopHoldLoop({ sendStop: false });
+      holdDirection = direction;
+      const activeBtn = dirButtons.get(direction);
+      activeBtn?.classList?.toggle('is-pressed', true);
+      const dirName = DIRECTION_LABELS[direction] || direction;
+      const sendPulse = () => {
+        if (disposed || holdDirection !== direction) return;
+        void sendAction(
+          'drive',
+          buildDrivePayload(direction, prefs, HOLD_DRIVE_DURATION_MS),
+          `按住行驶：${dirName}`,
+          { skipReceipt: true },
+        );
+      };
+      sendPulse();
+      holdTimer = setInterval(sendPulse, HOLD_RENEW_INTERVAL_MS);
+    }
+
+    // Driving Controls Deck
     const controls = createEl('div', 'rover-ws-controls');
+
+    // Mode toggle (Tap vs Hold)
+    let durChips = [];
+    const syncDurationChipsMode = () => {
+      const isHold = prefs.controlMode === 'hold';
+      for (const chip of durChips) { chip.disabled = isHold; chip.classList.toggle('is-muted', isHold); }
+    };
+    const { row: modeRow } = buildChipRow({
+      label: '操控模式',
+      items: CONTROL_MODES.map((m) => ({ value: m.id, label: m.label })),
+      activeValue: prefs.controlMode,
+      dataKey: 'roverMode',
+      onSelect: (item) => {
+        stopHoldLoop({ sendStop: true });
+        prefs.controlMode = item.value;
+        syncDurationChipsMode();
+        setStatus(item.value === 'hold' ? '已切换：按住方向键持续行驶，松手自动急停' : '已切换：点按方向键定距行驶');
+      },
+    });
+    controls.appendChild(modeRow);
+
+    // 3x3 D-pad + Lock-Free Emergency Stop
     const dpad = createEl('div', 'rover-ws-dpad');
-    const addSpacer = () => dpad.appendChild(createEl('span', ''));
-    const addPadBtn = (label, actionAttr, isStop, onClick) => {
-      const btn = createEl('button', `rover-ws-pad-btn ${isStop ? 'rover-ws-stop-btn' : ''}`, label);
+    const addSpacer = () => dpad.appendChild(createEl('span', 'rover-ws-pad-spacer'));
+    const addPadBtn = (label, actionAttr, isStop) => {
+      const btn = createEl('button', `rover-ws-pad-btn${isStop ? ' rover-ws-stop-btn' : ''}`);
       btn.type = 'button';
       btn.dataset.roverAction = actionAttr;
-      btn.disabled = isStop ? !online : disabled;
-      btn.addEventListener('click', onClick);
+      const svg = createPadSvg(actionAttr);
+      if (svg) btn.appendChild(svg);
+      btn.appendChild(createEl('span', 'rover-ws-pad-label', label));
+
+      if (isStop) {
+        stopBtn = btn;
+        btn.addEventListener('click', () => { void sendAction('stop', {}, '已发送紧急停止', { bypassBusy: true }); });
+      } else {
+        dirButtons.set(actionAttr, btn);
+        btn.addEventListener('click', () => {
+          if (prefs.controlMode !== 'tap') return;
+          void sendAction('drive', buildDrivePayload(actionAttr, prefs), `已发送：${label}`);
+        });
+        btn.addEventListener('pointerdown', (e) => {
+          if (prefs.controlMode !== 'hold' || btn.disabled) return;
+          e?.preventDefault?.();
+          if (typeof btn.setPointerCapture === 'function' && e?.pointerId !== undefined) {
+            try { btn.setPointerCapture(e.pointerId); } catch {}
+          }
+          startHoldLoop(actionAttr);
+        });
+        const onRelease = () => { if (holdDirection === actionAttr) stopHoldLoop({ sendStop: true }); };
+        btn.addEventListener('pointerup', onRelease);
+        btn.addEventListener('pointercancel', onRelease);
+        btn.addEventListener('lostpointercapture', onRelease);
+      }
       dpad.appendChild(btn);
     };
 
-    addSpacer();
-    addPadBtn('前进', 'forward', false, () => send('drive', buildDrivePayload('forward', prefs), '前进'));
-    addSpacer();
-    addPadBtn('左转', 'left', false, () => send('drive', buildDrivePayload('left', prefs), '左转'));
-    addPadBtn('急停', 'stop', true, () => send('stop', {}, '急停'));
-    addPadBtn('右转', 'right', false, () => send('drive', buildDrivePayload('right', prefs), '右转'));
-    addSpacer();
-    addPadBtn('后退', 'backward', false, () => send('drive', buildDrivePayload('backward', prefs), '后退'));
-    addSpacer();
-
+    addSpacer(); addPadBtn('前进', 'forward', false); addSpacer();
+    addPadBtn('左转', 'left', false); addPadBtn('急停', 'stop', true); addPadBtn('右转', 'right', false);
+    addSpacer(); addPadBtn('后退', 'backward', false); addSpacer();
     controls.appendChild(dpad);
 
-    // Speed preset row
-    const speedRow = createEl('div', 'rover-ws-row');
-    speedRow.appendChild(createEl('span', 'rover-ws-metric-label', '速度挡位'));
-    const speedSeg = createEl('div', 'rover-ws-seg');
-    for (const preset of SPEED_PRESETS) {
-      const chip = createEl('button', `rover-ws-chip ${prefs.speedId === preset.id ? 'rover-ws-chip-active' : ''}`, preset.label);
-      chip.type = 'button';
-      chip.dataset.roverSpeed = preset.id;
-      chip.addEventListener('click', () => {
-        prefs.speedId = preset.id;
-        for (const c of speedSeg.querySelectorAll('button')) {
-          c.classList.toggle('rover-ws-chip-active', c.dataset.roverSpeed === preset.id);
-        }
-      });
-      speedSeg.appendChild(chip);
-    }
-    speedRow.appendChild(speedSeg);
-    controls.appendChild(speedRow);
+    controls.appendChild(buildChipRow({
+      label: '速度挡位',
+      items: SPEED_PRESETS.map((p) => ({ value: p.id, label: p.label })),
+      activeValue: prefs.speedId,
+      dataKey: 'roverSpeed',
+      onSelect: (item) => { prefs.speedId = item.value; },
+    }).row);
 
-    // Duration & LED row
-    const optRow = createEl('div', 'rover-ws-row');
-    const durSeg = createEl('div', 'rover-ws-seg');
-    for (const d of DURATION_PRESETS) {
-      const chip = createEl('button', `rover-ws-chip ${prefs.durationMs === d.ms ? 'rover-ws-chip-active' : ''}`, d.label);
-      chip.type = 'button';
-      chip.dataset.roverDuration = String(d.ms);
-      chip.addEventListener('click', () => {
-        prefs.durationMs = d.ms;
-        for (const c of durSeg.querySelectorAll('button')) {
-          c.classList.toggle('rover-ws-chip-active', c.dataset.roverDuration === String(d.ms));
-        }
-      });
-      durSeg.appendChild(chip);
-    }
-    optRow.appendChild(durSeg);
+    const durBuilt = buildChipRow({
+      label: '单次时长',
+      items: DURATION_PRESETS.map((d) => ({ value: d.ms, label: d.label })),
+      activeValue: prefs.durationMs,
+      dataKey: 'roverDuration',
+      onSelect: (item) => { prefs.durationMs = item.value; },
+    });
+    durChips = durBuilt.chips;
+    controls.appendChild(durBuilt.row);
+    syncDurationChipsMode();
 
-    const ledBtn = createEl('button', 'rover-ws-chip');
-    ledBtn.type = 'button';
-    ledBtn.dataset.roverAction = 'toggle-led';
-    ledBtn.addEventListener('click', () => send('set_led', { brightness: prefs.ledOn ? 0 : 255 }, ledBtn.textContent));
-    optRow.appendChild(ledBtn);
-    controls.appendChild(optRow);
+    const ledBuilt = buildChipRow({
+      label: '补光灯亮度',
+      items: LED_PRESETS.map((p) => ({ value: p.brightness, label: p.label })),
+      activeValue: prefs.ledBrightness,
+      dataKey: 'roverLed',
+      onSelect: (item) => {
+        prefs.ledBrightness = item.value;
+        const msg = item.value === 0 ? '已发送：关闭补光灯' : `已发送：补光灯调至「${item.label}」`;
+        void sendAction('set_led', { brightness: item.value }, msg);
+      },
+    });
+    ledButtons.push(...ledBuilt.chips);
+    controls.appendChild(ledBuilt.row);
+
+    // OLED 4-Line Screen Panel
+    const oledRow = createEl('div', 'rover-ws-oled');
+    oledRow.appendChild(createEl('span', 'rover-ws-metric-label', '机身 OLED 屏幕'));
+    const oledForm = createEl('div', 'rover-ws-oled-controls');
+    const lineSelect = createEl('select', 'rover-ws-select');
+    lineSelect.dataset.roverOledLine = '1';
+    lineSelect.setAttribute?.('aria-label', 'OLED 行号');
+    for (let i = 0; i < 4; i += 1) {
+      const opt = createEl('option', '', `第 ${i + 1} 行`);
+      opt.value = String(i);
+      if (prefs.oledLine === i) opt.selected = true;
+      lineSelect.appendChild(opt);
+    }
+    lineSelect.value = String(prefs.oledLine);
+    lineSelect.addEventListener('change', () => {
+      const v = Number(lineSelect.value);
+      prefs.oledLine = Number.isInteger(v) && v >= 0 && v <= 3 ? v : 0;
+    });
+    oledForm.appendChild(lineSelect);
+
+    const oledInput = createEl('input', 'rover-ws-input');
+    oledInput.type = 'text';
+    oledInput.maxLength = OLED_MAX_LEN;
+    oledInput.value = prefs.oledText;
+    oledInput.placeholder = '输入屏幕显示文字 (≤24字)';
+    oledInput.dataset.roverOledInput = '1';
+    oledInput.setAttribute?.('aria-label', 'OLED 显示文字');
+    oledInput.addEventListener('input', () => {
+      prefs.oledText = String(oledInput.value || '').slice(0, OLED_MAX_LEN);
+    });
+    oledInput.addEventListener('keydown', (e) => {
+      if (e?.key === 'Enter') {
+        e.preventDefault?.();
+        submitOled(oledInput.value);
+      }
+    });
+    oledForm.appendChild(oledInput);
+
+    function submitOled(rawText) {
+      const clean = String(rawText || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, OLED_MAX_LEN);
+      prefs.oledText = clean;
+      oledInput.value = clean;
+      const lineNum = Number.isInteger(prefs.oledLine) && prefs.oledLine >= 0 && prefs.oledLine <= 3 ? prefs.oledLine : 0;
+      const label = clean ? `已发送：OLED 第 ${lineNum + 1} 行显示「${clean}」` : `已发送：清空 OLED 第 ${lineNum + 1} 行`;
+      void sendAction('set_oled', { lineNum, text: clean }, label);
+    }
+
+    oledSendBtn = createEl('button', 'rover-ws-chip rover-ws-chip-primary', '显示');
+    oledSendBtn.type = 'button';
+    oledSendBtn.dataset.roverAction = 'set-oled';
+    oledSendBtn.addEventListener('click', () => submitOled(oledInput.value));
+    oledForm.appendChild(oledSendBtn);
+
+    oledClearBtn = createEl('button', 'rover-ws-chip', '清空');
+    oledClearBtn.type = 'button';
+    oledClearBtn.dataset.roverAction = 'clear-oled';
+    oledClearBtn.addEventListener('click', () => submitOled(''));
+    oledForm.appendChild(oledClearBtn);
+
+    oledRow.appendChild(oledForm);
+    controls.appendChild(oledRow);
+
     controls.appendChild(statusLine);
+    const history = createEl('ol', 'rover-ws-history');
     controls.appendChild(history);
-    // The device list can re-render while a receipt is outstanding.
     prefs.update = () => {
-      ledBtn.textContent = prefs.ledOn ? '关闭车灯' : '打开车灯';
-      ledBtn.disabled = disabled || Boolean(prefs.ledPending);
-      ledBtn.classList.toggle('rover-ws-chip-active', prefs.ledOn);
-      const latest = prefs.traces[0];
-      statusLine.textContent = !online ? '小车离线' : latest?.text || '安全保护已启用：看门狗最长 500ms，超时自动急停';
-      statusLine.classList.toggle('rover-ws-error', !online || Boolean(latest?.failed));
+      for (const btn of ledButtons) btn.classList.toggle('rover-ws-chip-active', Number(btn.dataset.roverLed) === prefs.ledBrightness);
       history.replaceChildren(...prefs.traces.map(t => {
         const row = createEl('li', 'rover-ws-trace', `${t.commandId || '—'} · ${t.label} · ${t.text}`);
         row.classList.toggle('rover-ws-error', Boolean(t.failed));
@@ -277,21 +718,97 @@
 
     // Footer
     const footer = createEl('div', 'rover-ws-footer');
-    const diagBtn = createEl('button', 'rover-ws-chip', '刷新底盘遥测');
+    diagBtn = createEl('button', 'rover-ws-chip', '刷新底盘遥测');
     diagBtn.type = 'button';
-    diagBtn.disabled = disabled;
-    diagBtn.addEventListener('click', () => send('get_diagnostics', {}, '刷新底盘遥测'));
+    diagBtn.dataset.roverAction = 'refresh-telemetry';
+    diagBtn.addEventListener('click', () => {
+      void sendAction('get_diagnostics', {}, '正在刷新底盘遥测…');
+      if (!fetchFn && typeof ctx.onRefresh === 'function') ctx.onRefresh();
+    });
     footer.appendChild(diagBtn);
     if (typeof ctx.makeDeleteBtn === 'function') {
       footer.appendChild(ctx.makeDeleteBtn());
     }
     card.appendChild(footer);
 
+    applyTelemetryToDom(currentDevice);
+
+    // Global keyboard & focus/visibility safety bindings
+    const onKeyDown = (e) => {
+      if (disposed || !e || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (typeof card.isConnected === 'boolean') {
+        if (card.isConnected) seenConnected = true;
+        else {
+          if (seenConnected) stopDevice(deviceId);
+          return;
+        }
+      }
+      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+      const key = String(e.key || '').toLowerCase();
+      if (key === ' ' || e.code === 'Space') {
+        if (!tel.online) return;
+        e.preventDefault?.();
+        void sendAction('stop', {}, '键盘急停 (Space)', { bypassBusy: true });
+        return;
+      }
+      const dir = KEY_TO_DIRECTION[key];
+      if (!dir || !tel.canDrive) return;
+      e.preventDefault?.();
+      if (e.repeat) return;
+      if (prefs.controlMode === 'hold') {
+        startHoldLoop(dir);
+      } else {
+        void sendAction('drive', buildDrivePayload(dir, prefs), `键盘驾驶：${DIRECTION_LABELS[dir]}`);
+      }
+    };
+
+    const onKeyUp = (e) => {
+      if (disposed || prefs.controlMode !== 'hold') return;
+      const dir = KEY_TO_DIRECTION[String(e?.key || '').toLowerCase()];
+      if (dir && holdDirection === dir) stopHoldLoop({ sendStop: true });
+    };
+    const onBlur = () => stopHoldLoop({ sendStop: true });
+    const onVisibility = () => { if (document.hidden) stopHoldLoop({ sendStop: true }); };
+
+    const bindGlobalListeners = !ctx.embedded && typeof document.addEventListener === 'function';
+    if (bindGlobalListeners) {
+      document.addEventListener('keydown', onKeyDown);
+      document.addEventListener('keyup', onKeyUp);
+      document.addEventListener('visibilitychange', onVisibility);
+      window.addEventListener?.('blur', onBlur);
+    }
+
+    if (fetchFn && livePollMs > 0 && !ctx.embedded) {
+      livePollTimer = setInterval(() => {
+        if (disposed) return;
+        if (typeof card.isConnected === 'boolean') {
+          if (card.isConnected) seenConnected = true;
+          else if (seenConnected) { stopDevice(deviceId); return; }
+        }
+        if (!document.hidden && !holdDirection) void refreshTelemetryInPlace();
+      }, livePollMs);
+    }
+
+    activeControllers.set(deviceId, {
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        stopHoldLoop({ sendStop: false });
+        if (livePollTimer) { clearInterval(livePollTimer); livePollTimer = null; }
+        if (pollAbort) { pollAbort.abort(); pollAbort = null; }
+        if (bindGlobalListeners && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('keydown', onKeyDown);
+          document.removeEventListener('keyup', onKeyUp);
+          document.removeEventListener('visibilitychange', onVisibility);
+          window.removeEventListener?.('blur', onBlur);
+        }
+      },
+    });
+
     return card;
   }
 
   window.RoverWorkspaceUi = {
-    renderRoverCard,
-    buildDrivePayload,
+    renderRoverCard, buildDrivePayload, classifyTilt, formatCompassHeading, formatUptime, extractRoverTelemetry, stopDevice, stopAll,
   };
 })();

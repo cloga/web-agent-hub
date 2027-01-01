@@ -266,10 +266,11 @@
     return btn;
   }
 
-  async function sendCommand(device, action, payload, successLabel) {
+  async function sendCommand(device, action, payload, successLabel, opts = {}) {
     const rover = normalizeKind(device) === 'mobile_robot';
     const failure = error => ({ ok: false, status: 0, commandId: '', deviceOnline: device?.online, error, data: null });
-    if (!device?.deviceId || (isBusy && !(rover && action === 'stop'))) return failure('设备不可用或忙碌中');
+    const bypassBusy = rover && (action === 'stop' || opts.bypassBusy === true);
+    if (!device?.deviceId || (isBusy && !bypassBusy)) return failure('设备不可用或忙碌中');
     if (!rover) { isBusy = true; renderViews(); }
     try {
       const res = await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}/command`, {
@@ -331,7 +332,7 @@
         devices = devices.filter((d) => d.deviceId !== device.deviceId);
         draftBindings.delete(device.deviceId);
         window.DeviceTelemetryUi?.stopDevice?.(device.deviceId, { dispose: true });
-        window.CameraWorkspaceUi?.stopDevice?.(device.deviceId, { dispose: true, silent: true });
+        window.CameraWorkspaceUi?.stopDevice?.(device.deviceId, { dispose: true, silent: true }); window.RoverWorkspaceUi?.stopDevice?.(device.deviceId, { dispose: true });
         if (activeFilterDeviceId === device.deviceId) activeFilterDeviceId = '';
         if (selectedDeviceId === device.deviceId) selectedDeviceId = '';
         if (sessionDrawerDeviceId === device.deviceId) sessionDrawerDeviceId = '';
@@ -548,7 +549,7 @@
       card.append(buildConfigSection(device), actions); return card;
     }
     if (normalizeKind(device) === 'mobile_robot' && window.RoverWorkspaceUi?.renderRoverCard) {
-      return window.RoverWorkspaceUi.renderRoverCard(device, { embedded: Boolean(opts?.embedded), isBusy, sendCommand, makeDeleteBtn, setFeedback });
+      return window.RoverWorkspaceUi.renderRoverCard(device, { embedded: Boolean(opts?.embedded), isBusy, makeDeleteBtn, setFeedback, onRefresh: refresh });
     }
 
     const activeTab = getDeviceTab(device.deviceId), tabBar = createEl('div', 'dc-tab-bar');
@@ -636,8 +637,8 @@
       stageUrl: buildSafeStageUrl(device.lanUrl),
       feedbackText,
       feedbackKind,
-      onCapture: () => sendCommand(device, 'capture_photo', { sessionId: sid, uploadToHub: true }, '已发送拍照指令'),
-      onSpeak: () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令'),
+      onCapture: normalizeKind(device) === 'mobile_robot' ? null : () => sendCommand(device, 'capture_photo', { sessionId: sid, uploadToHub: true }, '已发送拍照指令'),
+      onSpeak: normalizeKind(device) === 'stackchan' ? () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令') : null,
       onToggleSettings: () => {
         pendingDeleteDeviceId = '';
         if (drawerOpen) { window.DeviceTelemetryUi?.stopDevice?.(device.deviceId); window.DeviceRouteDiagnosticUi?.stopAll?.(); }
@@ -715,7 +716,7 @@
     } else {
       for (const device of visibleDevices) list.appendChild(renderDeviceCard(device));
     }
-    list.appendChild(buildOnboardingSection(onboardingKind));
+    if (onboardingKind !== 'mobile_robot') list.appendChild(buildOnboardingSection(onboardingKind));
     frag.appendChild(list);
     const prevScroll = workspace.scrollTop || 0;
     popover.replaceChildren(frag);
@@ -757,7 +758,7 @@
 
   function close(opts = {}) {
     window.DeviceTelemetryUi?.stopAll?.(); window.DeviceRouteDiagnosticUi?.stopAll?.();
-    window.CameraWorkspaceUi?.stopAll?.();
+    window.CameraWorkspaceUi?.stopAll?.(); window.RoverWorkspaceUi?.stopAll?.();
     if (!opts?.preserveSelection) selectedDeviceId = '';
     if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';

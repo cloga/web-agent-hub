@@ -162,6 +162,14 @@ export function createRoverDeviceAdapter({
         return { ok: true, data: res };
       }
 
+      if (action === 'set_oled') {
+        const res = await client.setOled({
+          lineNum: payload.lineNum,
+          text: payload.text,
+        });
+        return { commandId: id, ok: true, data: res };
+      }
+
       if (action === 'bind_session') {
         activeSessionId = String(payload.sessionId || '').trim();
         return { ok: true, data: { sessionId: activeSessionId } };

@@ -4,14 +4,21 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 function createMiniDom() {
+  const docListeners = new Map();
   class MiniElement {
     constructor(tag) {
       this.tagName = tag.toUpperCase();
       this.className = '';
       this.textContent = '';
       this.type = '';
+      this.value = '';
+      this.placeholder = '';
+      this.maxLength = 0;
+      this.max = 0;
       this.disabled = false;
+      this.isConnected = true;
       this.dataset = {};
+      this.attributes = new Map();
       this.children = [];
       this.listeners = new Map();
       this.classList = {
@@ -26,10 +33,17 @@ function createMiniDom() {
         contains: (cls) => this.className.split(/\s+/).includes(cls),
       };
     }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
     appendChild(child) { this.children.push(child); return child; }
-    addEventListener(ev, fn) { this.listeners.set(ev, fn); }
-    click() { if (!this.disabled) return this.listeners.get('click')?.(); }
     replaceChildren(...children) { this.children = children; }
+    addEventListener(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+      this.listeners.get(ev).push(fn);
+    }
+    dispatch(ev, payload = {}) {
+      for (const fn of this.listeners.get(ev) || []) fn(payload);
+    }
+    click() { if (!this.disabled) this.dispatch('click', {}); }
     querySelectorAll(pred) {
       const out = [];
       const walk = (n) => {
@@ -42,10 +56,23 @@ function createMiniDom() {
       return out;
     }
   }
-  return { createElement: (tag) => new MiniElement(tag) };
+  return {
+    hidden: false,
+    activeElement: null,
+    createElement: (tag) => new MiniElement(tag),
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, new Set());
+      docListeners.get(ev).add(fn);
+    },
+    removeEventListener(ev, fn) { docListeners.get(ev)?.delete(fn); },
+    dispatch(ev, payload = {}) {
+      for (const fn of [...(docListeners.get(ev) || [])]) fn(payload);
+    },
+    listenerCount(ev) { return docListeners.get(ev)?.size || 0; },
+  };
 }
 
-test('web/rover-workspace.js has zero HTML sinks and renders safe bounded drive/stop/led controls (#1579)', () => {
+test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls (LED PWM, OLED, tap/hold, keyboard, lock-free stop) (#1594)', () => {
   const src = fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8');
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|style=/.test(src), false, 'strict CSP: zero HTML sinks or inline styles');
 
@@ -58,9 +85,16 @@ test('web/rover-workspace.js has zero HTML sinks and renders safe bounded drive/
     assert.ok(stylesCss.includes(`${token}:`), `CSS token ${token} must be defined in web/styles.css`);
   }
 
-  const win = {};
+  const winListeners = new Map();
+  const win = {
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+      winListeners.get(ev).add(fn);
+    },
+    removeEventListener(ev, fn) { winListeners.get(ev)?.delete(fn); },
+  };
   const doc = createMiniDom();
-  vm.runInNewContext(src, { window: win, document: doc });
+  vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval });
 
   const sent = [];
   const card = win.RoverWorkspaceUi.renderRoverCard({
@@ -76,118 +110,169 @@ test('web/rover-workspace.js has zero HTML sinks and renders safe bounded drive/
         battery: { level: 68 },
         packVoltageV: 10.93,
         tempC: 20.2,
-        imu: { roll: 0, pitch: 0, yaw: 12 },
+        uptimeS: 3900,
+        imu: { roll: -20.7, pitch: -23.8, yaw: -126.9 },
         moving: false,
       },
     },
   }, {
-    sendCommand: (_dev, action, payload) => sent.push({ action, payload }),
+    sendCommand: (_dev, action, payload, _label, opts) => sent.push({ action, payload, opts }),
+    livePollMs: 0,
   });
 
-  const renderedText = card.querySelectorAll('*').map((n) => n.textContent).join(' ');
+  const allNodes = card.querySelectorAll('*');
+  const renderedText = allNodes.map((n) => n.textContent).join(' ');
   assert.match(renderedText, /68%.*10\.93V/);
   assert.match(renderedText, /20\.2°C/);
   assert.doesNotMatch(renderedText, /补光灯/);
+  assert.match(renderedText, /chassis/);
+  assert.match(renderedText, /坡度 23\.8°/);
+  assert.match(renderedText, /运行 1h 5m/);
+
+  const batBar = allNodes.find((n) => n.dataset.roverBatteryBar === '1');
+  assert.equal(batBar?.tagName, 'PROGRESS');
+  assert.equal(batBar?.value, 68);
 
   const buttons = card.querySelectorAll('button');
   const fwd = buttons.find((b) => b.dataset.roverAction === 'forward');
   const stop = buttons.find((b) => b.dataset.roverAction === 'stop');
-  const led = buttons.find((b) => b.dataset.roverAction === 'toggle-led');
-  assert.ok(fwd && stop && led);
+  const ledMed = buttons.find((b) => b.dataset.roverLed === '170');
+  const ledOff = buttons.find((b) => b.dataset.roverLed === '0');
+  const holdModeBtn = buttons.find((b) => b.dataset.roverMode === 'hold');
+  const oledSend = buttons.find((b) => b.dataset.roverAction === 'set-oled');
+  const oledClear = buttons.find((b) => b.dataset.roverAction === 'clear-oled');
+  const oledSelect = allNodes.find((n) => n.dataset.roverOledLine === '1');
+  const oledInput = allNodes.find((n) => n.dataset.roverOledInput === '1');
+  assert.ok(fwd && stop && ledMed && ledOff && holdModeBtn && oledSend && oledClear && oledSelect && oledInput);
 
+  // Tap drive
   fwd.click();
   assert.equal(sent[0].action, 'drive');
   assert.equal(sent[0].payload.velocity, 0.25);
   assert.equal(sent[0].payload.watchdogTimeoutMs, 500);
   assert.equal(sent[0].payload.minBatteryPct, 15);
 
+  // Lock-free emergency stop passes bypassBusy=true
   stop.click();
   assert.equal(sent[1].action, 'stop');
+  assert.equal(sent[1].opts?.bypassBusy, true);
 
-  led.click();
+  // 4-step LED PWM brightness
+  ledMed.click();
   assert.equal(sent[2].action, 'set_led');
-  assert.deepEqual({ ...sent[2].payload }, { brightness: 255 });
-  assert.equal(led.textContent, '打开车灯');
+  assert.deepEqual({ ...sent[2].payload }, { brightness: 170 });
+  ledOff.click();
+  assert.deepEqual({ ...sent[3].payload }, { brightness: 0 });
+
+  // OLED display text + clear
+  oledSelect.value = '2';
+  oledSelect.dispatch('change');
+  oledInput.value = 'Hello Rover';
+  oledInput.dispatch('input');
+  oledSend.click();
+  assert.equal(sent[4].action, 'set_oled');
+  assert.deepEqual({ ...sent[4].payload }, { lineNum: 2, text: 'Hello Rover' });
+  oledClear.click();
+  assert.deepEqual({ ...sent[5].payload }, { lineNum: 2, text: '' });
+
+  // Hold-to-drive mode: pointerdown drives, pointerup stops, synthetic click after pointerup is ignored
+  sent.length = 0;
+  holdModeBtn.click();
+  fwd.dispatch('pointerdown', { pointerId: 1, preventDefault() {} });
+  assert.equal(sent[0].action, 'drive');
+  assert.equal(sent[0].payload.durationMs, 1200);
+  fwd.dispatch('pointerup', { pointerId: 1 });
+  assert.equal(sent[1].action, 'stop');
+  assert.equal(sent[1].opts?.bypassBusy, true);
+  fwd.click(); // synthetic click in hold mode must NOT re-trigger drive
+  assert.equal(sent.length, 2);
+
+  // Keyboard shortcuts: W drives in hold mode, Space emergency-stops, editing input ignores keys
+  sent.length = 0;
+  doc.dispatch('keydown', { key: 'w', preventDefault() {} });
+  assert.equal(sent[0].action, 'drive');
+  doc.dispatch('keydown', { key: ' ', code: 'Space', preventDefault() {} });
+  assert.equal(sent[1].action, 'stop');
+  assert.equal(sent[1].opts?.bypassBusy, true);
+
+  sent.length = 0;
+  doc.activeElement = oledInput;
+  doc.dispatch('keydown', { key: 'w', target: oledInput, preventDefault() {} });
+  doc.dispatch('keydown', { key: ' ', target: oledInput, preventDefault() {} });
+  assert.equal(sent.length, 0, 'keyboard shortcuts must be ignored while editing OLED input');
+  doc.activeElement = null;
+
+  // Cleanup unregisters global keyboard listeners cleanly
+  win.RoverWorkspaceUi.stopAll();
+  assert.equal(doc.listenerCount('keydown'), 0);
+  assert.equal(doc.listenerCount('keyup'), 0);
 });
 
-test('rover requires matching receipts, keeps the lamp unchanged on failure and renders five actual traces', async () => {
-  const win = {}, delays = [], sent = [], responses = [];
+test('web/rover-workspace.js direct fetch pipeline polls real command receipts, surfaces errors, and updates telemetry in place (#1594)', async () => {
   const src = fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8');
-  const device = { deviceId: 'car', online: true };
-  let now = 0, firstPoll;
-  vm.runInNewContext(src, {
-    window: win, document: createMiniDom(), AbortSignal, Date: class extends Date { static now() { return now; } },
-    setTimeout(fn, delay) {
-      delays.push(delay);
-      now += delay;
-      if (delays.length === 1) firstPoll = fn;
-      else fn();
-    },
-    fetch: async url => {
-      assert.equal(url, `/api/devices/car/commands/cmd_${sent.length}`);
-      return Response.json(responses.shift() || { status: 'in_progress' });
-    },
-  });
-  let online = true, httpOk = true;
-  const ctx = { sendCommand: async (_device, action, payload) => {
-    sent.push(payload);
-    return { ok: httpOk, status: httpOk ? 202 : 403, error: httpOk ? '' : 'Forbidden', deviceOnline: online, commandId: `cmd_${sent.length}` };
-  } };
-  const render = () => win.RoverWorkspaceUi.renderRoverCard(device, ctx);
-  let card = render();
-  const button = name => card.querySelectorAll('button').find(b => b.dataset.roverAction === name);
-  const status = () => card.querySelectorAll('*').find(n => n.classList.contains('rover-ws-status'));
-  const done = result => responses.push({ status: 'completed', result: { commandId: `cmd_${sent.length + 1}`, ...result } });
-  responses.push({ status: 'pending' });
-  done({ action: 'set_led', ok: true, data: { io4: 255, io5: 255 } });
-  const pending = button('toggle-led').click();
-  await new Promise(setImmediate);
-  assert.match(status().textContent, /排队执行中.*cmd_1/);
-  assert.equal(button('toggle-led').textContent, '打开车灯');
-  card = render();
-  firstPoll();
-  await pending;
-  assert.equal(delays[0], 150);
-  assert.ok(delays[1] > 150);
-  assert.equal(button('toggle-led').textContent, '关闭车灯');
-  assert.match(status().textContent, /IO4=255 IO5=255.*12V/);
-  done({ action: 'set_led', ok: false, errorCode: 'ROVER_HTTP_ERROR', error: '底盘请求失败' });
-  await button('toggle-led').click();
-  assert.equal(sent.at(-1).brightness, 0);
-  assert.equal(button('toggle-led').textContent, '关闭车灯');
-  assert.match(status().textContent, /ROVER_HTTP_ERROR/);
-  done({ action: 'drive', ok: true, data: { left: -0.35, right: 0.35, durationMs: 500 } });
-  await button('left').click();
-  assert.match(status().textContent, /左转 L=-0.35 R=0.35（500ms）/);
-  done({ action: 'drive', ok: false, errorCode: 'ROVER_LOW_BATTERY', error: '电量过低' });
-  await button('right').click();
-  assert.match(status().textContent, /\[ROVER_LOW_BATTERY\] 电量过低/);
-  done({ action: 'set_led', commandId: 'cmd_other', ok: true });
-  await button('toggle-led').click();
-  assert.equal(button('toggle-led').textContent, '关闭车灯');
-  const start = now;
-  await button('stop').click();
-  assert.match(status().textContent, /超时/);
-  assert.ok(now - start >= 9800 && now - start <= 10100);
-  const history = card.querySelectorAll('*').filter(n => n.classList.contains('rover-ws-trace'));
-  assert.equal(history.length, 5);
-  assert.match(history[0].textContent, /cmd_6/);
-  online = false;
-  await button('toggle-led').click();
-  assert.match(status().textContent, /离线/);
-  httpOk = false;
-  await button('left').click();
-  assert.match(status().textContent, /Forbidden/);
-  assert.ok(status().classList.contains('rover-ws-error'));
-});
+  const win = { addEventListener() {}, removeEventListener() {} };
+  const doc = createMiniDom();
+  vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController });
 
-test('reopening the rover uses the last confirmed PWM, not a newer pending off request', () => {
-  const win = {};
-  vm.runInNewContext(fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8'), { window: win, document: createMiniDom() });
-  const card = win.RoverWorkspaceUi.renderRoverCard({ deviceId: 'car', online: true, commandTraces: [
-    { commandId: 'cmd_1', action: 'set_led', status: 'completed', ok: true, data: { pwm: 255 }, createdAt: new Date(1).toISOString() },
-    { commandId: 'cmd_2', action: 'set_led', status: 'pending', ok: null, payloadSummary: { brightness: 0 }, createdAt: new Date(2).toISOString() },
-  ] });
-  assert.equal(card.querySelectorAll('button').find(b => b.dataset.roverAction === 'toggle-led').textContent, '关闭车灯');
-  assert.match(card.querySelectorAll('*').find(n => n.classList.contains('rover-ws-trace')).textContent, /cmd_2/);
+  const calls = [];
+  let batteryNow = 55;
+  let nextReceipt = { ok: false, error: '电量过低 (10% < 阈值 15%)，已拒绝驱动并急停。' };
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith('/command')) {
+      return { ok: true, status: 202, json: async () => ({ ok: true, command: { commandId: 'cmd_r_1' } }) };
+    }
+    if (url.includes('/commands/cmd_r_1')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, status: 'completed', result: nextReceipt }) };
+    }
+    if (url === '/api/devices') {
+      batteryNow = 10;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          devices: [{
+            deviceId: 'rover-1',
+            displayName: '微雪越野小车',
+            kind: 'mobile_robot',
+            online: true,
+            hardwareReachable: true,
+            connectedHardware: [{ id: '192.168.31.38' }],
+            diagnostics: { hardwareHealth: { batteryLevel: batteryNow, packVoltageV: 9.9, tempC: 22.5, imu: { roll: 0, pitch: 0, yaw: 90 }, moving: false } },
+          }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+  };
+
+  const card = win.RoverWorkspaceUi.renderRoverCard({
+    deviceId: 'rover-1',
+    displayName: '微雪越野小车',
+    kind: 'mobile_robot',
+    online: true,
+    hardwareReachable: true,
+    connectedHardware: [{ id: '192.168.31.38' }],
+    diagnostics: { hardwareHealth: { batteryLevel: 55, packVoltageV: 11.2, tempC: 21.0, imu: { roll: 0, pitch: 0, yaw: 0 }, moving: false } },
+  }, {
+    fetchImpl,
+    receiptPollMs: 10,
+    receiptTimeoutMs: 500,
+    livePollMs: 0,
+  });
+
+  const fwd = card.querySelectorAll('button').find((b) => b.dataset.roverAction === 'forward');
+  fwd.click();
+  await new Promise((r) => setTimeout(r, 60));
+
+  const statusNode = card.querySelectorAll('*').find((n) => n.dataset.roverStatus === '1');
+  const batNode = card.querySelectorAll('*').find((n) => n.dataset.roverMetric === 'battery');
+  assert.match(statusNode.textContent, /电量过低/);
+  assert.equal(statusNode.classList.contains('is-error'), true);
+  assert.match(batNode.textContent, /10%.*9\.90V/);
+  assert.ok(calls.some((c) => c.url === '/api/devices/rover-1/command'));
+  assert.ok(calls.some((c) => c.url === '/api/devices/rover-1/commands/cmd_r_1'));
+  assert.ok(calls.some((c) => c.url === '/api/devices'));
+
+  win.RoverWorkspaceUi.stopAll();
 });

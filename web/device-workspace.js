@@ -423,8 +423,8 @@
       btn.addEventListener('click', onClick);
       return btn;
     };
-    acts.appendChild(mkBtn('拍照', false, () => onCapture?.()));
-    if (!isCamera) acts.appendChild(mkBtn('播报', false, () => onSpeak?.()));
+    if (onCapture) acts.appendChild(mkBtn('拍照', false, () => onCapture?.()));
+    if (!isCamera && onSpeak) acts.appendChild(mkBtn('播报', false, () => onSpeak?.()));
     if (stageUrl) {
       const stageLink = el('a', 'device-action-btn', '副屏');
       stageLink.href = stageUrl; stageLink.target = '_blank'; stageLink.rel = 'noopener noreferrer';

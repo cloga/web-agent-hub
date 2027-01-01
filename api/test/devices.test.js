@@ -3076,6 +3076,46 @@ test('Slice 3A: mobile_robot sanitizer enforces hard safety bounds for drive, pa
     now,
   });
   assert.equal(goodDock.ok, true);
+
+  // Valid set_oled (line 0..3, text <= 24 chars, empty string clears)
+  const goodOled = await enqueueDeviceCommand(store, {
+    deviceId: 'rover-01',
+    action: 'set_oled',
+    payload: { lineNum: 2, text: 'Hello Rover' },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(goodOled.ok, true);
+  assert.deepEqual(goodOled.command.payload, { lineNum: 2, text: 'Hello Rover' });
+
+  const clearOled = await enqueueDeviceCommand(store, {
+    deviceId: 'rover-01',
+    action: 'set_oled',
+    payload: { text: '' },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(clearOled.ok, true);
+  assert.deepEqual(clearOled.command.payload, { lineNum: 0, text: '' });
+
+  // Invalid set_oled payloads rejected fail-closed
+  for (const badPayload of [
+    { lineNum: 4, text: 'oops' },
+    { lineNum: -1, text: 'oops' },
+    { lineNum: 0, text: 'x'.repeat(25) },
+    { lineNum: 0, text: 12345 },
+    { lineNum: 0 },
+  ]) {
+    const res = await enqueueDeviceCommand(store, {
+      deviceId: 'rover-01',
+      action: 'set_oled',
+      payload: badPayload,
+      requestedBy: 'owner',
+      now,
+    });
+    assert.equal(res.ok, false, `expected set_oled rejection for ${JSON.stringify(badPayload)}`);
+    assert.equal(res.status, 400);
+  }
 });
 
 

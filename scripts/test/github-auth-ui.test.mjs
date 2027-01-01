@@ -2917,6 +2917,19 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             displayName: '微雪越野小车',
             online: true,
             hardwareConnected: true,
+            hardwareReachable: true,
+            connectedHardware: [{ id: '192.168.31.38', mode: 'wifi-http' }],
+            diagnostics: {
+              hardwareHealth: {
+                batteryLevel: 62,
+                battery: { level: 62 },
+                packVoltageV: 11.42,
+                tempC: 21.3,
+                uptimeS: 3660,
+                imu: { roll: -18.5, pitch: -21.2, yaw: -120 },
+                moving: false,
+              },
+            },
             version: '0.1.0',
           },
         ];
@@ -2969,6 +2982,32 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await modal.isVisible(), false);
         await camGroup.locator('[data-device-type-trigger="camera"]').click();
         assert.equal(await camGroup.locator('.sidebar-device-row').count(), 1);
+        // Clicking a mobile_robot device row opens the dedicated Rover Cockpit without StackChan tabs or onboarding
+        await roverRow.click();
+        await modal.waitFor({ state: 'visible' });
+        const roverCard = popover.locator('[data-rover-workspace="rover-01"]');
+        await roverCard.waitFor({ state: 'visible' });
+        await roverCard.getByText('微雪越野小车', { exact: true }).waitFor();
+        assert.equal(await roverCard.locator('[data-rover-presence-badge]').textContent(), '在线');
+        assert.equal(await roverCard.locator('[data-rover-battery-bar]').count(), 1);
+        assert.equal(await roverCard.locator('[data-rover-action="stop"]').count(), 1);
+        assert.equal(await roverCard.locator('[data-rover-led="170"]').count(), 1);
+        assert.equal(await roverCard.locator('[data-rover-oled-input]').count(), 1);
+        assert.equal(await popover.locator('[data-device-tab-bar]').count(), 0);
+        assert.equal(await popover.locator('.device-setup-box').count(), 0);
+        const roverLayoutOk = await roverCard.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return document.documentElement.scrollWidth <= window.innerWidth
+            && rect.left >= 0 && rect.right <= window.innerWidth + 0.5
+            && el.scrollWidth <= el.clientWidth + 1;
+        });
+        assert.equal(roverLayoutOk, true, `Rover cockpit must fit without overflow at ${width}px`);
+        await page.keyboard.press('Escape');
+        await modal.waitFor({ state: 'hidden' });
+        if (width <= 768) {
+          await page.locator('#menu-btn').click();
+          await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
+        }
         // Clicking a camera device row opens the dedicated Camera Workspace instead of jumping to chat
         await camRow.click();
         await modal.waitFor({ state: 'visible' });

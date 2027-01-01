@@ -64,6 +64,7 @@ const DEVICE_KIND_CAPABILITIES = Object.freeze({
     'dock',
     'capture_photo',
     'set_led',
+    'set_oled',
   ]),
 });
 
@@ -79,7 +80,7 @@ const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
 const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly']);
 const ALLOWED_SPEED_PRESETS = Object.freeze(['', 'fast', 'balanced', 'deep']);
 
-const MOBILE_ROBOT_COMMAND_ACTIONS = Object.freeze(['drive', 'patrol', 'stop', 'dock']);
+const MOBILE_ROBOT_COMMAND_ACTIONS = Object.freeze(['drive', 'patrol', 'stop', 'dock', 'set_oled']);
 
 const AGENT_FIELDS = Object.freeze({
   drive: ['velocity', 'angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct'],
@@ -192,7 +193,7 @@ function readBoundedNumber(src, key, { min, max, integer = false, required = tru
 function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
   const src = rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload) ? rawPayload : out;
   if (action === 'stop' || action === 'dock') {
-    return { ok: true, payload: out };
+    return { ok: true, payload: {} };
   }
   if (action === 'drive') {
     const velocity = readBoundedNumber(src, 'velocity', DRIVE_BOUNDS.velocity);
@@ -230,6 +231,18 @@ function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
     out.watchdogTimeoutMs = watchdog.value;
     out.minBatteryPct = minBattery.value;
     return { ok: true, payload: out };
+  }
+  if (action === 'set_oled') {
+    const lineNum = readBoundedNumber(src, 'lineNum', { min: 0, max: 3, integer: true, required: false, defaultValue: 0 });
+    if (!lineNum.ok) return lineNum;
+    if (typeof src.text !== 'string') {
+      return { ok: false, error: 'text must be a string (0..24 characters).' };
+    }
+    const cleanText = src.text.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+    if (cleanText.length > 24) {
+      return { ok: false, error: 'text must be at most 24 characters.' };
+    }
+    return { ok: true, payload: { lineNum: lineNum.value, text: cleanText } };
   }
   return { ok: false, error: `Unsupported mobile_robot command: ${action}.` };
 }
