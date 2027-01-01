@@ -8,6 +8,7 @@ import { normalizePhotoSamplingOptions, samplePhotoFrames } from './photoSamplin
 import { createSessionRouter } from './sessionRouter.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
+import { createAndroidPhoneConnector } from './androidPhoneConnector.mjs';
 import { createScreenImage } from './screenImage.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
 import { createStageHub } from './stageHub.mjs';
@@ -76,6 +77,9 @@ export function createStackChanGateway(options = {}) {
     updateStatus = null, getUpdateStatus = null, logger: baseLogger = console,
   } = options;
   const logRing = createLogRingBuffer({ baseLogger }), logger = logRing.logger;
+  const { diagnostics: phoneDiagnostics, ...phoneCommands } = createAndroidPhoneConnector({
+    androidPhone: options.androidPhone, androidController: options.androidController, hubClient,
+  });
 
   const cleanDeviceToken = String(deviceToken || '').trim();
   const cleanControlToken = String(controlToken || '').trim();
@@ -321,6 +325,7 @@ export function createStackChanGateway(options = {}) {
       doa: doaTelemetry.getHealthSnapshot({ devices, speakerGaze }),
       visionWatch: visionWatch.getState(),
       smartHome: homeAssistant.getStatus(),
+      phone: phoneDiagnostics(),
       musicAssistant: musicAssistant.getStatus(),
       bilibili: bilibiliAuth.getAuthStatus(),
       ytdlp: ytdlpMedia.getStatus(),
@@ -517,6 +522,7 @@ export function createStackChanGateway(options = {}) {
     tvPlayVideo: tvVideoRouter.playVideo,
     tvCaptureScreen: tvScreenRemote.captureScreen,
     tvRemoteControl: tvScreenRemote.remoteControl,
+    ...phoneCommands,
     musicAssistantStatus: musicAssistant.getStatus, musicAssistantPlayers: musicAssistant.listPlayers,
     musicAssistantPlay: musicAssistant.playMedia, musicAssistantControl: musicAssistant.controlPlayer,
     neteaseStatus: () => ({ ok: true, auth: neteaseMusic.getAuthStatus() }),

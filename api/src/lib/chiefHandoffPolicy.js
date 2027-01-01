@@ -2,6 +2,10 @@
 
 const PRIVACY_RULES = Object.freeze([
   {
+    id: 'personal_phone',
+    regex: /\bphone_(?:action|snapshot|screenshot|status)\b|手机(?:屏幕|截图|画面|界面)|(?:查看|操作|控制|打开|读取)(?:我的|一下)?手机|\b(?:control|read|view|capture|check) (?:my |the )?phone\b/i,
+  },
+  {
     id: 'financial_or_trading',
     regex: /\b(?:trinity[-_ ]?alpha|brokerage|portfolio|trading\s+account|bank\s+account)\b|实盘|持仓|盈亏|券商|交易账户|银行卡|转账|账户余额|财务数据/i,
   },

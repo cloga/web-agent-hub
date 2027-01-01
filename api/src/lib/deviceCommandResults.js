@@ -3,6 +3,7 @@
 const { sanitizeE2eTelemetry, sanitizeE2eRecentRecord } = require('./deviceRelayProjection');
 const { sanitizeHardwareHealth } = require('./deviceHealthProjection');
 const { sanitizeConnectorResultFields } = require('./deviceConnectorSanitizer');
+const { PHONE_COMMANDS } = require('./devicePhoneSanitizer');
 
 const COMMAND_RESULT_TTL_MS = 5 * 60 * 1000;
 const MAX_COMMAND_RESULTS_PER_DEVICE = 16;
@@ -129,8 +130,16 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
     const ok = inner.ok !== false && entry.ok !== false;
     const error = cleanText(inner.error || entry.error || '', 240);
     const action = cleanText(entry.action || entry.type || '', 40);
-    if (action === 'device_show_image') {
+    if (action === 'device_show_image' || PHONE_COMMANDS.includes(action)) {
       const fields = sanitizeConnectorResultFields(action, entry.ok === false ? { ...inner, ok: false } : inner);
+      if (action === 'phone_screenshot' && fields.ok) {
+        const [image] = sanitizeCommandResultAttachments(inner.attachments);
+        if (image?.attachmentId?.startsWith('tv_') && image.mime === 'image/png'
+          && image.url.endsWith(`/${image.attachmentId}`)) {
+          fields.attachments = [{ ...image, filename: 'phone.png' }];
+          fields.frameCount = 1;
+        } else Object.assign(fields, { ok: false, code: 'PHONE_INVALID_SCREEN' });
+      }
       out.push({ commandId, action, ...fields, completedAt: sanitizeIso(entry.completedAt) || new Date(now).toISOString() });
       continue;
     }

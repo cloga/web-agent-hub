@@ -194,7 +194,9 @@ export function buildAsrHealthSnapshot(status, gateway) {
   };
 }
 
-const ASYNC_COMMANDS = new Set(['capture_photo', 'tv_capture_screen', 'device_show_image', 'speak']);
+const ASYNC_COMMANDS = new Set([
+  'capture_photo', 'tv_capture_screen', 'device_show_image', 'speak', 'phone_snapshot', 'phone_screenshot', 'phone_action',
+]);
 
 function capturePhotoCoalesceKey(payload) {
   const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
@@ -279,6 +281,7 @@ export function createHubDeviceSync({
   function enqueueCommandResult(commandId, action, result) {
     if (!commandId) return;
     const fields = projectConnectorCommandResult(action, result);
+    if (action.startsWith('phone_')) result = { ok: fields.ok === true };
     if (action === 'device_show_image') result = { ok: fields.displayed === true || fields.cleared === true };
     pendingCommandResults.push({
       commandId,
@@ -335,7 +338,7 @@ export function createHubDeviceSync({
       runPromise = executeCommand(cmd);
     }
 
-    const scope = action === 'tv_capture_screen' ? { sessionId: cmd?.payload?.sessionId } : {};
+    const scope = ['tv_capture_screen', 'phone_screenshot'].includes(action) ? { sessionId: cmd?.payload?.sessionId } : {};
     void runPromise.then(
       (result) => {
         if (commandId) {
@@ -545,6 +548,7 @@ export function createHubDeviceSync({
           return { ok: false, error: `Unknown command: ${type}` };
       }
     } catch (err) {
+      if (type.startsWith('phone_')) return { ok: false, code: 'PHONE_COMMAND_FAILED' };
       logger.warn?.(`[stackchan-device-sync] command ${type || '(unknown)'} failed: ${err?.message || err}`);
       return { ok: false, error: err?.message || String(err) };
     }

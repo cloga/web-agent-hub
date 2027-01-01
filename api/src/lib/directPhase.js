@@ -22,13 +22,13 @@ const {
   evaluateSessionPhaseRolloverRecommendation,
 } = require('./phaseRolloverPolicy');
 
-async function isSessionBoundToStackChan(store, sessionId) {
+async function isSessionBoundToStackChan(store, sessionId, { failClosed = false } = {}) {
   const safeSid = sanitizeId(sessionId);
-  if (!safeSid || !store || typeof store.getDeviceRegistry !== 'function') return false;
+  if (!safeSid || !store || typeof store.getDeviceRegistry !== 'function') return failClosed;
   try {
     const current = await store.getDeviceRegistry();
     const devices = current?.value?.devices;
-    if (!devices || typeof devices !== 'object' || Array.isArray(devices)) return false;
+    if (!devices || typeof devices !== 'object' || Array.isArray(devices)) return failClosed;
     for (const rec of Object.values(devices)) {
       if (!rec || typeof rec !== 'object' || !isStackChanKind(rec.kind)) continue;
       const hasServerBinding = Boolean(
@@ -45,7 +45,7 @@ async function isSessionBoundToStackChan(store, sessionId) {
         ) {
           return true;
         }
-        continue;
+        if (!failClosed) continue;
       }
       if (
         rec.activeSession?.sessionId === safeSid
@@ -55,8 +55,9 @@ async function isSessionBoundToStackChan(store, sessionId) {
       }
     }
     return false;
-  } catch {
-    return false;
+  } catch (error) {
+    if (failClosed) console.warn('[phone] Device binding lookup failed; denying access.', error?.name);
+    return failClosed;
   }
 }
 

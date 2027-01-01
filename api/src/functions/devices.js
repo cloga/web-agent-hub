@@ -18,6 +18,8 @@ const {
 } = require('../lib/deviceOtaRouter');
 const { normalizeDeviceKind } = require('../lib/deviceCapabilities');
 const { sessionHasImage } = require('../lib/deviceScreenImage');
+const { PHONE_COMMANDS } = require('../lib/devicePhoneSanitizer');
+const { phoneAccessError } = require('../lib/devicePhoneAccess');
 const { NETEASE_AUTH_MUTATION_ACTIONS, BILIBILI_AUTH_MUTATION_ACTIONS, isKidBlockedSmartHomeControl } = require('../lib/deviceConnectorSanitizer');
 const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
 const { getHubRuntimeMetricsRing } = require('../lib/runtimeMetricsRing');
@@ -26,6 +28,7 @@ const MAX_HEARTBEAT_USAGE_DELTA_ENTRIES = 24;
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set([
+  ...PHONE_COMMANDS,
   'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics',
   'smart_home_status', 'smart_home_list', 'smart_home_control', 'music_control', 'netease_status', 'bilibili_status',
   'weather_get', 'device_show_image',
@@ -53,7 +56,7 @@ async function resolveCallerMemberForDevices(request, store, sessionIdHint = '')
   const session = typeof store.getSession === 'function' ? await store.getSession(sid) : null;
   if (!session || session.archivedAt || session.hostId !== hostAuth.hostId || !session.memberId) return null;
   const member = findMemberById(session.memberId, process.env);
-  return member ? { member, viaHost: true, hostId: hostAuth.hostId, sessionId: sid } : null;
+  return member ? { member, viaHost: true, hostId: hostAuth.hostId, sessionId: sid, session } : null;
 }
 
 async function handlePostDeviceHeartbeat(request) {
@@ -185,6 +188,18 @@ async function handlePostDeviceCommand(request) {
     && OWNER_VOICEPRINT_ACTIONS.includes(body.payload.action.trim().toLowerCase()) && (viaHost || member.role !== ROLES.OWNER)) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Only a signed-in owner can manage voiceprint ownership.' } };
   }
+  const phone = PHONE_COMMANDS.includes(body.action);
+  if (phone) {
+    const denied = await phoneAccessError(store, caller, body.action);
+    if (denied) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: denied };
+    if (viaHost && body.sessionId !== caller.sessionId) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Phone commands require the calling session.' } };
+    }
+    if (body.payload === null || Object.keys(body).some(key => !['action', 'payload', 'sessionId'].includes(key))
+      || (body.sessionId !== undefined && body.sessionId !== sanitizeId(body.sessionId))) {
+      return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid phone command.' } };
+    }
+  }
   if (viaHost && !HOST_SENSORY_DEVICE_ACTIONS.has(body.action)) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Host adapters may only invoke sensory device actions.' } };
   }
@@ -197,14 +212,15 @@ async function handlePostDeviceCommand(request) {
     const { prompt: _blockedPrompt, ...rest } = rawPayload;
     effectivePayload = { ...rest, sessionId: caller.sessionId, uploadToHub: true };
   }
-  if (body.action === 'tv_capture_screen') {
+  const privateCapture = body.action === 'tv_capture_screen' || body.action === 'phone_screenshot';
+  if (privateCapture) {
     const raw = body.payload === undefined ? {} : body.payload;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid TV capture payload.' } };
+      return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid screen capture payload.' } };
     }
     const sid = viaHost ? caller.sessionId : sanitizeSafeId(body.sessionId || raw.sessionId);
-    if (raw.sessionId !== undefined && sanitizeSafeId(raw.sessionId) !== sid) {
-      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'TV capture cannot target another session.' } };
+    if (raw.sessionId !== undefined && (phone ? raw.sessionId : sanitizeSafeId(raw.sessionId)) !== sid) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Screen capture cannot target another session.' } };
     }
     effectivePayload = { ...raw, sessionId: sid };
   }
@@ -287,12 +303,11 @@ async function handlePostDeviceCommand(request) {
   }
 
   let captureUploadGrant;
-  if (body.action === 'capture_photo' || body.action === 'tv_capture_screen') {
-    const tvCapture = body.action === 'tv_capture_screen';
+  if (body.action === 'capture_photo' || privateCapture) {
     const captureSid = sanitizeId(effectivePayload?.sessionId || '');
     if (captureSid) {
       const targetSess = typeof store.getSession === 'function' ? await store.getSession(captureSid).catch(() => null) : null;
-      if (targetSess && !targetSess.archivedAt && (targetSess.memberId === member.memberId || (!tvCapture && member.role === ROLES.OWNER))) {
+      if (targetSess && !targetSess.archivedAt && (targetSess.memberId === member.memberId || (!privateCapture && member.role === ROLES.OWNER))) {
         captureUploadGrant = {
           memberId: targetSess.memberId || member.memberId,
           sessionId: captureSid,
@@ -300,8 +315,8 @@ async function handlePostDeviceCommand(request) {
         };
       }
     }
-    if (tvCapture && !captureUploadGrant) {
-      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'TV capture requires an authorized active session.' } };
+    if (privateCapture && !captureUploadGrant) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Screen capture requires an authorized active session.' } };
     }
   }
 
@@ -335,7 +350,7 @@ async function handlePostDeviceCommand(request) {
     headers: NO_STORE_HEADERS,
     jsonBody: {
       ok: true,
-      command: result.command,
+      command: phone ? { commandId: result.command.commandId, action: body.action } : result.command,
       deviceOnline: result.deviceOnline,
       ...(Array.isArray(result.targetDeviceIds) ? { targetDeviceIds: result.targetDeviceIds } : {}),
     },
@@ -368,11 +383,18 @@ async function handleGetDeviceCommandResult(request) {
   );
   const res = await getDeviceCommandResult(store, { deviceId, commandId, accessibleRelayIds });
   if (!res.ok) return { status: res.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: res.error } };
-  if (res.result?.action === 'tv_capture_screen') {
+  const action = res.result?.action;
+  if (PHONE_COMMANDS.includes(action)) {
+    const denied = await phoneAccessError(store, caller, action);
+    if (denied) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: denied };
+  }
+  if (action === 'tv_capture_screen' || action === 'phone_screenshot') {
     const sid = readQuerySessionId(request);
     const session = sid && sid === res.result.sessionId ? await store.getSession(sid) : null;
-    if (!session || session.archivedAt || session.memberId !== member.memberId || (caller.viaHost && caller.sessionId !== sid)) {
-      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'TV capture belongs to another session.' } };
+    if (!session || session.archivedAt || session.memberId !== member.memberId || (caller.viaHost && caller.sessionId !== sid)
+      || (action === 'phone_screenshot' && res.result.ok
+        && !await sessionHasImage(store, sid, res.result.attachments?.[0]?.url, member.memberId))) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Screen capture belongs to another session.' } };
     }
   }
   return { status: 200, headers: NO_STORE_HEADERS, jsonBody: res };

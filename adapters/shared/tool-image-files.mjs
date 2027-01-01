@@ -4,7 +4,7 @@ import path from 'node:path';
 
 export const MAX_TOOL_IMAGE_BYTES = 2 * 1024 * 1024;
 export const MAX_TOOL_IMAGE_TOTAL_BYTES = 3 * MAX_TOOL_IMAGE_BYTES;
-export const isHubImageTool = (name) => name === 'device_take_photo' || name === 'tv_capture_screen';
+export const isHubImageTool = (name) => ['device_take_photo', 'tv_capture_screen', 'phone_screenshot'].includes(name);
 const IMAGE_TYPES = {
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
   '.webp': 'image/webp', '.gif': 'image/gif',
