@@ -2927,7 +2927,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await stackchanGroup.locator('.sidebar-device-type-count').textContent(), '2');
         assert.equal(await stackchanGroup.locator('.sidebar-device-type-dot').count(), 1);
         assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-study"]').evaluate((el) => el.classList.contains('is-online')), true);
-        assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-study"] .sidebar-device-meta').textContent(), '在线');
         assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-living"]').evaluate((el) => el.classList.contains('is-standby')), true);
         // When an idle StackChan is confirmed LAN-reachable, it shows Standby (is-ready); when confirmed unreachable, Offline (is-offline)
         deviceList[1].hardwareReachable = true;
@@ -2939,23 +2938,22 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const camGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="camera"]');
         const camRow = camGroup.locator('.sidebar-device-row[data-device-id="cam-usb-01"]');
         assert.equal(await camRow.evaluate((el) => el.classList.contains('is-online')), true);
-        assert.equal(await camRow.locator('.sidebar-device-meta').textContent(), '在线');
         const roverGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="mobile_robot"]');
         const roverRow = roverGroup.locator('.sidebar-device-row[data-device-id="rover-01"]');
         assert.equal(await roverRow.evaluate((el) => el.classList.contains('is-online')), true);
-        assert.equal(await roverGroup.locator('.sidebar-device-type-name').textContent(), '智能小车');
-        assert.equal(await roverRow.locator('.sidebar-device-meta').textContent(), '在线');
-        // English sidebar renders unified 'Online' across StackChan, Camera, and Mobile Robot (never 'Active')
-        const prevLang = await page.evaluate(() => {
-          const prev = window.SidebarI18n.getLanguage();
-          window.SidebarI18n.setLanguage('en');
-          return prev;
-        });
-        await page.evaluate(() => window.DeviceControlUi.refresh());
-        assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-study"] .sidebar-device-meta').textContent(), 'Online');
-        assert.equal(await camRow.locator('.sidebar-device-meta').textContent(), 'Online');
-        assert.equal(await roverGroup.locator('.sidebar-device-type-name').textContent(), 'Mobile Robot');
-        assert.equal(await roverRow.locator('.sidebar-device-meta').textContent(), 'Online');
+        // Both zh-CN and en sidebars render unified Online / 在线 across StackChan, Camera, and Mobile Robot (never Active / 对话中)
+        const prevLang = await page.evaluate(() => window.SidebarI18n.getLanguage());
+        for (const [lang, expectedOnline, expectedRoverType] of [
+          ['zh-CN', '在线', '智能小车'],
+          ['en', 'Online', 'Mobile Robot'],
+        ]) {
+          await page.evaluate((targetLang) => window.SidebarI18n.setLanguage(targetLang), lang);
+          await page.evaluate(() => window.DeviceControlUi.refresh());
+          assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-study"] .sidebar-device-meta').textContent(), expectedOnline);
+          assert.equal(await camRow.locator('.sidebar-device-meta').textContent(), expectedOnline);
+          assert.equal(await roverGroup.locator('.sidebar-device-type-name').textContent(), expectedRoverType);
+          assert.equal(await roverRow.locator('.sidebar-device-meta').textContent(), expectedOnline);
+        }
         await page.evaluate((lang) => window.SidebarI18n.setLanguage(lang), prevLang);
         await page.evaluate(() => window.DeviceControlUi.refresh());
 
