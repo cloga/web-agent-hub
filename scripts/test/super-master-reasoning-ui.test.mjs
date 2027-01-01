@@ -1395,7 +1395,7 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         } else {
           await overflow.waitFor();
           assert.equal(await overflow.isVisible(), true, 'Secondary actions and full provenance live in the more menu on desktop');
-          assert.deepEqual(await labels(row, ':not(.is-overflowed)'), primary);
+          assert.deepEqual(await labels(row, ':not(.is-overflowed)'), assistantPrimary);
           await assertReplyFooter(footer, directFields, width);
           const diagnostic = await verifyOverflow(menuLabels);
           await page.keyboard.press('Escape');

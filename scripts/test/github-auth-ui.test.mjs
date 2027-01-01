@@ -193,6 +193,46 @@ test('PWA Azure TTS reads prose without ASR, resumes blocked playback, respects 
         window.HubWorkspaceShell?.activatePane?.('chat', { skipRender: true });
       });
       assert.equal(ttsCalls.length, callsBeforePane, 'returning to chat must not replay messages that arrived while away');
+
+      // visibilitychange: hidden=true disables #pwa-tts-auto and baselines background replies;
+      // returning visible (hidden=false) re-enables #pwa-tts-auto via sync(), skips replaying the
+      // background reply, and auto-reads the next live visible reply.
+      const callsBeforeVis = ttsCalls.length;
+      await page.evaluate(() => {
+        const app = window.uxFixture;
+        app.state.activeSessionId = 'chat';
+        app.state.resumingVisibility = true;
+        window.PwaTtsUi.controller.setAutoRead(true);
+        window.__mockDocHidden = true;
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => Boolean(window.__mockDocHidden) });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      assert.equal(await page.locator('#pwa-tts-auto').isDisabled(), true, 'hidden tab must disable auto-read toggle');
+      await page.evaluate(() => {
+        const app = window.uxFixture;
+        app.state.messages.push({ messageId: 'bg-while-hidden', role: 'assistant', turnId: 'bg-hid-t', content: '后台标签页期间到达的回复。' });
+        app.renderMessages();
+      });
+      assert.equal(ttsCalls.length, callsBeforeVis, 'must not auto-read while tab is hidden');
+      await page.evaluate(() => {
+        window.__mockDocHidden = false;
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      assert.equal(await page.locator('#pwa-tts-auto').isDisabled(), false, 'returning visible must re-enable #pwa-tts-auto immediately');
+      assert.equal(ttsCalls.length, callsBeforeVis, 'returning visible must not replay background reply');
+      await page.evaluate(() => {
+        const app = window.uxFixture;
+        app.state.messages.push({ messageId: 'live-after-visible', role: 'assistant', turnId: 'live-vis-t', content: '切回前台后新到达的回复。' });
+        app.renderMessages();
+      });
+      await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'playing');
+      assert.equal(ttsCalls.length, callsBeforeVis + 1, 'next live reply after returning visible must auto-read');
+      await page.evaluate(() => {
+        delete document.hidden;
+        window.uxFixture.state.resumingVisibility = false;
+        window.PwaTtsUi.cancel();
+      });
+
       await page.evaluate(() => {
         window.uxFixture.showLogin(false);
         window.uxFixture.showApp();

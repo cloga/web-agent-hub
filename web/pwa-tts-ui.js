@@ -156,7 +156,7 @@
       });
     }
 
-    document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); else sync(); });
     window.addEventListener('pagehide', cancel);
     window.addEventListener('offline', cancel);
     window.addEventListener('hub:workspace-pane-change', (ev) => {
