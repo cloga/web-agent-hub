@@ -276,3 +276,102 @@ test('web/rover-workspace.js direct fetch pipeline polls real command receipts, 
 
   win.RoverWorkspaceUi.stopAll();
 });
+
+test('web/rover-workspace.js handles null IMU values, stale drive errors after stop, detached timer disposal, and hold-safe lifecycle (#1594)', async () => {
+  const src = fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8');
+  const win = { addEventListener() {}, removeEventListener() {} };
+  const doc = createMiniDom();
+  vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController });
+
+  // P2 #2: null/empty IMU values must never coerce to 0°
+  assert.deepEqual(win.RoverWorkspaceUi.classifyTilt({ roll: null, pitch: null, yaw: null }), { label: '无姿态', tone: 'muted', maxDeg: null });
+  assert.equal(win.RoverWorkspaceUi.formatCompassHeading(null), '--');
+  assert.equal(win.RoverWorkspaceUi.formatCompassHeading(''), '--');
+
+  // P1 #3: detached card before first livePollMs tick disposes immediately without polling or leaking keydown
+  let pollCount = 0;
+  const detachedCard = win.RoverWorkspaceUi.renderRoverCard({
+    deviceId: 'rover-detach',
+    displayName: 'Detached Rover',
+    kind: 'mobile_robot',
+    online: true,
+    hardwareReachable: true,
+  }, {
+    fetchImpl: async (url) => {
+      if (url === '/api/devices') pollCount += 1;
+      return { ok: true, status: 200, json: async () => ({ devices: [] }) };
+    },
+    livePollMs: 20,
+  });
+  detachedCard.isConnected = false;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(pollCount, 0, 'detached card must stop immediately without polling /api/devices');
+  assert.equal(doc.listenerCount('keydown'), 0, 'detached card must unregister keydown listener');
+
+  // P1 #2 + P2 #1: stale in-flight drive 504 never overwrites emergency stop; syncVisibleDevices disposes & stops active hold
+  let resolveDrive;
+  const posted = [];
+  const card = win.RoverWorkspaceUi.renderRoverCard({
+    deviceId: 'rover-race',
+    displayName: 'Race Rover',
+    kind: 'mobile_robot',
+    online: true,
+    hardwareReachable: true,
+    diagnostics: { hardwareHealth: { batteryLevel: 70, packVoltageV: 11.5, tempC: 20, imu: { roll: null, pitch: null, yaw: null }, moving: false } },
+  }, {
+    fetchImpl: async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      posted.push({ url, action: body?.action });
+      if (body?.action === 'drive') {
+        return new Promise((resolve) => { resolveDrive = resolve; });
+      }
+      if (body?.action === 'stop') {
+        return { ok: true, status: 202, json: async () => ({ ok: true, command: { commandId: 'cmd_stop_1' } }) };
+      }
+      if (url.includes('/commands/cmd_stop_1')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, status: 'completed', result: { ok: true } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ devices: [] }) };
+    },
+    receiptPollMs: 10,
+    livePollMs: 3000,
+  });
+
+  assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), true);
+  // In-place updateDevice updates telemetry without tearing down controller
+  assert.equal(win.RoverWorkspaceUi.updateDevice({
+    deviceId: 'rover-race',
+    displayName: 'Race Rover',
+    kind: 'mobile_robot',
+    online: true,
+    hardwareReachable: true,
+    diagnostics: { hardwareHealth: { batteryLevel: 65, packVoltageV: 11.3, tempC: 22, imu: { roll: 0, pitch: 0, yaw: 0 }, moving: false } },
+  }), true);
+  const batNode = card.querySelectorAll('*').find((n) => n.dataset.roverMetric === 'battery');
+  assert.match(batNode.textContent, /65%.*11\.30V/);
+
+  const fwd = card.querySelectorAll('button').find((b) => b.dataset.roverAction === 'forward');
+  const stopBtn = card.querySelectorAll('button').find((b) => b.dataset.roverAction === 'stop');
+  const holdMode = card.querySelectorAll('button').find((b) => b.dataset.roverMode === 'hold');
+  const statusNode = card.querySelectorAll('*').find((n) => n.dataset.roverStatus === '1');
+
+  // Fire slow drive, then emergency stop, then resolve slow drive with 504
+  fwd.click();
+  stopBtn.click();
+  await new Promise((r) => setTimeout(r, 35));
+  assert.match(statusNode.textContent, /紧急停止/);
+  resolveDrive({ ok: false, status: 504, json: async () => ({ error: 'Gateway Timeout' }) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(statusNode.textContent, /紧急停止/, 'stale drive 504 must not overwrite emergency stop status');
+  assert.equal(statusNode.classList.contains('is-error'), false);
+
+  // Disposing while actively holding a pad button must dispatch stop automatically
+  holdMode.click();
+  const stopCountBefore = posted.filter((p) => p.action === 'stop').length;
+  fwd.dispatch('pointerdown', { pointerId: 2, preventDefault() {} });
+  win.RoverWorkspaceUi.syncVisibleDevices([]);
+  const stopCountAfter = posted.filter((p) => p.action === 'stop').length;
+  assert.equal(stopCountAfter, stopCountBefore + 1, 'disposing an active hold must automatically send stop');
+  assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false);
+  assert.equal(doc.listenerCount('keydown'), 0);
+});

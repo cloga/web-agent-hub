@@ -138,10 +138,16 @@
     };
   }
 
+  function parseOptNum(v) {
+    if (v === null || v === undefined || v === '') return NaN;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  }
+
   function classifyTilt(imu) {
     if (!imu || typeof imu !== 'object') return { label: '无姿态', tone: 'muted', maxDeg: null };
-    const roll = Number(imu.roll);
-    const pitch = Number(imu.pitch);
+    const roll = parseOptNum(imu.roll);
+    const pitch = parseOptNum(imu.pitch);
     if (!Number.isFinite(roll) && !Number.isFinite(pitch)) return { label: '无姿态', tone: 'muted', maxDeg: null };
     const maxDeg = Math.round(Math.max(Number.isFinite(roll) ? Math.abs(roll) : 0, Number.isFinite(pitch) ? Math.abs(pitch) : 0) * 10) / 10;
     if (maxDeg >= 30) return { label: `高倾角 ${maxDeg}°`, tone: 'danger', maxDeg };
@@ -150,7 +156,7 @@
   }
 
   function formatCompassHeading(yaw) {
-    const num = Number(yaw);
+    const num = parseOptNum(yaw);
     if (!Number.isFinite(num)) return '--';
     const norm = ((num % 360) + 360) % 360;
     const idx = Math.round(norm / 45) % 8;
@@ -245,10 +251,34 @@
   }
 
   function stopAll() {
-    for (const [, ctrl] of activeControllers.entries()) {
+    for (const [, ctrl] of [...activeControllers.entries()]) {
       ctrl.dispose();
     }
     activeControllers.clear();
+  }
+
+  function syncVisibleDevices(visibleIds) {
+    const keep = new Set(Array.isArray(visibleIds) ? visibleIds.map((id) => String(id || '').trim()).filter(Boolean) : []);
+    for (const [id, ctrl] of [...activeControllers.entries()]) {
+      if (!keep.has(id)) {
+        activeControllers.delete(id);
+        ctrl.dispose();
+      }
+    }
+  }
+
+  function isInteractiveBusy() {
+    for (const ctrl of activeControllers.values()) {
+      if (ctrl.isBusy?.()) return true;
+    }
+    return false;
+  }
+
+  function updateDevice(nextDevice) {
+    const id = String(nextDevice?.deviceId || '').trim();
+    if (!id) return false;
+    const ctrl = activeControllers.get(id);
+    return Boolean(ctrl && ctrl.update?.(nextDevice));
   }
 
   function renderRoverCard(device, ctx = {}) {
@@ -260,7 +290,6 @@
     let currentDevice = device;
     let tel = extractRoverTelemetry(currentDevice);
     let disposed = false;
-    let seenConnected = false;
     let holdDirection = '';
     let holdTimer = null;
     let livePollTimer = null;
@@ -493,7 +522,9 @@
           method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action, payload }),
         });
+        if (disposed || seq !== commandSeq) return false;
         const data = await res.json().catch(() => null);
+        if (disposed || seq !== commandSeq) return false;
         if (!res.ok) {
           const errText = data?.error || `指令失败 (${res.status})`;
           setStatus(`✗ ${errText}`, 'error');
@@ -505,6 +536,7 @@
         else if (action === 'get_diagnostics') void refreshTelemetryInPlace();
         return true;
       } catch (err) {
+        if (disposed || seq !== commandSeq) return false;
         const errText = err?.message ? `发送指令失败：${err.message}` : '网络错误，未能发送指令';
         setStatus(`✗ ${errText}`, 'error');
         ctx.setFeedback?.(errText, 'error');
@@ -736,12 +768,9 @@
     // Global keyboard & focus/visibility safety bindings
     const onKeyDown = (e) => {
       if (disposed || !e || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (typeof card.isConnected === 'boolean') {
-        if (card.isConnected) seenConnected = true;
-        else {
-          if (seenConnected) stopDevice(deviceId);
-          return;
-        }
+      if (typeof card.isConnected === 'boolean' && !card.isConnected) {
+        stopDevice(deviceId);
+        return;
       }
       if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
       const key = String(e.key || '').toLowerCase();
@@ -781,19 +810,22 @@
     if (fetchFn && livePollMs > 0 && !ctx.embedded) {
       livePollTimer = setInterval(() => {
         if (disposed) return;
-        if (typeof card.isConnected === 'boolean') {
-          if (card.isConnected) seenConnected = true;
-          else if (seenConnected) { stopDevice(deviceId); return; }
-        }
+        if (typeof card.isConnected === 'boolean' && !card.isConnected) { stopDevice(deviceId); return; }
         if (!document.hidden && !holdDirection) void refreshTelemetryInPlace();
       }, livePollMs);
     }
 
     activeControllers.set(deviceId, {
+      isBusy: () => Boolean(!disposed && (holdDirection || pollAbort || (!ctx.embedded && livePollTimer))),
+      update: (nextDevice) => {
+        if (disposed || (typeof card.isConnected === 'boolean' && !card.isConnected)) return false;
+        applyTelemetryToDom(nextDevice);
+        return true;
+      },
       dispose() {
         if (disposed) return;
+        stopHoldLoop({ sendStop: true });
         disposed = true;
-        stopHoldLoop({ sendStop: false });
         if (livePollTimer) { clearInterval(livePollTimer); livePollTimer = null; }
         if (pollAbort) { pollAbort.abort(); pollAbort = null; }
         if (bindGlobalListeners && typeof document.removeEventListener === 'function') {
@@ -809,6 +841,7 @@
   }
 
   window.RoverWorkspaceUi = {
-    renderRoverCard, buildDrivePayload, classifyTilt, formatCompassHeading, formatUptime, extractRoverTelemetry, stopDevice, stopAll,
+    renderRoverCard, buildDrivePayload, classifyTilt, formatCompassHeading, formatUptime, extractRoverTelemetry,
+    stopDevice, stopAll, syncVisibleDevices, isInteractiveBusy, updateDevice,
   };
 })();

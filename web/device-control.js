@@ -641,7 +641,7 @@
       onSpeak: normalizeKind(device) === 'stackchan' ? () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令') : null,
       onToggleSettings: () => {
         pendingDeleteDeviceId = '';
-        if (drawerOpen) { window.DeviceTelemetryUi?.stopDevice?.(device.deviceId); window.DeviceRouteDiagnosticUi?.stopAll?.(); }
+        if (drawerOpen) { window.DeviceTelemetryUi?.stopDevice?.(device.deviceId); window.DeviceRouteDiagnosticUi?.stopAll?.(); window.RoverWorkspaceUi?.stopDevice?.(device.deviceId); }
         sessionDrawerDeviceId = drawerOpen ? '' : device.deviceId;
         renderSessionBar();
       },
@@ -658,7 +658,7 @@
       activeChatSessionId = next;
       sessionDrawerDeviceId = '';
       pendingDeleteDeviceId = '';
-      window.DeviceTelemetryUi?.stopAll?.(); window.DeviceRouteDiagnosticUi?.stopAll?.();
+      window.DeviceTelemetryUi?.stopAll?.(); window.DeviceRouteDiagnosticUi?.stopAll?.(); window.RoverWorkspaceUi?.stopAll?.();
     }
     renderSessionBar();
   }
@@ -676,13 +676,13 @@
     const visibleDevices = activeFilterDeviceId
       ? devices.filter((d) => d.deviceId === activeFilterDeviceId)
       : (activeFilterKind ? devices.filter((d) => normalizeKind(d) === activeFilterKind) : devices);
-    const titleSuffix = activeFilterDeviceId
-      ? (visibleDevices[0]?.displayName || visibleDevices[0]?.name || activeFilterDeviceId)
-      : (activeFilterKind ? getDeviceTypeLabel(activeFilterKind) : '');
-
+    const titleSuffix = activeFilterDeviceId ? (visibleDevices[0]?.displayName || visibleDevices[0]?.name || activeFilterDeviceId) : (activeFilterKind ? getDeviceTypeLabel(activeFilterKind) : '');
+    const headerTitle = titleSuffix ? `外设设置 · ${titleSuffix}` : '外设管理';
+    window.RoverWorkspaceUi?.syncVisibleDevices?.(visibleDevices.filter((d) => normalizeKind(d) === 'mobile_robot').map((d) => d.deviceId));
+    if (!pendingDeleteDeviceId && visibleDevices.length === 1 && normalizeKind(visibleDevices[0]) === 'mobile_robot' && popover.querySelector('.device-popover-title')?.textContent === headerTitle && popover.querySelectorAll('.device-card, [data-camera-workspace], [data-rover-workspace]').length === 1 && window.RoverWorkspaceUi?.updateDevice?.(visibleDevices[0])) { syncFeedbackNodes(); return; }
     const frag = document.createDocumentFragment();
     const header = createEl('div', 'device-popover-header');
-    header.appendChild(createEl('span', 'device-popover-title', titleSuffix ? `外设设置 · ${titleSuffix}` : '外设管理'));
+    header.appendChild(createEl('span', 'device-popover-title', headerTitle));
 
     const headActions = createEl('div', 'device-popover-head-actions');
     if (activeFilterDeviceId || activeFilterKind) {
@@ -780,7 +780,7 @@
       if (e.key === 'Escape' && isOpen && !ignoreEsc && !isUserEditingDeviceUi()) close({ preserveSelection: true });
     });
     if (isLoggedIn()) refresh();
-    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !window.CameraWorkspaceUi?.isLiveStreaming?.() && !window.CameraWorkspaceUi?.isCapturing?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
+    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !window.CameraWorkspaceUi?.isLiveStreaming?.() && !window.CameraWorkspaceUi?.isCapturing?.() && !window.RoverWorkspaceUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {

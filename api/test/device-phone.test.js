@@ -84,7 +84,7 @@ async function setup(t) {
 }
 
 test('rover RPC gates motion by owner, rejects excessive readonly motion and preempts pending drives', async t => {
-  const { store, host, post } = await setup(t);
+  const { store, host, member, post } = await setup(t);
   const beat = (level, now = Date.now()) => recordDeviceHeartbeat(store, { hostId: 'gateway', now, body: {
     deviceId: 'car', kind: 'mobile_robot', hardwareReachable: true, hardwareHealth: { battery: { level } },
   } });
@@ -103,10 +103,19 @@ test('rover RPC gates motion by owner, rejects excessive readonly motion and pre
   for (const sid of ['family', 'kid']) {
     assert.equal((await command(sid, 'drive', drive)).status, 403);
     assert.equal((await command(sid, 'set_led', { red: 0, green: 1, blue: 2 })).status, 403);
+    assert.equal((await command(sid, 'set_oled', { lineNum: 0, text: 'hi' })).status, 403);
     assert.equal((await command(sid, 'stop', {})).status, 202);
     assert.equal((await command(sid, 'dock', {})).status, 202);
     assert.equal((await command(sid, 'get_diagnostics', {})).status, 202);
   }
+  for (const role of ['family', 'kid']) {
+    assert.equal((await handlePostDeviceCommand({
+      headers: member(role), params: { deviceId: 'car' }, json: async () => ({ action: 'set_oled', payload: { lineNum: 0, text: 'hi' } }),
+    })).status, 403);
+  }
+  assert.equal((await handlePostDeviceCommand({
+    headers: member('owner'), params: { deviceId: 'car' }, json: async () => ({ action: 'set_oled', payload: { lineNum: 1, text: 'OWNER OK' } }),
+  })).status, 202);
   await beat(65);
   for (const fields of [{ velocity: 0.51 }, { velocity: -0.51 }, { velocity: '0.1' }, { angularVelocity: 2.1 },
     { watchdogTimeoutMs: 501 }, { durationMs: 5001 }, { durationMs: 60.2 }, { minBatteryPct: 14 }, { extra: true }]) {

@@ -252,7 +252,7 @@ async function handlePostDeviceCommand(request) {
     rover = await roverGuard(store, caller, body.sourceTurnId);
     if (!rover) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: VOICEPRINT_REQUIRED };
   }
-  const ownerOnly = (kind === 'mobile_robot' && ['drive', 'patrol', 'set_led'].includes(body.action))
+  const ownerOnly = (kind === 'mobile_robot' && ['drive', 'patrol', 'set_led', 'set_oled'].includes(body.action))
     || (kind === 'camera' && ['privacy_mode', 'stream_control'].includes(body.action));
   if (ownerOnly && (member.role !== ROLES.OWNER || (viaHost && body.sessionId !== caller.sessionId))) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Device command requires the calling owner session.' } };
