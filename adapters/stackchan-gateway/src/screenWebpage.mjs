@@ -98,7 +98,7 @@ function scan(source) {
     const [, closing, rawName] = match;
     const name = rawName.toLowerCase();
     if (!closing && ignored.has(name)) {
-      const end = new RegExp(`</${name}[\\s/]*>`, 'ig');
+      const end = new RegExp(String.raw`</${name}[\s/]*>`, 'ig');
       end.lastIndex = at;
       if (!end.exec(source)) break;
       at = end.lastIndex;

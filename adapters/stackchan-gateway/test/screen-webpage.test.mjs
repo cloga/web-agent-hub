@@ -135,7 +135,7 @@ test('shared TV rejects private inputs, redirects and fetched summaries without 
   let count = 0;
   const { screens, calls } = tvFixture(t, () => ++count === 1
     ? redirect('/private?token=fixture') : reply('<p>Access: Bearer fixture</p>'));
-  for (const fields of [{ kind: 'card', bullets: ['password: fixture'] }, { kind: 'card', title: '-----BEGIN PRIVATE KEY-----' },
+  for (const fields of [{ kind: 'card', bullets: ['password: fixture'] }, { kind: 'card', title: '-----BEGIN PRIVATE KEY' },
     { kind: 'card', body: `Report http://${lan(2)}/` }, { kind: 'card', footer: 'http://status.internal/', title: 'Report' },
     { kind: 'image', url: `${page.url}&sig=fixture` }, { ...page, title: 'api_key=fixture' },
     { ...page, url: `${page.url}&%74oken=fixture` }]) {
