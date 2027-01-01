@@ -176,7 +176,7 @@ function resolveCrystalObservations(run, key, draft) {
   if (!source) return null;
   if (Array.isArray(source)) return source;
   if (record(source)) {
-    if (draft?.title && Array.isArray(source[subject(draft.title)])) return source[subject(draft.title)];
+    if (draft?.title && Array.isArray(source[normalizeMemorySubject(draft.title)])) return source[normalizeMemorySubject(draft.title)];
     if (Array.isArray(source[key])) return source[key];
   }
   return null;
