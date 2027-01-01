@@ -6,6 +6,7 @@ const { redact } = require('./anomalyInbox');
 const { withSuperMasterLease } = require('./superMasterSessions');
 const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake, isSuperMasterHostCapable } = require('./superMaster');
 const { deferBackgroundWakeForHuman, isUrgentBackgroundWake, isUrgentFollowupTrigger } = require('./backgroundWakePriority');
+const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { queueRoutingBinding } = require('./sessionQueue');
 const { isHostOnline } = require('./hostCapacity');
 const { AUTO_WAKE_LOW_RISK_MODEL, AUTO_WAKE_HIGH_RISK_MODEL, HIGH_RISK_MODEL_PREFERENCES,
@@ -446,7 +447,7 @@ async function dispatchBatchBucket({
       const nextAttempt = Number(order.followupHook.wakeAttempts || 0) + 1;
       const res = await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => {
         const h = cur.followupHook;
-        if (!isCurrentFollowupClaim(cur, order.followupHook, nowMs)) return { abort: true };
+          if ((Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS || !isCurrentFollowupClaim(cur, order.followupHook, nowMs)) return { abort: true };
         return {
           patch: {
             followupHook: {
@@ -577,15 +578,16 @@ async function dispatchBatchBucket({
       registerActive: false,
       beforeSend: async () => {
         if (hasMergeHook && !await authorizeDispatch()) return false;
-        await recordFollowupWakeDelivery(store, runner, trigger, turnId, envelope.payload, wakePrompt);
-        ok = await recordBatchEnqueued(new Date(nowMs).toISOString());
-        if (!ok) await withdrawUnsentWake(store, runner, turnId, messageId, claimedOrders);
+        const packetId = await recordFollowupWakeDelivery(store, runner, trigger, turnId, envelope.payload, wakePrompt, leaseUntil);
+        const rollback = () => withRoomSweepCleanup(() => withdrawUnsentWake(store, runner, turnId, messageId, claimedOrders, packetId)).catch(() => {});
+        try { ok = await recordBatchEnqueued(new Date(nowMs).toISOString()); } catch (err) { await rollback(); throw err; }
+        if (!ok) await rollback();
         return ok;
       },
       ...(hasMergeHook || reroutedHost ? { authorizeTransport: async () => {
         if (await authorizeDispatch(enqueued, { ignoreTurnId: turnId })) return true;
         // Never send a partially valid packet. The next flush regroups the remaining eligible items.
-        if (await withdrawUnsentWake(store, runner, turnId, messageId, claimedOrders)) ok = false;
+        if (await withRoomSweepCleanup(() => withdrawUnsentWake(store, runner, turnId, messageId, claimedOrders))) ok = false;
         return false;
       } } : {}),
     });
@@ -600,9 +602,9 @@ async function dispatchBatchBucket({
     return { saved: ok };
   }, { waitMs: 5000 });
     saved = Boolean(leaseRes?.saved);
-    if (!saved) { await releaseClaimedLeases(); return { dispatched: false, count: 0 }; }
+    if (!saved) { await withRoomSweepCleanup(() => releaseClaimedLeases()); return { dispatched: false, count: 0 }; }
     return { dispatched: true, count: claimedOrders.length, turnId, modelRouting };
-  } catch (err) { if (!saved) await releaseClaimedLeases().catch(() => {}); throw err; }
+  } catch (err) { if (!saved) await withRoomSweepCleanup(() => releaseClaimedLeases()).catch(() => {}); throw err; }
 }
 
 async function flushCoalescedFollowupBatches({

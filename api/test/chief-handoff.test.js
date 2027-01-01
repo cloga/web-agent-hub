@@ -1007,3 +1007,76 @@ test('Consecutive Chief handoffs queue in FIFO session queue when Chief already 
   const chiefMessages = await store.listMessages('s_chief', 20);
   assert.equal(chiefMessages.length, 1, 'only the active 1st handoff message should be in Chief transcript while 2nd/3rd wait in queue');
 });
+
+test('Approved Chief handoff immediately reclaims a dead unactivated background follow-up wake instead of queuing for 15m (#1512)', async (t) => {
+  const store = await setupFixture(t);
+  const { FOLLOWUP_STATUSES, FOLLOWUP_MESSAGE_KIND, followupWakeIds } = require('../src/lib/workOrderFollowup');
+  const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('../src/lib/protocol');
+  const nowMs = Date.now();
+  await store.updateSession('s_chief', { nativeContextSessionId: 'sdk_chief_warm' });
+  const hook = {
+    followupId: 'fu_dead_handoff',
+    ownerSuperMasterSessionId: 's_chief',
+    status: FOLLOWUP_STATUSES.WAKE_PENDING,
+    wakeTrigger: 'terminal_completed',
+    wakeEventKey: 'terminal:completed:1:0',
+    wakeAttempts: 0,
+    maxWakeAttempts: 3,
+    wakeLeaseUntil: nowMs - 60_000,
+    wakeLeaseSeq: 3,
+    wakeTurnId: '',
+    wakeMessageId: '',
+    registeredAt: '2027-01-01T00:12:28.885Z',
+  };
+  await store.createWorkOrder('s_chief', {
+    workOrderId: 'wo_dead_followup',
+    title: 'Benchmark continuation',
+    status: 'completed',
+    verificationStatus: 'verified',
+    dispatchedBySuperMasterSessionId: 's_chief',
+    followupHook: hook,
+  });
+  const { messageId, turnId } = followupWakeIds('s_chief', 'wo_dead_followup', hook, 1);
+  await store.appendMessage('s_chief', {
+    messageId, role: 'system', hidden: true, content: 'stale followup wake',
+    superMasterVerificationMeta: {
+      kind: FOLLOWUP_MESSAGE_KIND, roomId: 's_chief', workOrderId: 'wo_dead_followup',
+      followupId: hook.followupId, wakeEventKey: hook.wakeEventKey, wakeAttempt: 1,
+      quietPolicy: { hidden: true, redDotAllowed: false },
+    },
+  });
+  const outboxId = `wake_${turnId}_1_3`;
+  await store.putQueueOutbox('s_chief', outboxId, { createdAt: new Date(nowMs - 180_000).toISOString(), nativeWake: { turnId } });
+  const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
+    isSuperMaster: true, runnerEpoch: 1, sourceMessageId: messageId,
+    executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, queueManaged: true,
+    quietPolicy: { hidden: true, redDotAllowed: false }, member: { memberId: 'owner-1', role: 'owner' },
+  }, { sessionId: 's_chief', turnId, hostId: 'host-b', sessionGroup: sessionGroup('s_chief') });
+  const seededPending = await store.enqueuePendingTurn('host-b', turnId, envelope, { dispatchLeaseUntil: nowMs + 60_000, dispatchLeaseSeq: 3 });
+  assert.ok(seededPending, 'pending turn must be seeded before lease expiry');
+  await store.updateSession('s_chief', {
+    superMasterActiveTurns: { [turnId]: { hostId: 'host-b', sourceMessageId: messageId, runnerEpoch: 1, startedAt: new Date(nowMs - 180_000).toISOString(), nativeWakeOutboxId: outboxId } },
+    queueActiveTurns: { [turnId]: { hostId: 'host-b', createdAt: new Date(nowMs - 180_000).toISOString(), nativeWakeOutboxId: outboxId } },
+  });
+
+  const res = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_h_unblock',
+    summary: '把 StackChan 语音模型从 deepseek-flash 换到 Neo 做对比',
+    prompt: '核查 Neo 模型并做对比',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(res.status, 202);
+  assert.equal(res.jsonBody.queued, false, 'handoff must reclaim dead wake and dispatch immediately');
+  assert.ok(res.jsonBody.turnId);
+
+  const chiefAfter = await store.getSession('s_chief');
+  assert.equal((chiefAfter.queuedTurns || []).length, 0);
+  assert.equal(chiefAfter.superMasterActiveTurns[turnId], undefined);
+  assert.equal(chiefAfter.queueActiveTurns[turnId], undefined);
+  assert.equal(chiefAfter.deferredBackgroundWake, null);
+  assert.equal(chiefAfter.nativeContextSessionId, 'sdk_chief_warm', 'warm native session must stay intact');
+  assert.equal(await store.getPendingTurn('host-b', turnId), null);
+  assert.deepEqual(await store.listQueueOutboxes('s_chief'), []);
+});
