@@ -11,6 +11,7 @@ import { createHubDeviceSync, resolveGatewayDeviceId } from './hubDeviceSync.mjs
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
 import { createRollingStatusController, forwardControlToDrainingChild } from './supervisorDrain.mjs';
 import { resolveGatewayLivenessOptions } from './wsLiveness.mjs';
+import { resolvePendingTurnOptions } from './pendingTurnRecovery.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -260,6 +261,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     audioDiagMode,
     e2eTelemetryFile,
     turnTraceFile,
+    pendingTurnRecovery: resolvePendingTurnOptions({}, env),
     deviceHealthFile,
     onnxPosture: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_ONNX_POSTURE ?? 'true').trim().toLowerCase()),
     postureModelPath: env.STACKCHAN_POSTURE_MODEL || '',
@@ -385,6 +387,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     audioDiagMode: config.audioDiagMode,
     e2eTelemetryFile: config.e2eTelemetryFile,
     turnTraceFile: config.turnTraceFile,
+    pendingTurnRecovery: config.pendingTurnRecovery,
     deviceHealthFile: config.deviceHealthFile,
     onnxPosture: config.onnxPosture,
     ...(config.postureModelPath ? { postureModelPath: config.postureModelPath } : {}),

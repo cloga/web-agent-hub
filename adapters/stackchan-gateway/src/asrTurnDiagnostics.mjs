@@ -3,6 +3,8 @@ import { getBargeInCapture } from './playbackBargeIn.mjs';
 export { markBargeInCapture } from './playbackBargeIn.mjs';
 import { updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { prepareUplinkPcm16, prepareUplinkWav } from './audioCodec.mjs';
+import { formatTurnError } from './speechErrors.mjs';
+import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { MAX_DIARIZATION_SEGMENTS, MAX_VOICEPRINT_AUDIO_MS, SHORT_VOICEPRINT_TURN_MS } from './voiceprintDiarization.mjs';
 
 export async function prepareCaptureReplay(chunks, device, { codec, audioFrontend, logger }) {
@@ -153,15 +155,54 @@ export function hasEnrolledSpeakerProfiles(speakerProfiles) {
   return true;
 }
 
+export async function reportTurnError({ err, device, sessionId, hostId, sessionRouter, stage, lastDiagnostics, logger, networkAlert, speakToDevice }) {
+  const turnErr = formatTurnError(err, {
+    sessionId: sessionId || sessionRouter.getActiveSession()?.sessionId || '',
+    hostId: hostId || sessionRouter.getComputeBinding?.()?.hostId || '',
+  });
+  lastDiagnostics.lastTurnError = turnErr;
+  lastDiagnostics.lastError = turnErr.summary;
+  logger.warn?.(`[stackchan-gateway] turn error (${turnErr.summary}) [session=${turnErr.sessionId || '-'} host=${turnErr.hostId || '-'}]: ${err?.message || err}`);
+  stage.updateSubtitle({ author: '对话异常', text: turnErr.userMessage, emotion: 'sad', session: sessionRouter.getActiveSession() });
+  await speakErrorWithNetworkFallback({ networkAlert, speakToDevice, device, message: turnErr.userMessage, err });
+}
+
+export function recordAgentTurnTelemetry(telemetry, recordGatewayE2eTurn, e2eTelemetry, data) {
+  telemetry.turns += 1;
+  if (typeof recordGatewayE2eTurn === 'function') {
+    telemetry.lastTurn = recordGatewayE2eTurn(e2eTelemetry, data).lastTurn;
+    return;
+  }
+  const { sttResult, speechProvider, sttMs, turnStartedAt, wavLen, completed, asrTurnSummary } = data;
+  const usedAsr = String(sttResult?.provider || speechProvider?.getLastAsrProvider?.() || '').trim();
+  const usedTts = String(speechProvider?.getLastTtsProvider?.() || '').trim();
+  telemetry.lastTurn = {
+    sttMs, ttfaMs: null, totalMs: Date.now() - turnStartedAt, sttBytes: wavLen, ok: Boolean(completed),
+    updatedAt: new Date().toISOString(),
+    ...(usedAsr ? { asrProvider: usedAsr } : {}),
+    ...(usedTts ? { ttsProvider: usedTts } : {}),
+    ...(asrTurnSummary || {}),
+  };
+}
+
 export function createAsrDecisionTrace({
   capture, rawChunks, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, playbackSuppressedFrames, priorAudioMs,
   speakerProfiles, listenMode, entryListenState = '', turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger,
-  audioDiagSampler = null, prepareDiagPcm = null,
+  audioDiagSampler = null, audioCodec, audioFrontend,
 }) {
   const deviceMode = device.mode, voiceBargeIn = device.voiceBargeIn === true;
   const bargeIn = getBargeInCapture(rawChunks);
+  const diagChunks = rawChunks.length && audioDiagSampler?.enabled ? rawChunks.slice() : null;
+  const prepareDiagPcm = diagChunks ? async () => {
+    let prePcm = null, postPcm = null;
+    await prepareUplinkWav(diagChunks, device, {
+      codec: audioCodec, logger,
+      preprocessPcm16: (pcm, opts) => { prePcm = Buffer.from(pcm); const res = audioFrontend.processUtterancePcm16(pcm, opts); postPcm = Buffer.from(res.pcm); return res.pcm; },
+    });
+    return { prePcm, postPcm };
+  } : null;
   let reported = false;
-  return ({ transcript, asrFinal, summary, sttMs, speakerMatch, savedPrefix, turnId, sessionId, decision, decisionReason = '', agent, abortReason }) => {
+  return ({ transcript, asrFinal, summary, sttMs, speakerMatch, savedPrefix, turnId, sessionId, decision, decisionReason = '', agent, abortReason, pendingRecovery }) => {
     if (reported) return;
     reported = true;
     if (['device_disconnected', 'voice_barge_in', 'thinking_barge_in', 'continuation_merge'].includes(abortReason?.code)) {
@@ -230,7 +271,7 @@ export function createAsrDecisionTrace({
         ...(summary?.partialsCount !== undefined ? { partialsCount: summary.partialsCount } : {}),
         ...(summary?.lastPartial ? { lastPartial: summary.lastPartial } : {}),
       },
-      decision, decisionReason, ...(agent ? { agent } : {}),
+      decision, decisionReason, ...(agent ? { agent } : {}), ...(pendingRecovery ? { pendingRecovery } : {}),
     };
     if (doaTelemetry) doaTelemetry.recordTurnTraceAsync({ device, turnTrace, baseRecord, speakerGaze, hardwareCtrl });
     else turnTrace?.record?.(baseRecord);

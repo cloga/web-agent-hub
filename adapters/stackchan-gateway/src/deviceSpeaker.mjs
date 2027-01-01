@@ -669,11 +669,7 @@ export async function speakToDevice(
           let handledByStream = false;
           try {
             const streamOut = await streamDirectTtsToDevice({
-              device,
-              text: sentence,
-              synthOpts,
-              speechProvider,
-              audioCodec,
+              device, text: sentence, synthOpts, speechProvider, audioCodec,
               volume,
               pacer,
               encodeFrame: encodeStackChanFrame,
@@ -692,6 +688,7 @@ export async function speakToDevice(
                 return true;
               },
               onFirstPacket: ({ firstPacketMs }) => {
+                agentTrace?.spokenChunks?.push(sentence);
                 if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
                 const at = Date.now();
                 firstAudioAt ??= at;
@@ -745,12 +742,15 @@ export async function speakToDevice(
             ...downlinkOpts,
             preparedPackets: prepared.preparedPackets,
             onFirstPacket: (at) => {
+              agentTrace?.spokenChunks?.push(sentence);
               firstAudioAt ??= at;
               chunk.firstPacket(at, job.startedAt, job.readyAt);
             },
           });
           chunk.end();
-        } else if (!canSynth) firstSubtitleAt ??= Date.now();
+        } else if (!canSynth) {
+          firstSubtitleAt ??= Date.now(); agentTrace?.spokenChunks?.push(sentence);
+        }
         if (isAborted() || device.conn.readyState !== 'open') break;
         sendTts('sentence_end', subtitle);
         spokenSentences += 1;

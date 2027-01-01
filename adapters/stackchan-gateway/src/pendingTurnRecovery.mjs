@@ -1,0 +1,242 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { redactLogText } from './logRing.mjs';
+import { extractSpokenSentences, stripAlreadySpokenPrefix } from './spokenFilter.mjs';
+import { parseAgentReplyDirective } from './turnTrace.mjs';
+import { joinContinuationTranscript } from './vad.mjs';
+
+const MAX_DEVICES = 64;
+const DISCONNECTS = new Set(['device_disconnected', 'local_ping_timeout', 'remote_eof']);
+const DROPPED = new Set(['empty_asr', 'noise_filtered', 'voiceprint_dropped', 'ambient_drop', 'silent']);
+const OFF = /^(?:false|off|no|0)$/i;
+const bounded = (v, fallback, min, max) => v == null || v === '' || !Number.isFinite(Number(v))
+  ? fallback : Math.min(max, Math.max(min, Math.floor(Number(v))));
+
+export function resolvePendingTurnOptions(options = {}, env = process.env) {
+  const stateFile = String(options.stateFile ?? env.STACKCHAN_PENDING_TURN_STATE_FILE ?? '').trim();
+  return {
+    enabled: !OFF.test(String(options.enabled ?? env.STACKCHAN_PENDING_TURN_RECOVERY ?? true).trim()),
+    ttlMs: bounded(options.ttlMs ?? env.STACKCHAN_PENDING_TURN_TTL_MS, 120_000, 30_000, 300_000),
+    reconnectAutoResumeDelayMs: bounded(options.reconnectAutoResumeDelayMs ?? env.STACKCHAN_PENDING_TURN_RECONNECT_DELAY_MS, 3_000, 0, 300_000),
+    stateFile: OFF.test(stateFile) ? '' : stateFile,
+  };
+}
+
+export function isPendingRecall(text) {
+  return /^(?:stack\s*chan[，,\s]*)?(?:请)?(?:你?刚才说什么|刚才怎么没回|刚才那个|继续说|接着说|还没说完|please continue|continue speaking)[呢吗呀吧？?。！!\s]*$/iu.test(text);
+}
+
+function relatedFollowUp(pending, { transcript, speakerMatched, speakerName }) {
+  if (transcript.length > 40 || !speakerMatched || !pending.speakerMatched || speakerName !== pending.speakerName) return false;
+  return /^(?:那.{1,12}呢|还有|以及|再加上|也包括|补充|关于刚才|and\b|also\b|what about\b|including\b)/iu.test(transcript);
+}
+
+// Use the same Markdown stripping and length limits as TTS. Short sentences and
+// coalesced CJK chunks do not necessarily have the same separators as the final.
+function unspokenText(reply, chunks) {
+  const { text } = extractSpokenSentences(reply);
+  if (!chunks.length) return text;
+  const delivered = chunks.flatMap((c) => extractSpokenSentences(c).sentences);
+  let rest = text;
+  for (const sentence of delivered) {
+    rest = sentence.length < 6 && rest.startsWith(sentence)
+      ? rest.slice(sentence.length).trim() : stripAlreadySpokenPrefix(rest, [sentence]);
+  }
+  const key = (s) => s.replace(/[\p{P}\s]/gu, '').toLowerCase();
+  const heard = new Set(delivered.map(key));
+  return extractSpokenSentences(rest).sentences.filter((s) => !heard.has(key(s))).join(' ');
+}
+
+const clipped = (v, n) => typeof v === 'string' ? redactLogText(v, n) : '';
+// Allowlist disk fields: never serialize the live turn, its audio, or delivered reply.
+function snapshot(p) {
+  return {
+    deviceId: clipped(p.deviceId, 160), sessionId: clipped(p.sessionId, 160), turnId: clipped(p.turnId, 160),
+    speakerName: clipped(p.speakerName, 60), speakerMatched: p.speakerMatched === true,
+    abortReason: p.abortReason, createdAtMs: p.createdAtMs, expiresAtMs: p.expiresAtMs,
+    transcript: clipped(p.transcript, 1200), remainingReplyText: clipped(p.remainingReplyText, 1200),
+    hadPartialReply: Boolean(p.hadPartialReply), recoveryAttempts: 0,
+  };
+}
+
+export function createPendingTurnRecovery(options = {}) {
+  const { enabled, ttlMs, reconnectAutoResumeDelayMs, stateFile } = resolvePendingTurnOptions(options);
+  const { turnTrace, listenMode, getSessionId, isBusy, onResume, logger } = options;
+  const slots = new Map();
+  let closed = false;
+
+  function persist() {
+    if (!stateFile) return true;
+    const tmp = `${stateFile}.${randomUUID()}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
+      const entries = Array.from(slots.values(), ({ entry }) => snapshot(entry));
+      fs.writeFileSync(tmp, JSON.stringify(entries), { flag: 'wx', mode: 0o600 });
+      fs.renameSync(tmp, stateFile);
+      return true;
+    } catch {
+      try { fs.unlinkSync(tmp); } catch { /* no temporary file */ }
+      logger?.warn?.('[pending-turn] state write failed');
+      return false;
+    }
+  }
+
+  function describe(p, action, reason) {
+    return { action, reason, ageMs: Math.max(0, Date.now() - p.createdAtMs), hadPartialReply: p.hadPartialReply };
+  }
+
+  function remove(slot) {
+    clearTimeout(slot.expiry);
+    clearTimeout(slot.resume);
+    slots.delete(slot.entry.deviceId);
+    return persist();
+  }
+
+  function retire(slot, action, reason) {
+    const { deviceId, sessionId, turnId } = slot.entry;
+    remove(slot);
+    turnTrace?.record?.({ deviceId, sessionId, turnId, decision: 'pending_recovery', decisionReason: reason,
+      pendingRecovery: describe(slot.entry, action, reason) });
+  }
+
+  function install(entry) {
+    const old = slots.get(entry.deviceId);
+    if (old) retire(old, 'discarded', 'pending_superseded_new_topic');
+    if (slots.size >= MAX_DEVICES) retire(slots.values().next().value, 'discarded', 'pending_capacity');
+    const slot = { entry };
+    slots.set(entry.deviceId, slot);
+    slot.expiry = setTimeout(() => retire(slot, 'expired', 'pending_expired_ttl'), entry.expiresAtMs - Date.now() + 1);
+    slot.expiry.unref?.();
+  }
+
+  if (enabled && stateFile) {
+    try {
+      const records = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      for (const raw of records.slice(-MAX_DEVICES)) {
+        if (!raw || raw.recoveryAttempts !== 0 || !Number.isFinite(raw.createdAtMs) || raw.createdAtMs > Date.now()
+          || !Number.isFinite(raw.expiresAtMs) || !['device_disconnected', 'thinking_barge_in'].includes(raw.abortReason)) continue;
+        const p = snapshot(raw);
+        p.expiresAtMs = Math.min(p.expiresAtMs, p.createdAtMs + ttlMs);
+        if (p.deviceId && p.sessionId && p.transcript && Date.now() <= p.expiresAtMs) install({ ...p, replyText: '', spokenChunks: [] });
+      }
+      persist();
+    } catch (err) {
+      if (err.code !== 'ENOENT') logger?.warn?.('[pending-turn] invalid or unreadable state');
+    }
+  }
+
+  function savePending(input) {
+    const { deviceId, sessionId, turnId = '', speakerName = '', speakerMatched = false, spokenChunks = [] } = input;
+    const abortReason = DISCONNECTS.has(input.abortReason) ? 'device_disconnected' : input.abortReason;
+    const transcript = clipped(input.transcript, 1200);
+    if (!enabled || closed || !deviceId || !sessionId || !transcript || input.completed || input.recoveryAttempts >= 1
+      || !(input.gatesPassed || input.dispatched) || !['device_disconnected', 'thinking_barge_in'].includes(abortReason)) return null;
+    const directive = parseAgentReplyDirective(input.replyText);
+    if (directive.silent) return null;
+    const replyText = directive.spokenText;
+    const remainingReplyText = unspokenText(replyText, spokenChunks);
+    // No known suffix is safer than redispatching a question that was already answered.
+    if (spokenChunks.length && !remainingReplyText) return null;
+    const createdAtMs = Date.now();
+    const entry = { deviceId, sessionId, turnId, transcript, speakerName, speakerMatched, abortReason,
+      createdAtMs, expiresAtMs: createdAtMs + ttlMs, replyText, spokenChunks: [...spokenChunks],
+      remainingReplyText, hadPartialReply: spokenChunks.length > 0, recoveryAttempts: 0 };
+    install(entry);
+    persist();
+    return describe(entry, 'created', abortReason);
+  }
+
+  function current(deviceId, sessionId) {
+    const slot = slots.get(deviceId);
+    if (!slot) return null;
+    if (Date.now() > slot.entry.expiresAtMs) retire(slot, 'expired', 'pending_expired_ttl');
+    else if (slot.entry.sessionId !== sessionId) retire(slot, 'expired', 'pending_session_changed');
+    else return slot;
+    return null;
+  }
+
+  // Remove before any asynchronous dispatch. Only a claimed attempt can enter
+  // the recovery path, never device-supplied JSON or a later timer for this id.
+  function claim(slot, action, reason) {
+    const p = slot.entry;
+    if (p.recoveryAttempts >= 1 || !remove(slot)) return null;
+    p.recoveryAttempts++;
+    return { pending: p, trace: describe(p, action, reason) };
+  }
+
+  function resolveIncomingAgainstPending(input) {
+    const slot = current(input.deviceId, input.sessionId);
+    if (!slot) return { action: 'none' };
+    const p = slot.entry;
+    if (!input.command && isPendingRecall(input.transcript)) {
+      const attempt = claim(slot, 'resumed_recall', 'pending_recall');
+      if (attempt) return { action: 'replay_pending', ...attempt };
+    } else if (!input.command && p.abortReason === 'device_disconnected' && relatedFollowUp(p, input)) {
+      const attempt = claim(slot, 'merged', 'pending_related_follow_up');
+      if (attempt) return { action: 'merge', transcript: joinContinuationTranscript(p.transcript, input.transcript), ...attempt };
+    } else if (!input.command && p.abortReason === 'thinking_barge_in' && input.awaitAgent) {
+      // A gate pass is provisional: the agent may still classify this as background speech.
+      return { action: 'none' };
+    }
+    remove(slot);
+    return { action: 'discard', trace: describe(p, 'discarded', input.command ? 'pending_superseded_command' : 'pending_superseded_new_topic') };
+  }
+
+  function quiet(device) {
+    const state = listenMode?.getState?.(device.id);
+    return state?.mode === 'passive' || state?.quietUntilWake || state?.mode === 'quiet_lock';
+  }
+
+  function schedule(device, slot, delay, action, reason) {
+    clearTimeout(slot.resume);
+    slot.resume = setTimeout(() => {
+      if (slots.get(device.id) !== slot || !current(device.id, getSessionId())) return;
+      if (device.conn?.readyState !== 'open' || device.activeTurnAbort || device.continuationWatch
+        || device.replyPlayback || device.activeStreamSpeaker || device._speakingNow || device.sleepTransition
+        || (device.listening && (device.mode === 'manual' || device.vad?.hasSpeech?.())) || quiet(device) || isBusy?.(device)) return;
+      const attempt = claim(slot, action, reason);
+      if (attempt) void onResume(device, attempt).catch(() => logger?.warn?.('[pending-turn] resume failed'));
+    }, delay);
+    slot.resume.unref?.();
+  }
+
+  function onHello(device) {
+    const slot = current(device.id, getSessionId());
+    if (slot?.entry.abortReason === 'device_disconnected' && reconnectAutoResumeDelayMs > 0) {
+      schedule(device, slot, reconnectAutoResumeDelayMs, 'resumed_reconnect', 'pending_reconnected');
+    }
+  }
+
+  function onDisconnect(device) {
+    const slot = slots.get(device.id);
+    if (!slot) return;
+    clearTimeout(slot.resume);
+    if (quiet(device)) retire(slot, 'discarded', 'pending_superseded_command');
+  }
+
+  function beginIncoming(device) {
+    const slot = current(device.id, getSessionId());
+    if (!slot) return null;
+    clearTimeout(slot.resume);
+    return slot;
+  }
+
+  function finishIncoming(device, slot, decision) {
+    if (!slot || slots.get(device.id) !== slot || slot.entry.abortReason !== 'thinking_barge_in') return;
+    if (DROPPED.has(decision)) {
+      schedule(device, slot, 500, 'resumed_barge_in', decision);
+    } else if (decision === 'replied' || decision === 'agent_incomplete' || decision === 'turn_error') {
+      remove(slot);
+      return describe(slot.entry, 'discarded', 'pending_superseded_new_topic');
+    }
+  }
+
+  function close() {
+    closed = true;
+    for (const slot of slots.values()) { clearTimeout(slot.expiry); clearTimeout(slot.resume); }
+    slots.clear();
+  }
+
+  return { enabled, savePending, resolveIncomingAgainstPending, onHello, onDisconnect, beginIncoming, finishIncoming, close };
+}

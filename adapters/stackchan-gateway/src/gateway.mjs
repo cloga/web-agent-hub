@@ -19,6 +19,7 @@ import { createDeviceHealthStore, extractOtaSystemInfo } from './deviceHealth.mj
 import { createDeviceRebootController } from './deviceReboot.mjs';
 import { getVoiceCommandCatalog } from './voiceCommands.mjs';
 import { createGatewayAsrTurnHandler } from './gatewayAsrTurn.mjs';
+import { createPendingTurnRecovery } from './pendingTurnRecovery.mjs';
 import { createBackgroundTurnWatcher } from './backgroundTurnWatcher.mjs';
 import { createGatewayAudioRuntime } from './gatewayAudioRuntime.mjs';
 import { createGatewayDeviceSession } from './gatewayDeviceSession.mjs';
@@ -170,6 +171,13 @@ export function createStackChanGateway(options = {}) {
     logger,
   });
 
+  const pendingTurnRecovery = createPendingTurnRecovery({
+    ...options.pendingTurnRecovery, logger, turnTrace: audioRuntime.turnTrace, listenMode: audioRuntime.listenMode,
+    getSessionId: () => sessionRouter.getActiveSession()?.sessionId,
+    isBusy: (device) => draining || devices.get(device.id) !== device || getDevicePipelineMode(device) !== 'agent'
+      || deviceSession.isBusyForRecovery(device),
+    onResume: (device, attempt) => handleListenStop(device, {}, attempt),
+  });
   deviceSession = createGatewayDeviceSession({
     options, env: process.env, devices, stage, visionBuffer, sessionRouter, speechProvider, hubClient,
     werewolfClient, werewolfPollIntervalMs, hubUrl, authHeader, cookie, hostToken,
@@ -179,7 +187,7 @@ export function createStackChanGateway(options = {}) {
     deviceHealth, lanPresence,
     getLastHardwareSeenAt: () => lastHardwareSeenAt,
     setLastHardwareSeenAt: (ts) => { lastHardwareSeenAt = ts; },
-    audioRuntime,
+    audioRuntime, pendingTurnRecovery,
     onCapturePhoto: (args) => capturePhoto(args),
     onListenStop: (device, msg) => handleListenStop(device, msg),
     isDraining: () => draining,
@@ -276,6 +284,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   handleListenStop = createGatewayAsrTurnHandler({
+    pendingTurnRecovery,
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
     inactivityProbeTimeoutMs, inactivityProbeAttempts,
     ...(options.sleepDelayMs !== undefined ? { sleepDelayMs: options.sleepDelayMs } : {}),
@@ -476,6 +485,7 @@ export function createStackChanGateway(options = {}) {
       releaseDialogFocus(dev, 'shutdown');
     }
     wss.close({ reason: closeReason });
+    pendingTurnRecovery.close();
     backgroundTurnWatcher.stop();
     devices.clear(); screenImage.close(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
     if (!httpServer.listening) return resolve();
