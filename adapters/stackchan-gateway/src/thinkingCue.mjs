@@ -252,7 +252,7 @@ export function createThinkingCueController({
     let timer = null;
     let slowTimer = null;
     let waitTimer = null;
-    const activeTools = new Set();
+    const activeTools = new Map();
     const cueAbort = new AbortController();
 
     const cleanupTurnSignal = () => {
@@ -367,12 +367,23 @@ export function createThinkingCueController({
         return false;
       }
       const phase = String(ev?.phase || '').trim().toLowerCase();
-      const key = ev?.ordinal ?? ev?.id ?? ev?.name;
+      const id = ev?.ordinal ?? ev?.id;
+      const key = id ?? ev?.name;
       if (phase === 'finish') {
-        if (waitMs && activeTools.delete(key) && !activeTools.size && !(ev.activeCount > 0)) clearTimers();
+        // The Hub's activeCount includes silent tools that must not keep a cue alive.
+        if (waitMs && activeTools.has(key)) {
+          const remaining = activeTools.get(key) - 1;
+          if (remaining) activeTools.set(key, remaining);
+          else activeTools.delete(key);
+          if (!activeTools.size) clearTimers();
+        }
         return false;
       }
       const category = classifyToolCueCategory(ev);
+      if (waitMs && (phase === 'start' || ev?.name)) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (!category || category === 'silent') return false;
       const speak = (phrase, bubbleText = '') => {
         clearTimers();
@@ -386,10 +397,8 @@ export function createThinkingCueController({
       const phrase = TOOL_CUE_PHRASES[category] || TOOL_CUE_PHRASES.generic;
       if (waitMs) {
         if (phase !== 'start' && !ev?.name) return false;
-        activeTools.add(key);
+        activeTools.set(key, id == null ? (activeTools.get(key) || 0) + 1 : 1);
         if (!waitTimer) {
-          clearTimeout(timer);
-          timer = null;
           waitTimer = setTimeout(() => speak(phrase), waitMs);
           waitTimer.unref?.();
         }

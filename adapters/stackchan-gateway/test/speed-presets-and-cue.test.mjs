@@ -1213,6 +1213,7 @@ test('delayed tool transition is opt-in, ignores fast and silent tools, and drai
     audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60 };
   const cue = createThinkingCueController({
     toolWaitCueMs: config.toolWaitCueMs, slowProgressCueMs: config.slowProgressCueMs, downlinkPacing: false,
+    enabled: true, delayMs: 500,
     speechProvider: { configured: true, synthesize: async () => ({ audio: wrapPcm16AsWav(Buffer.alloc(320)) }) },
     audioCodec: { encodeAudioToOpus: async () => [Buffer.from([1])] },
   });
@@ -1222,10 +1223,12 @@ test('delayed tool transition is opt-in, ignores fast and silent tools, and drai
   const start = { name: 'list_devices', phase: 'start', ordinal: 1 };
   handle.triggerToolCue(start);
   t.mock.timers.tick(2499);
-  handle.triggerToolCue({ ...start, phase: 'finish' });
+  handle.triggerToolCue({ ...start, phase: 'finish', activeCount: 2 });
   t.mock.timers.tick(100);
   assert.equal(handle.fired(), false);
   handle.triggerToolCue({ ...start, ordinal: 2 });
+  handle.triggerToolCue({ ...start, ordinal: 3 });
+  handle.triggerToolCue({ ...start, ordinal: 2, phase: 'finish' });
   t.mock.timers.tick(2499);
   assert.equal(handle.fired(), false);
   t.mock.timers.tick(1);
@@ -1237,19 +1240,39 @@ test('delayed tool transition is opt-in, ignores fast and silent tools, and drai
   assert.equal(events.filter((m) => m.state === 'stop').length, 1);
 
   const fast = cue.startTurnCue({ device });
+  let firstDeltas = 0;
   await waitForVoiceTurnReply({
     speaker: { notifyTool() {}, pushDelta() {} },
-    onToolEvent: fast.triggerToolCue, onFirstReplyDelta: fast.cancel,
+    onToolEvent: fast.triggerToolCue, onFirstReplyDelta() { firstDeltas++; fast.cancel(); },
     hubClient: {
       subscribeTurnDeltas(_session, _turn, { onTool, onDelta }) {
         onTool(start);
+        onDelta({ delta: ' ' });
+        assert.equal(firstDeltas, 0);
         onDelta({ delta: 'reply' });
+        onDelta({ delta: ' continued' });
         t.mock.timers.tick(3000);
       },
       waitForTurnReply() { return { status: 'completed' }; },
     },
   });
   assert.equal(fast.fired(), false);
+  assert.equal(firstDeltas, 1);
+
+  const cold = Promise.withResolvers();
+  const pending = createThinkingCueController({
+    toolWaitCueMs: 2500,
+    speechProvider: { configured: true, synthesize: () => cold.promise },
+  }).startTurnCue({ device });
+  pending.triggerToolCue(start);
+  t.mock.timers.tick(2500);
+  assert.equal(pending.fired(), true);
+  pending.cancel();
+  await pending.waitForIdle();
+  cold.resolve(null);
+  t.mock.timers.tick(30_000);
+  await new Promise(setImmediate);
+  assert.equal(events.filter((m) => m.state === 'sentence_start').length, 1);
 });
 
 test('slow progress cue defaults to 30s, fires once during slow tool calls, ignores silent tools, and cancels cleanly', async () => {
