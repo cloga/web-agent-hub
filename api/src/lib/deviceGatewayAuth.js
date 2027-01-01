@@ -156,7 +156,7 @@ async function authorizeDeviceGatewaySessionCreate(store, hostAuth, targetHostId
   return null;
 }
 
-async function authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap = null, env = process.env } = {}) {
+async function authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap = null, env = process.env, preferredDeviceId } = {}) {
   if (!hostAuth?.hostId || !isDirectDeviceBindableSession(session)) return null;
   const sessionId = sanitizeId(session.sessionId);
   if (!sessionId) return null;
@@ -167,6 +167,9 @@ async function authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { n
   const sessionNode = await loadAgentNode(store, session.hostId, nodeMap);
   const effectiveNodeMap = nodeMap || (sessionNode ? new Map([[session.hostId, sessionNode]]) : new Map());
 
+  // A device hint can only disambiguate grants already held by this authenticated host.
+  const preferred = records.findIndex((record) => record.deviceId === preferredDeviceId);
+  if (preferred > 0) records.unshift(...records.splice(preferred, 1));
   for (const record of records) {
     const grant = record.authorizedGrant;
     if (!grant || !grant.memberId) continue;

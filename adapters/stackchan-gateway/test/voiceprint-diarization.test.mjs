@@ -82,6 +82,31 @@ test('owner binding is explicit, exclusive, durable and never inherited by enrol
   assert.equal(buildVoiceprintSnapshot(createSpeakerProfileStore({ storePath })).ownerProfileId, '');
 });
 
+test('a warm session reports a locally persisted owner removal and cannot restore it by stale ID', async (t) => {
+  const { store } = await fixture(t);
+  const [a, b] = store.listProfiles();
+  manageVoiceprints(store, { action: 'bind_owner', id: b.id });
+  manageVoiceprints(store, { action: 'merge', source: a.id, target: b.id });
+  let heartbeat;
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://example.invalid', hostToken: 'test', deviceId: 'desk',
+    gateway: {
+      getStatus: () => ({ activeSession: { sessionId: 's_voice' }, voiceprints: buildVoiceprintSnapshot(store) }),
+      getLocalAudioSettings: store.getPersistedSettings,
+      manageVoiceprints: (p) => manageVoiceprints(store, p),
+    },
+    fetchImpl: async (_, init) => {
+      heartbeat = JSON.parse(init.body);
+      return Response.json({ restoreConfig: { ownerProfileId: b.id } });
+    },
+  });
+  await sync.beat();
+  sync.stop();
+  assert.equal(heartbeat.needsVoiceprintRestore, true);
+  assert.equal(heartbeat.localAudioSettings?.voiceprintOwner, true);
+  assert.equal(buildVoiceprintSnapshot(store).ownerProfileId, '');
+});
+
 test('device turns use measured whole-turn evidence and the heartbeat identity, not prompt text or the board id', async (t) => {
   const { store } = await fixture(t);
   const id = store.listProfiles()[0].id;

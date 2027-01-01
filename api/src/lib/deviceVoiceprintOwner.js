@@ -71,7 +71,8 @@ function voiceprintCommandSettings(current, payload, target) {
 
 function projectOwnerSettings(vp, record) {
   const desired = ownerSettings(record.desiredConfig);
-  const owner = vp.profiles.find((p) => p.id && p.id === desired.ownerProfileId);
+  const targets = vp.profiles.filter((p) => p.id && p.id === desired.ownerProfileId);
+  const owner = targets.length === 1 ? targets[0] : null;
   return {
     ...vp, deviceId: record.deviceId, ownerProfileId: owner?.id || '', ownerProfileName: owner?.name || '',
     voiceprintAutoReadonlyHandoff: desired.voiceprintAutoReadonlyHandoff === true,

@@ -228,7 +228,7 @@ function sanitizeVoiceprints(raw) {
   // An explicit empty list reports a local clear; absent diagnostics say nothing about the binding.
   if (!backend && minScore === null && !gatePolicy && !Array.isArray(raw.profiles) && rawCount === null) return null;
   const bound = profiles.filter((p) => p.id && p.isOwnerBound);
-  const owner = bound.length === 1 ? bound[0] : null;
+  const owner = bound.length === 1 && profiles.filter((p) => p.id === bound[0].id).length === 1 ? bound[0] : null;
   return {
     backend, minScore, gatePolicy, profileCount, profiles: profiles.map((p) => ({ ...p, isOwnerBound: p === owner })),
     ownerProfileId: owner?.id || '', ownerProfileName: owner?.name || '',

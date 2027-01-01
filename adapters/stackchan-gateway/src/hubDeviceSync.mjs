@@ -620,7 +620,7 @@ export function createHubDeviceSync({
         ...(typeof status?.speechSpeed === 'number' && Number.isFinite(status.speechSpeed) ? { speechSpeed: status.speechSpeed } : {}),
         ...(typeof status?.speechPitch === 'number' && Number.isFinite(status.speechPitch) ? { speechPitch: status.speechPitch } : {}),
         volume: status?.volume ?? null,
-        ...(needsConfigRestore && localAudioSettings ? { localAudioSettings } : {}),
+        ...((needsConfigRestore || needsVoiceprintRestore) && localAudioSettings ? { localAudioSettings } : {}),
         voiceCommands: status?.voiceCommands || null,
         telemetry: status?.telemetry || null,
         audioFrontend,

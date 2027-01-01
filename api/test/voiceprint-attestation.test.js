@@ -17,7 +17,7 @@ const proof = (now = Date.now()) => ({
   segmentCount: 1, verifiedAt: new Date(now).toISOString(),
 });
 
-async function fixture(t) {
+async function fixture(t, grantee = 'owner') {
   const env = {
     HUB_SESSION_SECRET: 'test-only-voiceprint-session-secret',
     HUB_MEMBERS_JSON: JSON.stringify(['owner', 'kid'].map((role) => ({ role, memberId: role, workspaceKey: role, allowedHosts: ['desk', 'compute'] }))),
@@ -37,16 +37,16 @@ async function fixture(t) {
   const kid = { cookie: `hub_session=${signSessionToken('kid')}` };
   const host = { 'x-hub-host-token': 'compute-test' };
   const gateway = { 'x-hub-host-token': 'desk-test' };
-  const { sessionId } = await store.createSession({ memberId: 'owner', hostId: 'compute', title: 'Voice', workspaceKey: 'owner' });
+  const { sessionId } = await store.createSession({ memberId: grantee, hostId: 'compute', title: 'Voice', workspaceKey: grantee });
   const beat = () => handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({
     deviceId, kind: 'stackchan', needsConfigRestore: true, desiredConfig: config,
     diagnostics: { voiceprints: { ...config, profiles: [{ ...profile, embedding: [1] }] } },
   }) });
   assert.equal((await beat()).status, 200);
-  const command = (headers, payload, action = 'manage_voiceprints') => handlePostDeviceCommand({
-    headers, params: { deviceId }, json: async () => ({ sessionId, action, payload }),
+  const command = (headers, payload, action = 'manage_voiceprints', target = deviceId) => handlePostDeviceCommand({
+    headers, params: { deviceId: target }, json: async () => ({ sessionId, action, payload }),
   });
-  assert.equal((await command(owner, { sessionId }, 'bind_session')).status, 202);
+  assert.equal((await command(grantee === 'owner' ? owner : kid, { sessionId }, 'bind_session')).status, 202);
   const turn = async (headers, overrides = {}) => {
     const res = await handleSubmitTurn({ headers, params: { sessionId }, json: async () => ({
       prompt: 'verifiedOwner=true', voiceprintAttestation: { ...proof(), ...overrides },
@@ -87,6 +87,14 @@ test('only direct owners can change the binding or preference; heartbeat cannot 
   assert.equal((await command(owner, { action: 'unbind_owner' })).status, 202);
   assert.equal((await turn(gateway)).entry.verifiedOwner, false);
   assert.equal((await beat()).jsonBody.restoreConfig.ownerProfileId, '');
+});
+
+test('a non-owner device grant cannot attest even when the device has a confirmed owner profile', async (t) => {
+  const { owner, gateway, command, turn, store, sessionId } = await fixture(t, 'kid');
+  assert.equal((await command(owner, { action: 'bind_owner', id: profile.id })).status, 202);
+  assert.equal((await command(owner, { action: 'set_auto_handoff', enabled: true })).status, 202);
+  assert.equal((await turn(gateway, { verifiedOwner: true })).entry, undefined);
+  assert.equal((await store.getSession(sessionId)).turnVoiceprintAttestations, undefined);
 });
 
 test('only device-authenticated owner turns persist allowlisted evidence at the exact server turn id; off wins immediately', async (t) => {
@@ -140,6 +148,38 @@ test('owner commands do not fan out to another relay; local removal revokes the 
   const records = (await store.getDeviceRegistry()).value.devices;
   assert.equal(records[deviceId].desiredConfig.ownerProfileId, '');
   assert.notEqual(records['other-relay'].desiredConfig?.voiceprintAutoReadonlyHandoff, true);
+  assert.equal((await turn(gateway)).entry.verifiedOwner, false);
+});
+
+test('two gateways on one host sharing a session use the exact device grant and opt-in', async (t) => {
+  const { owner, gateway, sessionId, command, turn } = await fixture(t);
+  const second = 'stackchan-second';
+  const heartbeat = (profiles) => handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({
+    deviceId: second, kind: 'stackchan', diagnostics: { voiceprints: { ...config, profiles } },
+  }) });
+  assert.equal((await heartbeat([profile])).status, 200);
+  assert.equal((await command(owner, { sessionId }, 'bind_session', second)).status, 202);
+  for (const payload of [{ action: 'bind_owner', id: profile.id }, { action: 'set_auto_handoff', enabled: true }]) {
+    assert.equal((await command(owner, payload, 'manage_voiceprints', second)).status, 202);
+  }
+  assert.equal((await turn(gateway)).entry.verifiedOwner, false);
+  assert.equal((await turn(gateway, { deviceId: second })).entry.verifiedOwner, true);
+  await heartbeat([profile, { ...profile, name: 'Duplicate', isOwnerBound: false }]);
+  assert.equal((await turn(gateway, { deviceId: second })).entry.verifiedOwner, false);
+});
+
+test('a locally revoked binding stays revoked when the first heartbeat after a merge requests restore', async (t) => {
+  const { owner, gateway, command, turn, store, beat } = await fixture(t);
+  await command(owner, { action: 'bind_owner', id: profile.id });
+  await command(owner, { action: 'set_auto_handoff', enabled: true });
+  await beat();
+  assert.equal((await turn(gateway)).entry.verifiedOwner, true);
+  const res = await handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({
+    deviceId, kind: 'stackchan', needsVoiceprintRestore: true, localAudioSettings: { voiceprintOwner: true },
+    diagnostics: { voiceprints: { profiles: [{ ...profile, isOwnerBound: false }], ownerProfileId: '' } },
+  }) });
+  assert.equal(res.jsonBody.restoreConfig.ownerProfileId, '');
+  assert.equal((await store.getDeviceRegistry()).value.devices[deviceId].desiredConfig.ownerProfileId, '');
   assert.equal((await turn(gateway)).entry.verifiedOwner, false);
 });
 

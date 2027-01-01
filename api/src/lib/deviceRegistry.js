@@ -429,18 +429,19 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     const existingGrant = sanitizeAuthorizedGrant(existing?.authorizedGrant);
     let inheritedDesired = sanitizeDesiredConfig(existing?.desiredConfig);
     const wantsRestore = body?.needsConfigRestore === true;
-    let restoreConfig = wantsRestore ? resolveRestoreConfig(existing)
-      : body?.needsVoiceprintRestore === true ? sanitizeDesiredConfig(ownerSettings(inheritedDesired)) : null;
+    const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
+    const restoring = wantsRestore || body?.needsVoiceprintRestore === true;
+    if (!restoring || body?.localAudioSettings?.voiceprintOwner === true) {
+      inheritedDesired = reconcileOwnerRemoval(inheritedDesired, existing, rawSanitizedDiagnostics?.voiceprints);
+    }
+    let restoreConfig = wantsRestore ? resolveRestoreConfig({ ...existing, desiredConfig: inheritedDesired })
+      : restoring ? sanitizeDesiredConfig(ownerSettings(inheritedDesired)) : null;
     if (isRelay && !inheritedDesired) {
       const canonical = Object.values(registry.devices).find(
         (r) => r && r.deviceId !== deviceId && isStackChanKind(r.kind) && !isStackChanRelayDevice(r),
       );
       inheritedDesired = sanitizeDesiredConfig(relayPreferences(resolveRestoreConfig(canonical)));
       if (wantsRestore && !restoreConfig) restoreConfig = inheritedDesired;
-    }
-    const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
-    if (!wantsRestore && !body?.needsVoiceprintRestore) {
-      inheritedDesired = reconcileOwnerRemoval(inheritedDesired, existing, rawSanitizedDiagnostics?.voiceprints);
     }
     const reportedVolume = sanitizeVolume(body?.volume);
     if (restoreConfig && isPlainObject(body?.localAudioSettings)) {

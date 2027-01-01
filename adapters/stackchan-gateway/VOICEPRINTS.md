@@ -5,3 +5,15 @@ The gateway analyzes up to 12 seconds per turn. It extracts one embedding for a 
 A turn with at least one clear match can pass `enrolled_only`. Multi-speaker or uncertain turns do not contribute adaptive samples or refresh the remembered speaker. Record enrollment samples alone. Mixed and clearly mismatched samples are refused before changing the profile.
 
 The Web voiceprint panel shows the last eight recognition records, including time ranges, scores and the decision reason. It does not show transcript text, audio, or voice vectors.
+
+## Owner binding and turn evidence — 2027-01-01
+
+`verified_at: 2027-01-01` · `recheck_trigger: device grant, profile identity, heartbeat recovery or handoff policy changes`
+
+`related_assets: voiceprint-diarization.test.mjs, voiceprint-attestation.test.js, verify-voiceprint-ui.mjs`
+
+**References.** OWASP recommends [least privilege and per-request authorization](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html) and [explicit allowlists for writable fields](https://cheatsheetseries.owasp.org/cheatsheets/Mass_Assignment_Cheat_Sheet.html). The existing speaker labels and general device commands provide neither owner consent nor proof of who spoke a particular turn.
+
+**Adopted.** Only a signed-in owner can bind an existing profile ID and opt in on that gateway. A heartbeat can confirm or revoke a binding, never create one. Merging invalidates the binding even if the ID survives. Do not restore a locally revoked binding on restart or copy consent to another relay. Require the host's device grant, matching owner settings, a complete unambiguous match and fresh measurements. Keep only allowlisted fields under the server-issued session and turn IDs. Check the current grant and consent again before use.
+
+**Rejected / deferred.** Names, prompt instructions and client-supplied verdicts are not credentials. Do not send embeddings or audio to the Hub, or treat similarity as liveness or a new login method. This slice records evidence only; Chief routing and approval policy are unchanged.
