@@ -379,7 +379,7 @@ export function createHubDeviceSync({
       if (r?.ok) applied = true;
     }
     if (!local.volume && cfg.volume !== undefined && cfg.volume !== null && typeof gateway.setVolume === 'function') {
-      const r = gateway.setVolume(cfg.volume);
+      const r = await gateway.setVolume(cfg.volume);
       if (r?.ok) applied = true;
     }
     if (cfg.speedPreset && !cfg.computeBinding?.speedPreset && typeof gateway.setSpeedPreset === 'function') {
@@ -445,7 +445,7 @@ export function createHubDeviceSync({
         }
         case 'set_volume':
           return typeof gateway.setVolume === 'function'
-            ? gateway.setVolume(payload.volume)
+            ? await gateway.setVolume(payload.volume, { deviceId: payload.deviceId })
             : { ok: false, error: 'Gateway does not support setVolume.' };
         case 'set_relay_mode': {
           const rawMode = String(payload.mode || '').trim().toLowerCase();
@@ -466,15 +466,20 @@ export function createHubDeviceSync({
         }
         case 'move_head':
           return typeof gateway.moveHead === 'function'
-            ? gateway.moveHead(payload)
+            ? await gateway.moveHead(payload)
             : { ok: false, error: 'Gateway does not support moveHead.' };
         case 'set_led':
           return typeof gateway.setLed === 'function'
-            ? gateway.setLed(payload)
+            ? await gateway.setLed(payload)
             : { ok: false, error: 'Gateway does not support setLed.' };
         case 'set_pipeline_mode':
+          if (payload.deviceId) {
+            return typeof gateway.setDevicePipelineMode === 'function'
+              ? await gateway.setDevicePipelineMode(payload.deviceId, payload.mode)
+              : { ok: false, error: 'Gateway does not support device pipeline mode.' };
+          }
           return typeof gateway.setPipelineMode === 'function'
-            ? gateway.setPipelineMode(payload.mode)
+            ? await gateway.setPipelineMode(payload.mode)
             : { ok: false, error: 'Gateway does not support setPipelineMode.' };
         case 'manage_voiceprints':
           return typeof gateway.manageVoiceprints === 'function'

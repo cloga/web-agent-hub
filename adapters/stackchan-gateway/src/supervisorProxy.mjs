@@ -32,7 +32,7 @@ function sanitizeProxyDeviceId(raw) {
 const DRAIN_HARDWARE_HTTP_PATHS = new Set([
   '/vision/explain',
   '/vision/explain/',
-  ...Array.from(FORWARDABLE_CONTROL_PATHS).filter((route) => route !== '/control/mode'),
+  ...Array.from(FORWARDABLE_CONTROL_PATHS).filter((route) => route !== '/control/mode' && route !== '/control/volume'),
   '/stage/camera.mjpeg',
   '/stage/camera/latest.jpg',
 ]);

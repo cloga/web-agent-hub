@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import http from 'node:http';
+import https from 'node:https';
 import { Readable } from 'node:stream';
 import { createFrameStore, createScreenImage, encodeFrame, convertImage, loadImage, publicAddress } from '../src/screenImage.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
@@ -186,6 +187,7 @@ test('rolling image preview uses the preserved WebSocket and its one-use LAN fra
   const device = await connect('blue');
   const discovered = Promise.withResolvers();
   const frames = [];
+  const previews = [];
   const read = async (path, headers = {}) => {
     const request = http.get({ host, port, path, headers, agent: false });
     const [res] = await once(request, 'response');
@@ -200,7 +202,11 @@ test('rolling image preview uses the preserved WebSocket and its one-use LAN fra
       reply({ tools: [{ name: 'self.screen.show_image' }] });
       discovered.resolve();
     } else if (payload.method === 'tools/call' && payload.params.name === 'self.screen.show_image') {
-      const frame = new URL(payload.params.arguments.url);
+      const args = payload.params.arguments;
+      previews.push({ clear: args.clear, duration: args.duration_ms, hasFrame: Boolean(args.url) });
+      const acknowledge = () => reply({ content: [{ type: 'text', text: 'true' }] });
+      if (args.clear) return acknowledge();
+      const frame = new URL(args.url);
       assert.equal(frame.port, String(port));
       assert.match(frame.pathname, /^\/screen-image\/[a-f0-9]{48}$/);
       peer = greenPeer;
@@ -209,7 +215,7 @@ test('rolling image preview uses the preserved WebSocket and its one-use LAN fra
       await read(frame.pathname, { 'x-forwarded-for': bluePeer });
       await read(frame.pathname);
       await read(frame.pathname);
-      reply({ content: [{ type: 'text', text: 'true' }] });
+      acknowledge();
     }
   };
   device.send(JSON.stringify({ type: 'hello', version: 2, features: { mcp: true } }));
@@ -244,8 +250,21 @@ test('rolling image preview uses the preserved WebSocket and its one-use LAN fra
   assert.equal((await show(body)).displayed, true);
   peer = greenPeer;
   await connect('green');
-  assert.equal((await show({ ...body, deviceId: 'blue' })).displayed, true);
-  assert.deepEqual(sessions, ['active', 'active', 'authorized', 'authorized']);
+  const publicUrl = `https://${address}/preview.png`;
+  t.mock.method(https, 'get', (target, options, done) => {
+    assert.equal(target.href, publicUrl);
+    done(response([png]));
+    return new EventEmitter();
+  });
+  assert.deepEqual(await show({ url: publicUrl, durationSec: 37, deviceId: 'blue' }),
+    { ok: true, displayed: true, cleared: false, durationSec: 37 });
+  assert.equal((await show({ clear: true, deviceId: 'blue' })).cleared, true);
+  assert.deepEqual(previews, [
+    { clear: false, duration: 15000, hasFrame: true },
+    { clear: false, duration: 37000, hasFrame: true },
+    { clear: true, duration: 15000, hasFrame: false },
+  ]);
+  assert.deepEqual(sessions, ['active', 'active', 'authorized']);
   assert.deepEqual(backends, ['blue', 'blue', 'blue', 'blue', 'green', 'blue', 'blue', 'blue']);
   assert.deepEqual(frames.map((f) => f.status), [404, 404, 200, 404, 404, 404, 200, 404]);
   for (const { bytes } of frames.filter((f) => f.status === 200)) {

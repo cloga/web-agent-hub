@@ -9,6 +9,7 @@ import { createSessionRouter } from './sessionRouter.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createScreenImage } from './screenImage.mjs';
+import { normalizeSpeakerVolume } from './speakerVolume.mjs';
 import { createStageHub } from './stageHub.mjs';
 import { recordGatewayE2eTurn } from './e2eTelemetry.mjs';
 import { createLogRingBuffer } from './logRing.mjs';
@@ -351,6 +352,34 @@ export function createStackChanGateway(options = {}) {
     return result;
   }
 
+  function setGatewayVolume(rawVolume, { deviceId = '', __drainForwarded = false } = {}) {
+    const volume = normalizeSpeakerVolume(rawVolume);
+    if (volume === null) return { ok: false, error: 'Invalid speaker volume.' };
+    if (deviceId !== '') {
+      if (typeof deviceId !== 'string' || !deviceId.trim()) return { ok: false, error: 'Invalid deviceId.' };
+      const id = deviceId.trim();
+      const device = devices.get(id);
+      const offline = { ok: false, error: 'Device not connected.' };
+      if (!device) {
+        if (__drainForwarded) return offline;
+        return forwardDeviceControl('/control/volume', id, { deviceId: id, volume })
+          .then((result) => result || offline);
+      }
+      return hardwareCtrl.syncDevice(device, volume)
+        ? { ok: true, volume, syncedDevices: 1 }
+        : { ok: false, error: 'Device volume control unavailable.' };
+    }
+    // Only the active child persists the global setting; both children sync their own sockets.
+    if (__drainForwarded) return hardwareCtrl.setVolume(volume);
+    const local = setVolume(volume);
+    if (!local.ok || !options.getPreservedDevices?.()?.length) return local;
+    return forwardDraining('/control/volume', { volume }).then((remote) => {
+      if (!remote?.ok) return remote || { ok: false, error: 'Draining gateway did not respond.' };
+      if (!Number.isInteger(remote.syncedDevices)) return { ok: false, error: 'Invalid volume acknowledgement.' };
+      return { ...local, syncedDevices: local.syncedDevices + remote.syncedDevices };
+    });
+  }
+
   async function musicControl(payload) {
     if (!payload?.__drainForwarded) {
       const deviceId = String(payload?.deviceId || '').trim();
@@ -385,7 +414,7 @@ export function createStackChanGateway(options = {}) {
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     isDraining: () => draining, forwardDeviceControl,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant, weatherGet: weatherLocation.weatherGet, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
-    capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, asrAudioCapture, e2eTelemetry, cameraStream, doaControl, visionWatch,
+    capturePhoto, emoteMove, moveHead, setLed, setVolume: setGatewayVolume, controlDeviceReboot, speakerProfiles, asrTelemetry, asrAudioCapture, e2eTelemetry, cameraStream, doaControl, visionWatch,
     onVisionUpload: (jpeg, meta = {}) => {
       if (!silentCamera.routeUpload(jpeg, meta)) return;
       visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) });
@@ -477,7 +506,7 @@ export function createStackChanGateway(options = {}) {
       cloudConnectivity: networkAlert.getState(), recentLogs: logRing.getRecent(logLimit), visionWatch: visionWatch.getState(),
     }),
     manageVoiceprints, getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, warmOfflineAlertCues,
-    recordHubHeartbeatResult: networkAlert.recordHeartbeatResult, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode,
+    recordHubHeartbeatResult: networkAlert.recordHeartbeatResult, getVolume, setVolume: setGatewayVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode,
     setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
