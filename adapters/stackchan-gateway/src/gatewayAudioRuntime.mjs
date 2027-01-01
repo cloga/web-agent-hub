@@ -134,6 +134,10 @@ export function createGatewayAudioRuntime({
   const activeWindowSec = Math.max(1, Math.round((Number(activeWindowMs) || 25_000) / 1000));
   const listenMode = options.listenMode || createListenModeController({
     activeWindowMs,
+    isBusy: (deviceId) => {
+      const dev = devices?.get?.(deviceId);
+      return Boolean(dev?.activeTurnAbort || dev?.dialogPlayback);
+    },
     onActiveExpire: (deviceId) => {
       const dev = devices?.get?.(deviceId);
       if (!dev || dev.conn?.readyState !== 'open' || dev.sleepTransition || dev.activeTurnAbort || dev.replyPlayback) return;
@@ -205,6 +209,7 @@ export function createGatewayAudioRuntime({
     lastDiagnostics,
     logger,
     onSpeech(device, carriedChunks, onsetAt, detail) {
+      if (device.dialogPlayback && device.replyStartedFor !== device.activeTurnAbort) return;
       onBargeInAbort(device, { setIdle: false, reason: 'voice_barge_in', onsetAt });
       uplink.resumeAutoListening(device, { carriedChunks });
       if (device.listening && device.audioChunks[0] === carriedChunks[0]) markBargeInCapture(device.audioChunks, detail);

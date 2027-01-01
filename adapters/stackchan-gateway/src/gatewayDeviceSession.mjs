@@ -425,7 +425,8 @@ export function createGatewayDeviceSession({
     clearPendingFoodChoice(device);
     clearPendingPlaceChoice(device);
     cancelPhotoPose(device, { clearEmotion: !setIdle });
-    const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
+    const { activeTurnSessionId, activeTurnId, activeTurnAbort, activeStreamSpeaker } = device;
+    if (reason === 'voice_barge_in' && device.dialogPlayback) listenMode.enterActive(device.id);
     if (onsetAt === null && device.replyPlayback) onsetAt = Date.now();
     if (reason === 'voice_barge_in' && audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) {
       if (werewolf.isActive()) werewolf.interruptNarration();
@@ -434,13 +435,15 @@ export function createGatewayDeviceSession({
     playback.stop(device); device._musicPlayToken = null; stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
     device.listening = false; device.suppressAutoListenUntil = 0; device.powerTransitionUntil = 0;
     device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
-    playback.interrupt(device, onsetAt);
-    void device.activeStreamSpeaker?.abort?.().catch((err) => logger.warn?.(`[stackchan-gateway] stream abort failed: ${err?.message || err}`));
-    activeTurnAbort?.abort(Object.assign(new Error('Device barge-in abort'), { code: 'voice_barge_in' }));
+    // Detach the old owners before notifying abort listeners or reopening the mic.
     device.activeTurnAbort = null; device.activeTurnSessionId = ''; device.activeTurnId = '';
+    device.activeStreamSpeaker = null;
+    playback.interrupt(device, onsetAt);
+    void activeStreamSpeaker?.abort?.().catch((err) => logger.warn?.(`[stackchan-gateway] stream abort failed: ${err?.message || err}`));
+    activeTurnAbort?.abort(Object.assign(new Error('Device barge-in abort'), { code: 'voice_barge_in' }));
     lastDiagnostics.lastAbortReason = reason; lastDiagnostics.lastAbortAt = new Date().toISOString();
     logger.info?.(`[stackchan-gateway] abortDeviceTurn reason=${reason} session=${activeTurnSessionId || '-'} hadActiveTurn=${Boolean(activeTurnAbort)}`);
-    void stopVoiceTurn(activeTurnSessionId, activeTurnId);
+    if (activeTurnId) void stopVoiceTurn(activeTurnSessionId, activeTurnId);
     if (device.conn.readyState !== 'open') hardwareCtrl.stopPulse(device);
     else if (setIdle) {
       hardwareCtrl.setFeedbackState(device, 'idle');
@@ -691,8 +694,14 @@ export function createGatewayDeviceSession({
           abortDeviceAsr(device);
           resetContinuationState(device);
           device.audioChunks = []; device.audioBytes = 0; device.asrDebugTurn = null;
-          playback.start(device, musicSignal);
-        } else { playback.stop(device); gameCompanion.noteDisplayChanged(device); }
+          const dialog = Boolean(!musicSignal && device.activeTurnId && audioFocus.getForeground()?.channel !== AUDIO_CHANNELS.ALERT);
+          playback.start(device, musicSignal, dialog);
+          if (dialog) listenMode.enterActive(device.id);
+        } else {
+          if (device.dialogPlayback && device.replyStartedFor === device.activeTurnAbort) listenMode.enterActive(device.id);
+          playback.stop(device);
+          gameCompanion.noteDisplayChanged(device);
+        }
       },
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
       firmwareVersion: '', supportedEmotions: null,

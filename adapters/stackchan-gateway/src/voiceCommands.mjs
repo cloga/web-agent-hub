@@ -1,5 +1,6 @@
 import { normalizeSpeedPreset } from './speedPresets.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
+import { normalizeWakePrefix } from './turnTrace.mjs';
 import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
 import { stopVoiceContent } from './musicOutputControl.mjs';
 import { parseSmartHomeVoiceCommand, executeSmartHomeVoiceCommand } from './homeAssistant.mjs';
@@ -120,7 +121,7 @@ export function parseLayer1VoiceCommand(transcript, {
   pendingRebootActive = false, pendingFoodChoice = null, pendingPlaceChoice = false,
 } = {}) {
   if (typeof transcript !== 'string') return { matched: false };
-  const cleaned = stripWakeWordPrefix(transcript);
+  const cleaned = stripWakeWordPrefix(normalizeWakePrefix(transcript.trim()));
   if (!cleaned) return { matched: false };
   if (pendingPowerOffActive || pendingRebootActive) {
     const confirmCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive, pendingRebootActive });

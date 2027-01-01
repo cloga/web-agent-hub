@@ -444,25 +444,25 @@ test('ambientGate drops ultra-short <=2 CJK non-intent noise in ambient mode whi
   }
 });
 
-test('empty_asr never flushes a stale or inactivity continuationPrefix into the LLM', async () => {
+test('empty_asr never flushes a continuationPrefix beyond the recovery window', async () => {
   const recorded = [];
   const harness = buildTurnHarness({
     mode: 'auto',
     turnTrace: { record: (entry) => recorded.push(entry) },
   });
 
-  // 1. Stale continuationPrefix (12s old, matching real 10:25:18 -> 10:25:30 telemetry) + empty ASR -> dropped, 0 LLM calls
+  // Expired prefix with an empty silence endpoint.
   harness.device.continuationPrefix = '你告诉我是什么车？警车。';
-  harness.device.continuationPrefixAt = Date.now() - 12_000;
+  harness.device.continuationPrefixAt = Date.now() - 31_000;
   await harness.sendUtterance('');
   assert.equal(harness.getStats().llmCalls, 0, 'stale continuationPrefix must not be flushed to LLM on empty ASR');
   assert.equal(recorded.at(-1)?.decision, 'empty_asr');
   assert.equal(recorded.at(-1)?.decisionReason, 'stale_continuation_prefix');
 
-  // 2. Inactivity VAD stop + empty ASR with continuationPrefix -> dropped, 0 LLM calls
+  // Expired prefix with an empty inactivity endpoint.
   harness.device.listening = true;
   harness.device.continuationPrefix = '你告诉我是什么车？警车。';
-  harness.device.continuationPrefixAt = Date.now() - 1_000;
+  harness.device.continuationPrefixAt = Date.now() - 31_000;
   const handler = createGatewayAsrTurnHandler({
     captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
     downlinkPacing: false, downlinkPrebufferFrames: 0,

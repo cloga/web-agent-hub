@@ -1,6 +1,8 @@
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
 import { prepareCaptureReplay } from './asrTurnDiagnostics.mjs';
+import { isBareWakeWord, isExplicitWakeOrDirectCall } from './turnTrace.mjs';
+import { isPreemptingCommand } from './preemptingCommandGate.mjs';
 import { isContinuousListen, deferPlaybackListening } from './playbackBargeIn.mjs';
 import { cancelPhotoPose, getPoseFollowUp, hasActivePhotoPose } from './photoPose.mjs';
 import {
@@ -11,6 +13,31 @@ import {
   MONOLOGUE_SPEECH_MS,
   prepareContinuationPrefix,
 } from './vad.mjs';
+
+export function takeContinuationPrefix(device, now) {
+  const rawSavedPrefix = String(device.continuationPrefix || '').trim();
+  const prefixAgeMs = rawSavedPrefix && device.continuationPrefixAt > 0 ? now - device.continuationPrefixAt : 0;
+  const prefixDispatched = device.continuationPrefixDispatched;
+  device.continuationPrefix = '';
+  device.continuationPrefixAt = 0;
+  device.continuationPrefixDispatched = false;
+  return { rawSavedPrefix, prefixAgeMs, prefixDispatched };
+}
+
+// A false onset can consume the capture window, but new speech has a shorter merge deadline.
+export function resolveContinuationInput({ transcript, savedPrefix, recoverablePrefix, isNoiseOrEmpty, overdue, parseCommand }) {
+  if (!savedPrefix) return { transcript, savedPrefix: '' };
+  if (isBareWakeWord(transcript) || (isNoiseOrEmpty && recoverablePrefix)) {
+    return { transcript: savedPrefix, savedPrefix, recovered: true };
+  }
+  if (!overdue && !isExplicitWakeOrDirectCall(transcript)) {
+    const cmd = parseCommand(false);
+    if (!isPreemptingCommand(cmd) && cmd.command !== 'new_phase') {
+      return { transcript: joinContinuationTranscript(savedPrefix, transcript), savedPrefix };
+    }
+  }
+  return { transcript, savedPrefix: '' };
+}
 
 /**
  * Cohesive uplink listen, streaming ASR deferral, auto-VAD, and pre-TTS continuation capture controller.
@@ -63,6 +90,7 @@ export function createUplinkListenController({
     if (!device) return;
     device.continuationPrefix = '';
     device.continuationPrefixAt = 0;
+    device.continuationPrefixDispatched = false;
     device.continuationCount = 0;
     device.continuationMode = false;
   }
@@ -217,7 +245,7 @@ export function createUplinkListenController({
     const explicitContIgnore = Number(vad?.continuationIgnoreFrames);
     // Silero already requires 250ms of speech. Only screen out distant/background
     // voices here; keep the stronger energy gate when no classifier is available.
-    const defaultFloor = detector ? 120 : Math.max(Math.round(baseRms * 1.5), 270);
+    const defaultFloor = detector ? DEFAULT_SPEECH_RMS_THRESHOLD : Math.max(Math.round(baseRms * 1.5), 270);
     const contRmsThreshold = Number.isFinite(explicitContRms) && explicitContRms > 0
       ? Math.round(explicitContRms)
       : defaultFloor;
@@ -308,6 +336,7 @@ export function createUplinkListenController({
   function resumeContinuationListening(device, {
     carriedChunks = [],
     prefixText = '',
+    prefixDispatched = false,
     fallbackPrefixText,
     priorAudioMs = 0,
     rawPrefixChunks = null,
@@ -342,6 +371,7 @@ export function createUplinkListenController({
     device.continuationMode = true;
     device.continuationPrefix = effectivePrefix;
     device.continuationPrefixAt = effectivePrefix ? Date.now() : 0;
+    device.continuationPrefixDispatched = prefixDispatched;
     device.idleFramesSinceNoSpeech = 0;
     device.listening = true;
     device.activeTurnAbort = null;
