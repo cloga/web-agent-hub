@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- XML cannot match private subnets. VoiceWireProtocol restricts cleartext to
+         literal LAN addresses before OkHttp opens a socket; redirects are off. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

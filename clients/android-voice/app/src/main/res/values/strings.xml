@@ -1,0 +1,30 @@
+<resources>
+    <string name="settings">Settings</string>
+    <string name="gateway">Gateway base (wss://… or ws://…)</string>
+    <string name="token">Bearer token</string>
+    <string name="saved_token">•••••••• (saved for this gateway)</string>
+    <string name="bluetooth_mic">Bluetooth mic</string>
+    <string name="hfp">Keep call audio (HFP) for replies</string>
+    <string name="tap_mode">Tap instead of hold</string>
+    <string name="test">Test connection</string>
+    <string name="testing">Testing…</string>
+    <string name="connected">Gateway connected</string>
+    <string name="unexpected_reply">Unexpected reply</string>
+    <string name="invalid_settings">Use a private LAN ws:// address or wss:// and enter a valid token</string>
+    <string name="save_failed">Cannot encrypt settings</string>
+    <string name="save">Save</string>
+    <string name="you">YOU</string>
+    <string name="reply">REPLY</string>
+    <string name="stop">Stop</string>
+    <string name="hold">Hold to talk</string>
+    <string name="tap">Tap to talk</string>
+    <string name="release">Release to send</string>
+    <string name="send">Tap to send</string>
+    <string name="connect">Connect</string>
+    <string name="setup">Set up gateway</string>
+    <string name="disconnected">Disconnected</string>
+    <string name="idle">Ready</string>
+    <string name="recording">Recording</string>
+    <string name="thinking">Thinking</string>
+    <string name="speaking">Speaking</string>
+</resources>
