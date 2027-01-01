@@ -6,7 +6,7 @@ const { sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { spillA2aTextPayload, buildA2aPayloadMeta } = require('../lib/a2aPayload');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
-const { consumeSourceCallback } = require('../lib/callbackReceipts');
+const { consumeSourceCallback, isVoiceCallbackSession } = require('../lib/callbackReceipts');
 const { createDispatchSessionLinkResolver, withDispatchSessionLinks } = require('../lib/dispatchSessionLinks');
 const {
   MAX_SUMMARY_CHARS,
@@ -16,7 +16,7 @@ const {
   dispatchChiefHandoffToChief,
   createDeferredChiefHandoffApproval,
 } = require('../lib/chiefHandoffApproval');
-const { classifyChiefHandoffSensitivity } = require('../lib/chiefHandoffPolicy');
+const { classifyChiefHandoffSensitivity, isVoiceFrontDeskSession } = require('../lib/chiefHandoffPolicy');
 
 const MAX_REPLY_CHARS = 16000;
 const HANDOFF_MESSAGE_SCAN_LIMIT = 100;
@@ -74,10 +74,12 @@ async function handleChiefHandoff(request) {
     return { status: 403, jsonBody: { error: 'Source session member is no longer active.', code: 'MEMBER_NOT_FOUND' } };
   }
 
+  const isVoice = isVoiceFrontDeskSession(sourceSession) || await isVoiceCallbackSession(store, sourceSession);
   const sensitivity = classifyChiefHandoffSensitivity({
     summary,
     prompt,
     sourceSession,
+    isVoice,
     scope,
     member,
     env: process.env,
@@ -117,6 +119,7 @@ async function handleChiefHandoff(request) {
       prompt,
       scope: sensitivity.voicePrivacyGateRequired ? 'readonly' : 'action',
       privacyGated: sensitivity.voicePrivacyGateRequired,
+      isVoice,
     });
   }
 
@@ -129,6 +132,7 @@ async function handleChiefHandoff(request) {
     summary,
     prompt,
     scope,
+    isVoice,
   });
   if (!dispatched.ok) {
     return dispatched.response;

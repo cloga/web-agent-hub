@@ -14,10 +14,12 @@ const {
 
 test('classifyChiefHandoffSensitivity gates high-privacy voice readonly queries and allows non-private diagnostics (#1521)', () => {
   const voiceSession = { sessionId: 's_sc_1', title: 'StackChan', hostId: 'dell-7400' };
+  const renamedVoiceSession = { sessionId: 's_sc_2', title: '客厅语音前台', phaseProfile: 'stackchan', hostId: 'dell-7400' };
   const webSession = { sessionId: 's_web_1', title: 'web-agent-hub', hostId: 'home-copilot' };
   const owner = { memberId: 'owner1', role: 'owner' };
 
   assert.equal(isVoiceFrontDeskSession(voiceSession), true);
+  assert.equal(isVoiceFrontDeskSession(renamedVoiceSession), true, 'phaseProfile=stackchan must be recognized even with a custom title');
   assert.equal(isVoiceFrontDeskSession(webSession), false);
 
   const financialVoice = classifyChiefHandoffSensitivity({
@@ -169,4 +171,21 @@ test('handleChiefHandoff diverts high-privacy voice readonly queries to Decision
   });
   assert.equal(highRiskRes.status, 403);
   assert.equal(highRiskRes.jsonBody.code, 'HANDOFF_APPROVAL_REQUIRED');
+
+  // 4. Custom-titled StackChan device-bound session (phaseProfile: stackchan) must also trigger voice privacy gate
+  const renamedSc = await store.createSession({ memberId: 'owner1', hostId: 'host-a', title: '书房语音', phaseProfile: 'stackchan' });
+  const privRenamed = await handleChiefHandoff({
+    headers: { 'x-hub-host-token': 'tok-a' },
+    json: async () => ({
+      sourceSessionId: renamedSc.sessionId,
+      sourceTurnId: 't_priv_2',
+      summary: '查询实盘账户余额',
+      prompt: '查一下 Trinity-Alpha 实盘持仓',
+      scope: 'readonly',
+    }),
+  });
+  assert.equal(privRenamed.status, 202);
+  assert.equal(privRenamed.jsonBody.pendingApproval, true);
+  assert.equal(privRenamed.jsonBody.privacyGated, true);
+  assert.equal(privRenamed.jsonBody.scope, 'readonly');
 });

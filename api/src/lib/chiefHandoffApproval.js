@@ -74,11 +74,11 @@ function appendHandoffReceipt(existing, entry) {
   return filtered.slice(-MAX_STORED_HANDOFF_RECEIPTS);
 }
 
-function formatHandoffPrompt({ sourceSession, sourceTurnId, summary, prompt, scope }) {
+function formatHandoffPrompt({ sourceSession, sourceTurnId, summary, prompt, scope, isVoice = null }) {
   const title = String(sourceSession.title || '未命名会话').trim().slice(0, 120);
   const workspace = String(sourceSession.workspaceTitle || sourceSession.workspacePath || '').trim().slice(0, 160);
   const scopeLabel = scope === 'readonly' ? 'readonly · 只读查询' : 'action · 用户已确认执行';
-  const redactionLine = buildPublicRepoRedactionGuardrail(sourceSession);
+  const redactionLine = buildPublicRepoRedactionGuardrail(sourceSession, { isVoice });
   const lines = [
     `[受控会话转交 · ${scopeLabel}]`,
     `- 来源会话：${title} (${sourceSession.sessionId}${sourceSession.hostId ? `, host=${sourceSession.hostId}` : ''}${workspace ? `, workspace=${workspace}` : ''})`,
@@ -99,10 +99,11 @@ function findPrimaryChiefSession(sessions, memberId) {
     || null;
 }
 
-function buildDeferredChiefHandoffRunId(sourceSessionId, sourceTurnId) {
+function buildDeferredChiefHandoffRunId(sourceSessionId, sourceTurnId, scope = 'action') {
+  const normalizedScope = scope === 'readonly' ? 'readonly' : 'action';
   const hash = crypto
     .createHash('sha256')
-    .update(`${String(sourceSessionId || '')}:${String(sourceTurnId || '')}:action`)
+    .update(`${String(sourceSessionId || '')}:${String(sourceTurnId || '')}:${normalizedScope}`)
     .digest('hex')
     .slice(0, 16);
   return `chh_${hash}`;
@@ -117,6 +118,7 @@ async function dispatchChiefHandoffToChief(store, {
   summary,
   prompt,
   scope,
+  isVoice = null,
   clientItemId,
   submitInteractiveSessionTurnImpl = null,
 }) {
@@ -129,6 +131,7 @@ async function dispatchChiefHandoffToChief(store, {
     summary,
     prompt,
     scope,
+    isVoice,
   });
   const effectiveClientItemId = clientItemId || `handoff_${sourceSessionId}_${sourceTurnId}_${scope}`.slice(0, 96);
   const turnBody = {
@@ -209,6 +212,7 @@ async function createDeferredChiefHandoffApproval(store, {
   prompt,
   scope = 'action',
   privacyGated = false,
+  isVoice = null,
   sendToGroup = defaultSendToGroup,
   nowImpl = Date.now,
 }) {
@@ -220,7 +224,7 @@ async function createDeferredChiefHandoffApproval(store, {
       jsonBody: { error: 'Member policy does not permit Chief action handoffs.', code: 'CHIEF_HANDOFF_POLICY_DENIED' },
     };
   }
-  const runId = buildDeferredChiefHandoffRunId(sourceSessionId, sourceTurnId);
+  const runId = buildDeferredChiefHandoffRunId(sourceSessionId, sourceTurnId, effectiveScope);
   const existing = typeof store.getSuperMasterRun === 'function'
     ? await store.getSuperMasterRun(runId).catch(() => null)
     : null;
@@ -302,6 +306,7 @@ async function createDeferredChiefHandoffApproval(store, {
     prompt,
     scope: effectiveScope,
     ...(privacyGated ? { privacyGated: true } : {}),
+    ...(typeof isVoice === 'boolean' ? { isVoice } : {}),
     clientItemId,
     approvalId,
     decisionId,
@@ -535,6 +540,7 @@ async function resolveChiefHandoffApproval({
       summary: run.summary,
       prompt: run.prompt,
       scope: run.scope === 'readonly' ? 'readonly' : 'action',
+      isVoice: typeof run.isVoice === 'boolean' ? run.isVoice : null,
       clientItemId: run.clientItemId,
       submitInteractiveSessionTurnImpl,
     });

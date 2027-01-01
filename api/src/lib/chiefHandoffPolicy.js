@@ -43,6 +43,7 @@ const PUBLIC_REPO_REDACTION_GUARDRAIL = '[隐私脱敏护栏] 来自客厅开放
 function isVoiceFrontDeskSession(sourceSession) {
   if (!sourceSession || typeof sourceSession !== 'object') return false;
   if (sourceSession.deviceGateway === true || sourceSession.isVoiceSession === true) return true;
+  if (String(sourceSession.phaseProfile || '').trim().toLowerCase() === 'stackchan') return true;
   const title = String(sourceSession.title || '').trim();
   if (/^stackchan\b/i.test(title)) return true;
   return false;
@@ -60,16 +61,17 @@ function classifyChiefHandoffSensitivity({
   summary = '',
   prompt = '',
   sourceSession = null,
+  isVoice: explicitIsVoice = null,
   scope = 'action',
   member = null,
   env = process.env,
 } = {}) {
-  const combined = `${String(summary || '')}\n${String(prompt || '')}`.slice(0, 8000);
+  const combined = `${String(summary || '')}\n${String(prompt || '')}`.slice(0, 8250);
   const privacyReasons = matchRules(combined, PRIVACY_RULES);
   const riskReasons = matchRules(combined, HIGH_RISK_RULES);
   const highPrivacy = privacyReasons.length > 0;
   const highRisk = riskReasons.length > 0;
-  const isVoice = isVoiceFrontDeskSession(sourceSession);
+  const isVoice = typeof explicitIsVoice === 'boolean' ? explicitIsVoice : isVoiceFrontDeskSession(sourceSession);
 
   // Voice front-desk readonly queries that touch high-privacy domains (financial/corp/PII/secrets)
   // must NOT auto-execute and read sensitive details aloud in a shared room.
@@ -96,8 +98,9 @@ function classifyChiefHandoffSensitivity({
   };
 }
 
-function buildPublicRepoRedactionGuardrail(sourceSession) {
-  return isVoiceFrontDeskSession(sourceSession) ? PUBLIC_REPO_REDACTION_GUARDRAIL : '';
+function buildPublicRepoRedactionGuardrail(sourceSession, { isVoice = null } = {}) {
+  const voice = typeof isVoice === 'boolean' ? isVoice : isVoiceFrontDeskSession(sourceSession);
+  return voice ? PUBLIC_REPO_REDACTION_GUARDRAIL : '';
 }
 
 module.exports = {
