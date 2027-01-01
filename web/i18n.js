@@ -13,6 +13,7 @@
     noDevices: ['暂无在线外设', 'No online devices'],
     deviceTypeStackchan: ['StackChan', 'StackChan'],
     deviceTypeCamera: ['摄像头', 'Camera'],
+    deviceTypeRover: ['智能小车', 'Mobile Robot'],
     deviceCountZero: ['0 台', '0'],
     deviceCountOnline: ['{0} 在线', '{0} online'],
     deviceCountTotal: ['{0} 台', '{0} total'],

@@ -758,6 +758,45 @@ test('host update deferrals stay compact and explain the delay in the tooltip', 
   }
 });
 
+test('DeviceWorkspaceUi.getPresenceLabels unifies online labels to Online / 在线 across all device types (#1581)', () => {
+  const dwSrc = fs.readFileSync(new URL('../../web/device-workspace.js', import.meta.url), 'utf8');
+  const win = {};
+  vm.runInContext(dwSrc, vm.createContext({ window: win, document: { createElement: () => ({}) } }));
+  const { getPresenceLabels } = win.DeviceWorkspaceUi;
+
+  for (const [kind, expectedHw] of [
+    ['stackchan', '已连 1 台 StackChan'],
+    ['camera', '已连摄像头'],
+    ['mobile_robot', '已连 1 台硬件'],
+    ['custom_sensor', '已连 1 台硬件'],
+  ]) {
+    const dev = { kind, online: true, hardwareCount: 1 };
+    const zh = getPresenceLabels(dev, false);
+    const en = getPresenceLabels(dev, true);
+    assert.equal(zh.presence, 'online');
+    assert.equal(zh.sidebar, '在线', `${kind} zh sidebar should be 在线`);
+    assert.equal(zh.badge, '在线', `${kind} zh badge should be 在线`);
+    assert.equal(zh.hardware, expectedHw);
+    assert.equal(en.sidebar, 'Online', `${kind} en sidebar should be Online`);
+  }
+
+  // Multi-hardware count uses uniform "{N} 台在线" / "{N} online" across device kinds
+  assert.equal(getPresenceLabels({ kind: 'stackchan', online: true, hardwareCount: 2 }, false).sidebar, '2 台在线');
+  assert.equal(getPresenceLabels({ kind: 'stackchan', online: true, hardwareCount: 2 }, true).sidebar, '2 online');
+  assert.equal(getPresenceLabels({ kind: 'mobile_robot', online: true, hardwareCount: 2 }, true).sidebar, '2 online');
+  assert.equal(getPresenceLabels({ kind: 'mobile_robot', online: true, hardwareCount: 2 }, false).hardware, '已连 2 台硬件');
+
+  // Non-online states remain consistent and non-StackChan devices avoid StackChan-specific hardware copy
+  const readyStackChan = getPresenceLabels({ kind: 'stackchan', online: true, hardwareCount: 0, hardwareReachable: true }, false);
+  const readyRover = getPresenceLabels({ kind: 'mobile_robot', online: true, hardwareCount: 0, hardwareReachable: true }, true);
+  assert.equal(readyStackChan.sidebar, '待命');
+  assert.equal(readyStackChan.hardware, '局域网在线（唤醒秒连）');
+  assert.equal(readyRover.sidebar, 'Standby');
+  assert.equal(readyRover.hardware, '局域网在线（待命）');
+  assert.equal(getPresenceLabels({ kind: 'mobile_robot', online: true, hardwareCount: 0 }, true).sidebar, 'Idle');
+  assert.equal(getPresenceLabels({ kind: 'mobile_robot', online: false, hardwareCount: 0 }, true).sidebar, 'Offline');
+});
+
 test('host update failures and stale deferrals expand and expose owner actions', () => {
   const { els, host, renderHostUpdateBanner } = hostUpdateFixture();
   for (const [lastError, updateStale, detail] of [
