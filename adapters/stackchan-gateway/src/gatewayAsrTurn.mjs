@@ -334,7 +334,7 @@ export function createGatewayAsrTurnHandler({
       }
       : null;
     const entryListenState = listenMode?.getState?.(device.id)?.mode || 'ambient';
-    const trace = createAsrDecisionTrace({ capture, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, priorAudioMs,
+    const trace = createAsrDecisionTrace({ capture, rawChunks, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, priorAudioMs,
       playbackSuppressedFrames: device.playbackSuppressedFrames || 0, speakerProfiles, listenMode, entryListenState, turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger, audioDiagSampler, prepareDiagPcm });
     device.playbackSuppressedFrames = 0;
     const livenessProbePromise = startInactivityProbe({ device, vadReason, timeoutMs: inactivityProbeTimeoutMs,

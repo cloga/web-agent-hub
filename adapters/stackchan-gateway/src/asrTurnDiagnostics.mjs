@@ -138,12 +138,19 @@ export function hasEnrolledSpeakerProfiles(speakerProfiles) {
   return true;
 }
 
+// A late abort trace and a fresh manual listen must never inherit the interruption.
+const bargeInCaptures = new WeakMap();
+export function markBargeInCapture(chunks, detail) {
+  bargeInCaptures.set(chunks, detail);
+}
+
 export function createAsrDecisionTrace({
-  capture, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, playbackSuppressedFrames, priorAudioMs,
+  capture, rawChunks, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, playbackSuppressedFrames, priorAudioMs,
   speakerProfiles, listenMode, entryListenState = '', turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger,
   audioDiagSampler = null, prepareDiagPcm = null,
 }) {
   const deviceMode = device.mode, voiceBargeIn = device.voiceBargeIn === true;
+  const bargeIn = bargeInCaptures.get(rawChunks);
   let reported = false;
   return ({ transcript, asrFinal, summary, sttMs, speakerMatch, savedPrefix, turnId, sessionId, decision, decisionReason = '', agent, abortReason }) => {
     if (reported) return;
@@ -152,6 +159,12 @@ export function createAsrDecisionTrace({
       decision = abortReason.code === 'continuation_merge' ? 'continuation_merged' : 'aborted';
       decisionReason = abortReason.code;
       agent ??= { dispatched: Boolean(turnId) };
+    }
+    if (bargeIn) {
+      const outcomes = telemetry.bargeInOutcomes ??= {};
+      const counts = outcomes[bargeIn.kind] ??= {};
+      counts[decision] = (counts[decision] || 0) + 1;
+      if (decision === 'empty_asr' || decision === 'noise_filtered') counts.suspectedFalse = (counts.suspectedFalse || 0) + 1;
     }
     const durationMs = summary?.audioDurationMs ?? (priorAudioMs || null);
     const textChars = asrFinal.length;
@@ -197,7 +210,7 @@ export function createAsrDecisionTrace({
     const baseRecord = {
       deviceMode, voiceBargeIn, ...(abortReason?.disconnectCode != null ? { disconnectCode: abortReason.disconnectCode } : {}),
       turnId, sessionId, deviceId: device.id, listenState: entryListenState || listenMode?.getState?.(device.id)?.mode || 'ambient',
-      audio: { ...audio, ...(captureId ? { captureId } : {}) }, speaker,
+      audio: { ...audio, ...(bargeIn ? { bargeIn } : {}), ...(captureId ? { captureId } : {}) }, speaker,
       asr: {
         transcript, mergedPrefix: savedPrefix, reason: asrReason,
         ...(summary?.asrProvider ? { provider: summary.asrProvider } : {}),

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { sendDownlinkAudio } from '../src/audioCodec.mjs';
+import { loadConfigFromEnv } from '../src/index.mjs';
 import { createPlaybackBargeIn } from '../src/playbackBargeIn.mjs';
 import { createAutoListenVad } from '../src/vad.mjs';
 import { parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
@@ -12,11 +14,11 @@ test('short track requests are Layer-1 skips even without a wake word', () => {
   assert.notEqual(parseLayer1VoiceCommand('再换一首诗给我听').action, 'skip');
 });
 
-function fixture(t, { decode, stopOnSpeech = true } = {}) {
+function fixture(t, { decode, stopOnSpeech = true, music = true, getVolume, vad } = {}) {
   const telemetry = {}, lastDiagnostics = {}, turns = [];
-  const device = { mode: 'realtime', voiceBargeIn: true, audioFormat: 'opus', audioFrameDurationMs: 60, _musicPlayToken: 1 };
+  const device = { mode: 'realtime', voiceBargeIn: true, audioFormat: 'opus', audioFrameDurationMs: 60, _musicPlayToken: music };
   const playback = createPlaybackBargeIn({
-    telemetry, lastDiagnostics,
+    telemetry, lastDiagnostics, getVolume, vad,
     audioCodec: { decodeOpusToPcm16: decode || ((chunks) => Buffer.concat(chunks)) },
     audioFrontend: {
       preprocessChunkPcm16: (pcm) => pcm,
@@ -44,6 +46,95 @@ function fixture(t, { decode, stopOnSpeech = true } = {}) {
   t.after(() => playback.stop(device));
   return { playback, device, telemetry, lastDiagnostics, turns, push };
 }
+
+test('01:27 TTS: an RMS 394 final window breaks a neural candidate instead of dispatching eight frames', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const { playback, device, telemetry, turns, push } = fixture(t, { music: false });
+  playback.start(device);
+  t.mock.timers.tick(500);
+  push(-1444, 2);
+  push(930, 2);
+  push(2833, 2);
+  push(394, 2);
+  await setImmediate();
+  assert.deepEqual(turns, []);
+  assert.equal(telemetry.playbackRejectedWindowsByKind.tts.below_rms, 1);
+  push(394, 8);
+  await setImmediate();
+  assert.equal(telemetry.playbackRejectedWindowsByKind.tts.below_rms, 5);
+  assert.deepEqual(turns, []);
+});
+
+for (const music of [false, true]) {
+  const kind = music ? 'music' : 'tts';
+  const fastFrames = music ? 4 : 6;
+  test(`${kind}: startup, live volume and edge confirmation preserve sustained moderate speech`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+    let volume = 70;
+    const { playback, device, telemetry, lastDiagnostics, turns, push } = fixture(t, { music, getVolume: () => volume });
+    playback.start(device);
+    const edge = music ? 650 : 820;
+    if (!music) {
+      t.mock.timers.tick(800); // Synthesis can outlast the guard measured from tts:start.
+      device.conn = { readyState: 'open', sendBinary() {} };
+      await sendDownlinkAudio(device, Buffer.from([1]));
+    }
+    push(edge, 4);
+    await setImmediate();
+    assert.equal(telemetry.playbackRejectedWindowsByKind[kind].startup_guard, 2);
+    t.mock.timers.tick(240);
+    volume = 100;
+    push(edge, 2);
+    await setImmediate();
+    assert.equal(telemetry.playbackRejectedWindowsByKind[kind].below_rms, 1);
+    volume = 50;
+    push(edge, fastFrames);
+    await setImmediate();
+    assert.equal(turns.length, 0);
+    push(edge, 2);
+    await setImmediate();
+    assert.equal(turns.length, 1);
+    assert.equal(lastDiagnostics.lastBargeIn.windowCount, fastFrames / 2 + 1);
+    assert.equal(lastDiagnostics.lastBargeIn.volume, 50);
+    assert.equal(lastDiagnostics.lastBargeIn.kind, kind);
+  });
+
+  test(`${kind}: sustained bleed raises a bounded floor without delaying a clear interruption`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+    const { playback, device, telemetry, lastDiagnostics, turns, push } = fixture(t, { music, getVolume: () => 100 });
+    playback.start(device);
+    t.mock.timers.tick(500);
+    push(-3000, 20);
+    await setImmediate();
+    push(music ? 800 : 910, 8);
+    await setImmediate();
+    assert.equal(turns.length, 0);
+    assert.equal(telemetry.playbackRejectedWindowsByKind[kind].below_echo_margin, 4);
+    push(music ? 984 : 1600, fastFrames);
+    await setImmediate();
+    assert.equal(turns.length, 1);
+    const event = lastDiagnostics.lastBargeIn;
+    assert.equal(event.windowCount, fastFrames / 2);
+    assert.equal(event.carriedFrames, music ? 10 : 8);
+    assert.ok(event.echoFloorRms > 0 && event.threshold > (music ? 800 : 910));
+    assert.equal(telemetry.bargeInRmsBucketsByKind[kind][music ? '600to1199' : '1200plus'], 1);
+  });
+}
+
+test('playback-specific CLI floors are bounded independently and never weaken a stricter VAD', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const { vad } = loadConfigFromEnv({ STACKCHAN_PLAYBACK_TTS_RMS: '1', STACKCHAN_PLAYBACK_MUSIC_RMS: '99999' });
+  for (const [music, options, expected] of [[false, vad, 450], [true, vad, 1600],
+    [false, { ...vad, speechRmsThreshold: 500 }, 1000], [true, { playbackMusicRms: NaN }, 580]]) {
+    const { playback, device, lastDiagnostics, turns, push } = fixture(t, { music, vad: options });
+    playback.start(device);
+    t.mock.timers.tick(500);
+    push(2000, 6);
+    await setImmediate();
+    assert.equal(turns.length, 1);
+    assert.equal(lastDiagnostics.lastBargeIn.threshold, expected);
+  }
+});
 
 test('repeated long music playback rejects bleed, rotates while idle and carries the short command onset', async (t) => {
   const { playback, device, telemetry, lastDiagnostics, turns, push } = fixture(t);

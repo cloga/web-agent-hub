@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createDevicePacketSender } from './downlinkBuffer.mjs';
 import { wrapPcm16AsWav } from './speech.mjs';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -558,16 +559,7 @@ export async function sendDownlinkAudio(device, audioBuffer, {
   const hasPrepared = Array.isArray(preparedPackets) && preparedPackets.length > 0;
   if ((!hasPrepared && buf.length === 0) || isStaleOrAborted() || device?.conn?.readyState !== 'open') return 0;
 
-  const useStackChanEnvelope = device?.usesStackChanFrames === true
-    || (device?.usesStackChanFrames !== false && device?.protocolVersion !== 1);
-
-  const sendPacket = (pkt) => {
-    if (useStackChanEnvelope && typeof encodeFrame === 'function') {
-      device.conn.sendBinary(encodeFrame(opusMsgType, pkt));
-    } else {
-      device.conn.sendBinary(pkt);
-    }
-  };
+  const sendPacket = createDevicePacketSender(device, { encodeFrame, opusMsgType });
 
   if (hasPrepared || (device?.audioFormat === 'opus' && isEncodedAudioContainer(buf))) {
     const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));

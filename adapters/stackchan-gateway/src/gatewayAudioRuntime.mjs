@@ -2,6 +2,7 @@ import { buildTtsState } from './protocol.mjs';
 import { speakToDevice as deliverSpeechToDevice } from './deviceSpeaker.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createAsrTelemetryStore } from './asrTelemetry.mjs';
+import { markBargeInCapture } from './asrTurnDiagnostics.mjs';
 import { createAudioDiagSampler } from './audioDiagSampler.mjs';
 import { createAsrAudioCapture } from './asrAudioCapture.mjs';
 import { createE2eTelemetryStore } from './e2eTelemetry.mjs';
@@ -83,6 +84,7 @@ export function createGatewayAudioRuntime({
   };
   const snapshotLastDiagnostics = () => ({
     ...lastDiagnostics,
+    lastBargeIn: lastDiagnostics.lastBargeIn ? { ...lastDiagnostics.lastBargeIn } : null,
     lastSpeaker: lastDiagnostics.lastSpeaker ? { ...lastDiagnostics.lastSpeaker } : null,
     lastSttError: lastDiagnostics.lastSttError ? { ...lastDiagnostics.lastSttError } : null,
     lastTtsError: lastDiagnostics.lastTtsError ? { ...lastDiagnostics.lastTtsError } : null,
@@ -197,13 +199,15 @@ export function createGatewayAudioRuntime({
     audioCodec,
     audioFrontend,
     asrAudioCapture,
+    getVolume,
     vad,
     telemetry,
     lastDiagnostics,
     logger,
-    onSpeech(device, carriedChunks, onsetAt) {
+    onSpeech(device, carriedChunks, onsetAt, detail) {
       onBargeInAbort(device, { setIdle: false, reason: 'voice_barge_in', onsetAt });
       uplink.resumeAutoListening(device, { carriedChunks });
+      if (device.listening && device.audioChunks[0] === carriedChunks[0]) markBargeInCapture(device.audioChunks, detail);
     },
   });
 

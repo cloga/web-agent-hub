@@ -7,6 +7,7 @@ export function createDevicePacketSender(device, { encodeFrame, opusMsgType } = 
     } else {
       device.conn.sendBinary(pkt);
     }
+    device.onFirstPlaybackPacket?.();
   };
 }
 
