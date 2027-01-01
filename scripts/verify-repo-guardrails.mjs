@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { loadHumanApprovalPolicy } from './agent-risk-tier.mjs';
 import { verifyCapabilityArchitectureGuardrails } from './lib/capability-guardrails.mjs';
+import { verifyDeviceCapabilityGuardrails } from './lib/device-capability-guardrails.mjs';
 import { verifyServerFrameDelivery } from './lib/server-frame-delivery.mjs';
 import { verifyDocPathReferences } from './lib/doc-path-guardrails.mjs';
 import { verifyA2aPayloadProtocol } from './lib/verify-a2a-payload-protocol.mjs';
@@ -620,6 +621,8 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: scheduled patrol opt-in guard (${patrols.timersChecked} timers across ${patrols.filesChecked} function files).`);
   const capabilityGuard = verifyCapabilityArchitectureGuardrails(repoRoot);
   log(`[verify-repo-guardrails] OK: capability architecture guardrails (${capabilityGuard.azureVoices} Azure + ${capabilityGuard.volcengineVoices} Volcengine voices SSOT, ${capabilityGuard.checkedGenericFiles} generic modules isolated).`);
+  const devices = await verifyDeviceCapabilityGuardrails(repoRoot);
+  log(`[verify-repo-guardrails] OK: device contract (${devices.pairs} capabilities, ${devices.exemptions} explicit Agent exemptions).`);
   const ratchet = verifySourceFileLineRatchet(repoRoot);
   log(`[verify-repo-guardrails] OK: source file line ratchet (${ratchet.checked} files checked; default cap ${ratchet.maxDefault}, ${ratchet.grandfathered} grandfathered).`);
   const docs = verifyDocPathReferences(repoRoot);

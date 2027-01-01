@@ -1,0 +1,37 @@
+# Device capability contract
+
+## Checklist for a new kind or action
+
+- [ ] Add each `(kind, action)` to `DEVICE_KIND_CAPABILITIES` in `api/src/lib/deviceCapabilities.js`, the sole registry. A new kind also needs an adapter, command entry point and guard coverage. Heartbeats declare only actually implemented `supportedCommands`; a registry entry is not evidence of hardware support.
+- [ ] In the Hub verify kind, current support, role, session and device ACLs. Allowlist fields, types and ranges. Enforce safety limits (including battery, watchdog and emergency stop where applicable) at dispatch and execution. Test rejection and success. Persist the trace below.
+- [ ] Expose `list_devices` and `device_command` via `adapters/shared/bridge/device-command.mjs` or a purpose-specific shared tool via `device-tools.mjs`. Check `DEVICE_SENSORY_TOOL_NAMES`, `SUPER_MASTER_HUB_ORCHESTRATION_TOOLS` and Copilot `INCLUDE_FILES`. Test DSH Plugin and Copilot Worker in ordinary and voice sessions with the same permissions and safety rules; never add a voice-only or Web-only shortcut.
+- [ ] Log structured receipt and completion events with timestamp, `commandId`, action, outcome and safe failure code. Cover async and rejected execution. Never log raw payloads, identities, credentials, URLs, media or exception text. Queue structured `commandResults` for heartbeat delivery until acknowledged.
+- [ ] Web must poll by ID, check device, action and command ID, and show the actual outcome. Distinguish offline, low battery, unreachable chassis, denial, expiry and timeout. A missing or mismatched receipt is unconfirmed, not success. Do not automatically repeat motion.
+
+## Durable trace and receipt
+
+`POST /api/devices/{deviceId}/command` returns `command.commandId` on acceptance, not proof of execution. Persist a bounded ledger entry per command, independent of the pending queue:
+
+| Fields | Meaning |
+| --- | --- |
+| `deviceId`, `commandId`, `action` | Correlation key and requested operation |
+| `requestedBy`, `payloadSummary` | Pseudonymous caller and allowlisted non-sensitive values only |
+| `createdAt`, `deliveredAt`, `completedAt` | ISO timestamps; null until observed |
+| `status` | `pending` → `in_progress` → `completed`; `expired` for stale or superseded work |
+| `ok`, `errorCode`, `error`, `data` | Null outcome until completion; boolean thereafter, safe failure code/message and filtered result fields |
+
+`GET /api/devices/{deviceId}/commands/{commandId}` requires authorized device/session access. On HTTP 200, envelope `ok` means **lookup** succeeded. Read `status`, `trace` and, on completion, `result.ok` (execution). Report HTTP errors separately. Save redacted evidence promptly: the trace window is bounded (30 minutes, last 24 per device).
+
+## Exceptions
+
+Only management/privacy-only actions or planned actions not implemented by hardware may omit Agent exposure. Record the exact pair, category and written `reason` in `AGENT_EXEMPTIONS` in `scripts/lib/device-capability-guardrails.mjs`. Review in the PR and remove when implemented or exposed. No wildcard, silent gap, Hub validation waiver or advertising planned commands.
+
+## Release evidence (additions and fixes)
+
+1. **Code ready:** run `node scripts/verify-repo-guardrails.mjs` and `npm run verify:fast`. Passing offline tests and merging do not prove deployment.
+2. **Deployed:** attach dated deployment probes to the issue or PR: deployed commit, applicable manifest and bundle digests, running adapter version/digest, online heartbeat and observed capabilities. Record probe failures too.
+3. **Verified on hardware:** with permission, exercise each changed command safely. Link redacted dispatch, receive/finish logs, heartbeat result, GET response, Web outcome and physical observation by one measured `commandId` per run. Until both evidence sets exist, report “unverified”.
+
+### Example: `mobile_robot` / `rover-device` (illustrative only)
+
+Discover `rover-demo` online with `set_led` in its heartbeat. As an authorized owner, call `device_command` with `{"deviceId":"rover-demo","action":"set_led","payload":{"brightness":32}}`. Match `cmd_demo` in the Hub trace, `rover.command.received`, `rover.command.completed` and `commandResults`. Check `GET /api/devices/rover-demo/commands/cmd_demo` for `completed`, `result.ok: true` and the reported PWM. Compare Web with the actual lamp. Record the deployment probe and real run separately; placeholders are not evidence.

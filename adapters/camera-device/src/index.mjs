@@ -8,6 +8,7 @@ import { createStreamServer, loadStreamConfig } from './streamServer.mjs';
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const VERSION = '0.1.0';
 const MAX_PENDING_COMMAND_RESULTS = 16;
+const SUPPORTED_COMMANDS = ['bind_session', 'get_diagnostics', 'stream_control', 'privacy_mode', 'capture_photo'];
 
 function defaultDeviceId() {
   const host = os.hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
@@ -284,12 +285,10 @@ export function createCameraDeviceClient({
         return { ok: true, stream: server.status() };
       }
       if (type === 'capture_photo') return await handleCapturePhoto(payload, cmd);
-      logger.warn?.(`[camera-device] ignoring unknown command: ${type || '(empty)'}`);
-      return { ok: false, error: `Unknown command: ${type}` };
+      return { ok: false, error: 'Unknown camera command.' };
     } catch (err) {
       const error = type === 'capture_photo' && sourceType === 'rtsp'
         ? 'Network camera capture failed.' : err?.message || String(err);
-      logger.warn?.(`[camera-device] command ${type || '(unknown)'} failed: ${error}`);
       return { ok: false, error };
     }
   }
@@ -316,6 +315,7 @@ export function createCameraDeviceClient({
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
         kind: 'camera',
+        supportedCommands: SUPPORTED_COMMANDS,
         version: VERSION,
         protocol: maxClientProtocol,
         startedAt,
@@ -365,14 +365,24 @@ export function createCameraDeviceClient({
         if (stopped) break;
         const commandId = String(cmd?.commandId || cmd?.id || '').trim();
         const action = String(cmd?.type || cmd?.action || '').trim();
+        const trace = {
+          commandId: /^cmd_[a-f0-9]{16}$/.test(commandId) ? commandId : '',
+          action: SUPPORTED_COMMANDS.includes(action) ? action : 'unknown',
+        };
+        logger.info?.({ event: 'camera.command.received', ...trace, at: new Date().toISOString() });
         const result = index < privacyIndex && action === 'privacy_mode' && cmd.payload?.enabled === false
           ? { ok: false, error: 'Superseded by privacy mode.' } : await executeCommand(cmd);
+        const entry = { event: 'camera.command.completed', ...trace, ok: result?.ok !== false,
+          errorCode: result?.ok === false ? 'CAMERA_COMMAND_FAILED' : '', at: new Date().toISOString() };
+        if (entry.ok) logger.info?.(entry);
+        else logger.warn?.(entry);
         results.push({ id: commandId || null, type: action, result });
         if (commandId) {
           pendingCommandResults.push({
             commandId,
             action,
-            ok: result?.ok !== false,
+            ok: entry.ok,
+            ...(!entry.ok && { errorCode: entry.errorCode }),
             ...(result?.stream ? { stream: result.stream } : {}),
             ...(result?.error ? { error: String(result.error).slice(0, 240) } : {}),
             ...(result?.sessionId ? { sessionId: String(result.sessionId) } : {}),
@@ -382,7 +392,7 @@ export function createCameraDeviceClient({
             completedAt: new Date().toISOString(),
           });
           if (pendingCommandResults.length > MAX_PENDING_COMMAND_RESULTS) {
-            logger.warn?.(`[camera-device] command result queue full; dropping ${pendingCommandResults[0].commandId}`);
+            logger.warn?.('[camera-device] command result queue full; dropping oldest receipt');
             pendingCommandResults = pendingCommandResults.slice(-MAX_PENDING_COMMAND_RESULTS);
           }
         }
