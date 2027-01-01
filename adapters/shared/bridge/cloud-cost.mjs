@@ -7,6 +7,13 @@ const HINTS = {
   COST_TELEMETRY_UNAVAILABLE: '费用遥测暂不可用，请稍后重试或在网页端「工具遥测」查看。',
 };
 
+function normalizeDays(value) {
+  // Some tool gateways expose the integer enum as strings.
+  if (value === 14 || value === '14') return 14;
+  if (value === 30 || value === '30') return 30;
+  return null;
+}
+
 function failure(rawCode, status) {
   let code = rawCode;
   if (status === 403 || status === 401 || code === 'UNAUTHORIZED') code = 'FORBIDDEN';
@@ -91,8 +98,9 @@ export function buildCloudCostTool(bridge, { sessionId, onTool } = {}) {
     async execute(args = {}) {
       const invalid = { ok: false, code: 'INVALID_COST_PARAMS', hint: '仅支持 provider (all/azure/volcengine)、days (14/30) 和布尔值 refresh。' };
       if (!args || typeof args !== 'object' || Array.isArray(args)) return invalid;
-      const { provider = 'all', days = 14, refresh = false, ...extra } = args;
-      if (!PROVIDERS.includes(provider) || !DAYS.includes(days) || typeof refresh !== 'boolean' || Object.keys(extra).length) {
+      const { provider = 'all', days: rawDays = 14, refresh = false, ...extra } = args;
+      const days = normalizeDays(rawDays);
+      if (!PROVIDERS.includes(provider) || days === null || typeof refresh !== 'boolean' || Object.keys(extra).length) {
         return invalid;
       }
       if (!sessionId) return failure('FORBIDDEN');
