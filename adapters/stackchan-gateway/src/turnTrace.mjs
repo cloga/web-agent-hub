@@ -340,6 +340,17 @@ function normalizeCompactGaze(raw, clip) {
   };
 }
 
+const CLOSE_INITIATORS = new Set([
+  'local_close', 'local_ping_timeout', 'local_shutdown', 'remote_close_frame', 'remote_eof', 'tcp_error',
+]);
+
+export function compactDisconnectAttribution(disconnectCode, disconnectInitiator) {
+  return {
+    ...(Number.isInteger(disconnectCode) && disconnectCode >= 1000 && disconnectCode < 5000 ? { disconnectCode } : {}),
+    ...(CLOSE_INITIATORS.has(disconnectInitiator) ? { disconnectInitiator } : {}),
+  };
+}
+
 export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
   const clip = (s, maxLen = 600) => String(s || '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ').trim().slice(0, maxLen);
   const peakRmsDb = raw.audio?.peakRmsDb !== undefined
@@ -427,6 +438,7 @@ export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
     ...(raw.pendingRecovery?.action ? { pendingRecovery: {
       action: clip(raw.pendingRecovery.action, 32), reason: clip(raw.pendingRecovery.reason, 48),
       ageMs: toNonNegIntOrNull(raw.pendingRecovery.ageMs), hadPartialReply: raw.pendingRecovery.hadPartialReply === true,
+      ...compactDisconnectAttribution(raw.pendingRecovery.disconnectCode, raw.pendingRecovery.disconnectInitiator),
     } } : {}),
     agent: {
       dispatched: Boolean(raw.agent?.dispatched),

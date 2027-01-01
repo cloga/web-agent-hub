@@ -452,10 +452,12 @@ export function createGatewayDeviceSession({
     }
   }
 
-  function disconnectAudio(device, disconnectCode) {
+  function disconnectAudio(device, disconnect) {
     const { activeTurnAbort, activeTurnSessionId, activeTurnId } = device;
     if (activeTurnAbort) {
-      activeTurnAbort.abort(Object.assign(new Error('Device disconnected'), { code: 'device_disconnected', disconnectCode }));
+      activeTurnAbort.abort(Object.assign(new Error('Device disconnected'), {
+        code: 'device_disconnected', disconnectCode: disconnect?.closeCode, disconnect,
+      }));
       if (activeTurnId) void stopVoiceTurn(activeTurnSessionId, activeTurnId, 'device_disconnected');
     }
     pendingTurnRecovery?.onDisconnect(device);
@@ -753,7 +755,7 @@ export function createGatewayDeviceSession({
       const close = logDeviceClose(device, ev, logger);
       const snapshot = deviceHealth.recordDisconnect({ deviceId: id, ...close, isSleep });
       if (current) {
-        disconnectAudio(device, close.code);
+        disconnectAudio(device, { closeCode: close.code, closeInitiator: close.initiator, closeReason: close.reason });
         speakerGaze.clearDevice(id); doaTelemetry.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id);
         visionBuffer.cancelWaiters?.(id);
         devices.delete(id);
