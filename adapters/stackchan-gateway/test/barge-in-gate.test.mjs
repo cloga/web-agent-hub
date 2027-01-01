@@ -91,8 +91,8 @@ test('ambient speech and residual commands never stop a dialog or open the activ
   assert.doesNotMatch(JSON.stringify(f.traces), /SYNTHETIC_BACKGROUND/);
   assert.equal(f.messages.some((m) => m.state === 'stop'), false);
   f.release();
-  await until(() => f.traces.some((r) => r.decision === 'replied'), 'uninterrupted reply');
-  assert.ok(f.messages.some((m) => m.state === 'sentence_start' && m.text.includes('BETA')));
+  await until(() => f.traces.some((r) => r.decision === 'replied')
+    && f.messages.some((m) => m.state === 'sentence_start' && m.text.includes('BETA')), 'uninterrupted reply');
   assert.deepEqual(f.prompts, ['PRIMARY_REQUEST']);
   assert.deepEqual(f.stops, []);
 });
@@ -142,8 +142,7 @@ for (const [text, partial, decision] of [
       assert.ok(!session.finished && !session.aborted);
     }
     f.end();
-    await until(() => f.traces.some((r) => r.decision === decision), 'command or wake handled');
-    assert.equal(f.interrupted(), true);
+    await until(() => f.interrupted() && f.traces.some((r) => r.decision === decision), 'command or wake handled');
     assert.equal(f.traces.find((r) => r.turnId === 't1').decisionReason, 'voice_barge_in');
     assert.equal(session.finished, true);
     assert.deepEqual(f.stops, [{ turnId: 't1', reason: 'voice_barge_in' }]);
