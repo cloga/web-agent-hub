@@ -937,6 +937,340 @@ test('direct-chat reply persistence records model-default selectedMode=auto for 
   }
 });
 
+test('work-order execution replies preserve responseEvidence, configuredModel, replyNodeAlias, and auto effort for copilot-cli and dsh (#1550)', async (t) => {
+  const { handlePostMessage, handleAppendMessage } = require('../src/functions/sessions');
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+
+  for (const { adapterType, displayName, telemetry, expectModel } of [
+    {
+      adapterType: 'copilot-cli',
+      displayName: 'Dell 7400 Copilot',
+      telemetry: {
+        durationMs: 2400,
+        requestedEffort: 'xhigh',
+        configuredEffort: 'xhigh',
+        responseEvidence: { source: 'primary-assistant-response', model: 'gpt-6.3-astra' },
+        stepStats: { rootToolCalls: 2, subagentCount: 0, totalSubagentSteps: 0 },
+      },
+      expectModel: { field: 'responseEvidence', value: { source: 'primary-assistant-response', model: 'gpt-6.3-astra' } },
+    },
+    {
+      adapterType: 'dsh',
+      displayName: 'Dell 7400 DSH',
+      telemetry: {
+        durationMs: 1800,
+        configuredModel: 'deepseek-official/deepseek-flash',
+        stepStats: { rootToolCalls: 1, subagentCount: 0, totalSubagentSteps: 0 },
+      },
+      expectModel: { field: 'configuredModel', value: 'deepseek-official/deepseek-flash' },
+    },
+  ]) {
+    const hostId = `host-wo-prov-${adapterType}`;
+    const hostToken = `tok-wo-prov-${adapterType}`;
+    await store.upsertHost({ hostId, displayName, adapterType, online: true });
+    await store.saveAgentNode({
+      agentId: hostId,
+      displayName,
+      adapterType,
+      enabled: true,
+      tokenHash: `sha256:${crypto.createHash('sha256').update(hostToken).digest('hex')}`,
+      allowedMembers: ['owner-wo-prov'],
+    });
+    const roomId = `sm_room_${adapterType}`;
+    const workOrderId = `wo_prov_${adapterType}`;
+    const turnId = `t_wo_prov_${adapterType}`;
+    const session = await store.createSession({
+      hostId,
+      ownerMemberId: 'owner-wo-prov',
+      title: `[派单] ${displayName}`,
+      agentType: adapterType,
+      workOrderId,
+      workOrderRoomId: roomId,
+    });
+    await store.createWorkOrder(roomId, {
+      workOrderId,
+      roomId,
+      status: 'running',
+      nodes: {
+        [hostId]: {
+          hostId,
+          status: 'running',
+          turnId,
+          execSessionId: session.sessionId,
+          startedAt: new Date().toISOString(),
+        },
+      },
+    });
+    const hostHeaders = {
+      get: (k) => {
+        const low = k.toLowerCase();
+        if (low === 'x-hub-host-id') return hostId;
+        if (low === 'x-hub-host-token') return hostToken;
+        return null;
+      },
+    };
+    const res = await handlePostMessage({
+      params: { sessionId: session.sessionId },
+      headers: hostHeaders,
+      json: async () => ({
+        turnId,
+        role: 'assistant',
+        status: 'completed',
+        deliveryState: 'has_result',
+        content: 'Work order completed.',
+        durationMs: telemetry.durationMs,
+        effectiveModel: 'legacy-hint-must-not-be-promoted',
+        modelConfirmed: true,
+        turnTelemetry: telemetry,
+      }),
+    });
+    assert.equal(res.status, 201);
+    const meta = res.jsonBody.message.reasoningMeta;
+    assert.ok(meta, `expected reasoningMeta for ${adapterType} work-order execution reply`);
+    assert.equal(meta.replyNodeAlias, displayName);
+    if (expectModel.field === 'responseEvidence') {
+      assert.deepEqual(meta.responseEvidence, expectModel.value);
+      assert.equal(meta.requestedEffort, 'xhigh');
+      assert.equal(meta.configuredEffort, 'xhigh');
+      assert.equal(meta.selectedMode, undefined);
+    } else {
+      assert.equal(meta.configuredModel, expectModel.value);
+      assert.equal(meta.responseEvidence, undefined);
+      assert.equal(meta.selectedMode, 'auto');
+      assert.equal(meta.requestedEffort, 'auto');
+    }
+    const stored = await store.listMessages(session.sessionId);
+    const saved = stored.find((m) => m.turnId === turnId && m.role === 'assistant');
+    assert.equal(saved?.reasoningMeta?.replyNodeAlias, displayName);
+
+    // Ensure non-terminal in_flight wait notices (workOrderWait: true) never fabricate auto effort or provenance
+    const waitTurnId = `t_wo_prov_wait_${adapterType}`;
+    await store.mutateWorkOrder(roomId, workOrderId, (cur) => ({
+      patch: {
+        appends: [{
+          appendId: `app_wait_${adapterType}`,
+          hostId,
+          execSessionId: session.sessionId,
+          turnId: waitTurnId,
+          status: 'running',
+        }],
+      },
+    }));
+    const waitRes = await handlePostMessage({
+      params: { sessionId: session.sessionId },
+      headers: hostHeaders,
+      json: async () => ({
+        turnId: waitTurnId,
+        role: 'assistant',
+        deliveryState: 'in_flight',
+        content: 'Waiting for background Critic and CI checks.',
+        backgroundWait: {
+          kind: 'critic',
+          ref: `critic_${adapterType}`,
+          status: 'in_progress',
+          source: { authoritative: true, deliveryBound: true, readOnlyScopeVerified: true },
+        },
+      }),
+    });
+    assert.equal(waitRes.status, 201);
+    assert.equal(waitRes.jsonBody.message.workOrderWait, true);
+    assert.equal(waitRes.jsonBody.message.reasoningMeta, undefined);
+
+    // Ensure failed assistant work-order receipts do not fabricate auto effort or attach responseEvidence/replyNodeAlias
+    const failTurnId = `t_wo_prov_fail_${adapterType}`;
+    await store.mutateWorkOrder(roomId, workOrderId, (cur) => ({
+      patch: {
+        appends: [...(cur.appends || []), {
+          appendId: `app_fail_${adapterType}`,
+          hostId,
+          execSessionId: session.sessionId,
+          turnId: failTurnId,
+          status: 'running',
+        }],
+      },
+    }));
+    const failRes = await handlePostMessage({
+      params: { sessionId: session.sessionId },
+      headers: hostHeaders,
+      json: async () => ({
+        turnId: failTurnId,
+        role: 'assistant',
+        status: 'failed',
+        deliveryState: 'failed_or_timed_out',
+        content: 'Execution failed.',
+        durationMs: 700,
+        turnTelemetry: {
+          durationMs: 700,
+          responseEvidence: { source: 'primary-assistant-response', model: 'should-be-stripped-on-fail' },
+          stepStats: { rootToolCalls: 1, subagentCount: 0, totalSubagentSteps: 0 },
+        },
+      }),
+    });
+    assert.equal(failRes.status, 201);
+    assert.deepEqual(failRes.jsonBody.message.reasoningMeta?.stepStats, { rootToolCalls: 1, subagentCount: 0, totalSubagentSteps: 0 });
+    assert.equal(failRes.jsonBody.message.reasoningMeta?.selectedMode, undefined);
+    assert.equal(failRes.jsonBody.message.reasoningMeta?.requestedEffort, undefined);
+    assert.equal(failRes.jsonBody.message.reasoningMeta?.replyNodeAlias, undefined);
+    assert.equal(failRes.jsonBody.message.reasoningMeta?.responseEvidence, undefined);
+
+    // Ensure legacy effectiveModel is never promoted to responseEvidence when responseEvidence is absent
+    const appendTurnId = `t_wo_prov_noev_${adapterType}`;
+    await store.mutateWorkOrder(roomId, workOrderId, (cur) => ({
+      patch: {
+        appends: [...(cur.appends || []), {
+          appendId: `app_noev_${adapterType}`,
+          hostId,
+          execSessionId: session.sessionId,
+          turnId: appendTurnId,
+          status: 'running',
+        }],
+      },
+    }));
+    const noEvRes = await handlePostMessage({
+      params: { sessionId: session.sessionId },
+      headers: hostHeaders,
+      json: async () => ({
+        turnId: appendTurnId,
+        role: 'assistant',
+        status: 'completed',
+        deliveryState: 'has_result',
+        content: 'Append reply without responseEvidence.',
+        durationMs: 900,
+        effectiveModel: 'legacy-hint-must-not-be-promoted',
+        modelConfirmed: true,
+        turnTelemetry: { durationMs: 900 },
+      }),
+    });
+    assert.equal(noEvRes.status, 201);
+    assert.equal(noEvRes.jsonBody.message.reasoningMeta?.replyNodeAlias, displayName);
+    assert.equal(noEvRes.jsonBody.message.reasoningMeta?.responseEvidence, undefined);
+    assert.equal(noEvRes.jsonBody.message.reasoningMeta?.configuredModel, undefined);
+
+    // Ensure synthetic orphanRecovery still omits provenance on work-order execution sessions
+    const orphanTurnId = `t_wo_prov_orphan_${adapterType}`;
+    await store.mutateWorkOrder(roomId, workOrderId, (cur) => ({
+      patch: {
+        appends: [...(cur.appends || []), {
+          appendId: `app_orphan_${adapterType}`,
+          hostId,
+          execSessionId: session.sessionId,
+          turnId: orphanTurnId,
+          status: 'running',
+        }],
+      },
+    }));
+    const orphanRes = await handleAppendMessage({
+      params: { sessionId: session.sessionId },
+      headers: hostHeaders,
+      json: async () => ({
+        turnId: orphanTurnId,
+        role: 'assistant',
+        status: 'completed',
+        deliveryState: 'has_result',
+        content: 'Orphan recovery receipt.',
+        durationMs: 500,
+        turnTelemetry: {
+          durationMs: 500,
+          responseEvidence: { source: 'primary-assistant-response', model: 'should-be-stripped' },
+          stepStats: { rootToolCalls: 1, subagentCount: 0, totalSubagentSteps: 0 },
+        },
+      }),
+    }, { orphanedAt: Date.now() });
+    assert.equal(orphanRes.status, 201);
+    assert.equal(orphanRes.jsonBody.message.reasoningMeta, undefined);
+  }
+
+  // Non-vacuous regression for !orphanRecovery guard: leasedSuperMaster orphan recovery persists reasoningMeta
+  // via attachReplyReasoningMeta/buildMessageReasoningMeta while stripping responseEvidence and replyNodeAlias.
+  const smHostId = 'host-wo-prov-sm';
+  const smHostToken = 'tok-wo-prov-sm';
+  await store.upsertHost({ hostId: smHostId, displayName: 'SM Orphan Host', adapterType: 'copilot-cli', online: true });
+  await store.saveAgentNode({
+    agentId: smHostId,
+    displayName: 'SM Orphan Host',
+    adapterType: 'copilot-cli',
+    enabled: true,
+    tokenHash: `sha256:${crypto.createHash('sha256').update(smHostToken).digest('hex')}`,
+    allowedMembers: ['owner-wo-prov'],
+  });
+  const smOrphanTurnId = 't_sm_orphan_guard';
+  const smSession = await store.createSession({
+    hostId: smHostId,
+    ownerMemberId: 'owner-wo-prov',
+    title: 'SM Orphan Provenance Guard',
+    agentType: 'copilot-cli',
+    isSuperMaster: true,
+  });
+  await store.updateSession(smSession.sessionId, {
+    superMasterActiveTurns: { [smOrphanTurnId]: { hostId: smHostId, sourceMessageId: 'm_src_orphan' } },
+    queueActiveTurns: { [smOrphanTurnId]: { hostId: smHostId, deliveredAt: new Date().toISOString() } },
+  });
+  const smOrphanRes = await handleAppendMessage({
+    params: { sessionId: smSession.sessionId },
+    headers: {
+      get: (k) => (k.toLowerCase() === 'x-hub-host-id' ? smHostId : k.toLowerCase() === 'x-hub-host-token' ? smHostToken : null),
+    },
+    json: async () => ({
+      turnId: smOrphanTurnId,
+      role: 'assistant',
+      content: 'Super Master orphan recovery receipt.',
+      durationMs: 500,
+      turnTelemetry: {
+        durationMs: 500,
+        responseEvidence: { source: 'primary-assistant-response', model: 'should-be-stripped-on-orphan' },
+        stepStats: { rootToolCalls: 1, subagentCount: 0, totalSubagentSteps: 0 },
+      },
+    }),
+  }, { orphanedAt: Date.now() });
+  assert.equal(smOrphanRes.status, 201);
+  assert.deepEqual(smOrphanRes.jsonBody.message.reasoningMeta?.stepStats, { rootToolCalls: 1, subagentCount: 0, totalSubagentSteps: 0 });
+  assert.equal(smOrphanRes.jsonBody.message.reasoningMeta?.replyNodeAlias, undefined);
+  assert.equal(smOrphanRes.jsonBody.message.reasoningMeta?.responseEvidence, undefined);
+
+  // Ensure group rooms still strip responseEvidence and replyNodeAlias (non-vacuous: stepStats proves reasoningMeta persisted)
+  const roomHostId = 'host-wo-prov-room';
+  const roomHostToken = 'tok-wo-prov-room';
+  await store.upsertHost({ hostId: roomHostId, displayName: 'Room Host', adapterType: 'copilot-cli', online: true });
+  await store.saveAgentNode({
+    agentId: roomHostId,
+    displayName: 'Room Host',
+    adapterType: 'copilot-cli',
+    enabled: true,
+    tokenHash: `sha256:${crypto.createHash('sha256').update(roomHostToken).digest('hex')}`,
+    allowedMembers: ['owner-wo-prov'],
+  });
+  const roomSession = await store.createSession({
+    hostId: roomHostId,
+    ownerMemberId: 'owner-wo-prov',
+    title: 'Room Provenance Guard',
+    kind: 'room',
+    participants: [roomHostId],
+  });
+  const roomRes = await handlePostMessage({
+    params: { sessionId: roomSession.sessionId },
+    headers: {
+      get: (k) => (k.toLowerCase() === 'x-hub-host-id' ? roomHostId : k.toLowerCase() === 'x-hub-host-token' ? roomHostToken : null),
+    },
+    json: async () => ({
+      turnId: 't_room_guard',
+      role: 'assistant',
+      content: 'Room reply.',
+      durationMs: 600,
+      turnTelemetry: {
+        durationMs: 600,
+        responseEvidence: { source: 'primary-assistant-response', model: 'should-be-stripped-in-room' },
+        stepStats: { rootToolCalls: 1, subagentCount: 0, totalSubagentSteps: 0 },
+      },
+    }),
+  });
+  assert.equal(roomRes.status, 201);
+  assert.deepEqual(roomRes.jsonBody.message.reasoningMeta?.stepStats, { rootToolCalls: 1, subagentCount: 0, totalSubagentSteps: 0 });
+  assert.equal(roomRes.jsonBody.message.reasoningMeta?.replyNodeAlias, undefined);
+  assert.equal(roomRes.jsonBody.message.reasoningMeta?.responseEvidence, undefined);
+});
+
 test('sanitizeStepStats, buildMessageReasoningMeta, and attachReplyReasoningMeta persist bounded stepStats and subagentToolBreakdown (#762)', () => {
   assert.equal(sanitizeStepStats(null), null);
   assert.equal(sanitizeStepStats({ rootToolCalls: 0, subagentCount: 0, subagentStepsByRole: { critic: 0 } }), null);
