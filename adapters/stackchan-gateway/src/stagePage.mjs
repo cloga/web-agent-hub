@@ -326,6 +326,7 @@ export function renderStageJs() {
     return typeof session === 'string' ? session : String(session.label || session.alias || session.sessionId || '');
   }
 
+  let clockFormat, dateFormat;
   function updateClock() {
     if (wsConnected) renderConnStatus();
     renderVisionWatch();
@@ -337,9 +338,19 @@ export function renderStageJs() {
     }
     if (!clockEl || !dateEl) return;
     const now = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    clockEl.textContent = pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
-    dateEl.textContent = now.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+    const timeZone = 'Asia/Shanghai';
+    try {
+      clockFormat ??= new Intl.DateTimeFormat('zh-CN', { timeZone, hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      dateFormat ??= new Intl.DateTimeFormat('zh-CN', { timeZone, year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+      clockEl.textContent = clockFormat.format(now);
+      dateEl.textContent = dateFormat.format(now);
+    } catch {
+      // Embedded browsers without zone data must not fall back to the OS timezone.
+      const local = new Date(now.getTime() + 8 * 3600000);
+      clockEl.textContent = local.toISOString().slice(11, 19);
+      dateEl.textContent = local.getUTCFullYear() + '年' + (local.getUTCMonth() + 1) + '月'
+        + local.getUTCDate() + '日星期' + '日一二三四五六'[local.getUTCDay()];
+    }
   }
 
   function renderVisionWatch() {

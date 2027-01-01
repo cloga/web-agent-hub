@@ -84,6 +84,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/http1Fetch.mjs',
   'adapters/shared/interactive-wrap.mjs',
   'adapters/shared/l3ToolRisk.mjs',
+  'adapters/shared/localTime.mjs',
   'adapters/shared/skillBudget.mjs',
   'adapters/shared/skillMetadata.mjs',
   'adapters/shared/policy.mjs',

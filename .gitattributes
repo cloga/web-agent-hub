@@ -1,1 +1,2 @@
 /adapters/copilot-worker/scripts/install-linux-systemd.sh text eol=lf
+/adapters/stackchan-gateway/scripts/install-ubuntu-systemd.sh text eol=lf

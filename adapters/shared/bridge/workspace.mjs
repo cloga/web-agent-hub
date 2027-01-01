@@ -5,7 +5,9 @@ import { annotateGitHubPrompt, hasPossibleGitHubRepoBinding, resolveGitHubProfil
 import { clearGitInspectCache, inspectGitWorkspace, mapWithConcurrency, normalizeGitRepoInput } from '../gitRepo.mjs';
 import { hasGitWorkspace } from '../hostPreflight.mjs';
 import { hasWorkspaceGitMarker } from '../hostTelemetry.mjs';
+import { buildVoiceLocalTimeContext } from '../localTime.mjs';
 import { resolveMemberWorkspace } from '../policy.mjs';
+import { isStackChanVoicePrompt } from '../toolGuards.mjs';
 
 export const workspaceMethods = {
   _annotateTurnPrompt(promptText, payload, githubContext, { directChat = false, azureScoped = false, githubScoped = false } = {}) {
@@ -13,11 +15,16 @@ export const workspaceMethods = {
       ...this.azurePromptOptions,
       environmentScoped: azureScoped,
     });
-    return annotateGitHubPrompt(withAzure, githubContext, {
+    const prompt = annotateGitHubPrompt(withAzure, githubContext, {
       ...this.githubPromptOptions,
       directChat,
       environmentScoped: githubScoped,
     });
+    const isVoiceTurn = payload.voiceTurn === true || isStackChanVoicePrompt(payload.prompt);
+    if (prompt && (isVoiceTurn || String(payload.phaseProfile || '').trim().toLowerCase() === 'stackchan')) {
+      return `${buildVoiceLocalTimeContext({ env: process.env })}\n${prompt}`;
+    }
+    return prompt;
   },
 
   async _githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext) {

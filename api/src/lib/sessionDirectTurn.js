@@ -235,6 +235,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         reportFailureToHub: true,
         autoApprove: effectiveExecutionMode === 'autopilot',
         dshSessionId: session.dshSessionId || undefined,
+        ...(session.phaseProfile ? { phaseProfile: session.phaseProfile } : {}),
         workspacePath: session.workspacePath || undefined,
         member: { ...memberPayload, ...(phoneToolsEnabled && { phoneToolsEnabled }), ...(screenPushEnabled && { screenPushEnabled }) },
         ...(isInteractiveSuperMasterSession(session) || isProjectCoordinator(session) ? { hubMemoryContext: true } : {}),

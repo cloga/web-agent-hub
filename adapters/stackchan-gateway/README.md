@@ -532,9 +532,12 @@ bash adapters/stackchan-gateway/scripts/install-ubuntu-systemd.sh
 ```
 
 The installer automatically:
+- Sets `TZ` and `STACKCHAN_TIMEZONE` to `Asia/Shanghai` by default. Exported values take precedence over saved values on reinstall.
 - Detects `HUB_URL` and `HUB_HOST_TOKEN` from existing `~/.web-agent-hub/` env files or `copilot-worker` systemd user units (or pass `--hub-url`, `--host-token`, `--lan-ip`).
 - Generates strong random `STACKCHAN_DEVICE_TOKEN` and `STACKCHAN_CONTROL_TOKEN` when missing (preserving existing tokens and `chmod 600` on `~/.web-agent-hub/stackchan-gateway.env`, never printing plaintext secrets).
 - Configures `systemd --user` to run `src/supervisor.mjs` for online auto-updates and prints ready LAN `/stage` and `/xiaozhi/ota/` URLs.
+
+The idle Stage always uses Shanghai time. On the DSH or Copilot host, StackChan voice and typed sessions use `HUB_TIMEZONE`, then `STACKCHAN_TIMEZONE`, then a non-UTC `TZ`, defaulting to `Asia/Shanghai` if unset or invalid. Configure overrides on the runner itself; gateway settings do not propagate to a separate host. Stored timestamps and telemetry remain UTC.
 
 For 24/7 operation after logout:
 
