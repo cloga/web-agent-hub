@@ -24,7 +24,7 @@ import { createHubToolRegistry, resolveAgentToolsService } from './hubToolRegist
 import { createDshSubagentCatalogCache, createDshSubagentObserver } from './subagentProgress.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.148';
+export const RUNTIME_VERSION = '0.2.149';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -1103,14 +1103,11 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
               if (signal.aborted) onAbort();
               else interactiveWrap?.start();
             }
-            if (event.type === 'turn/end' && claimedNativeTurn !== undefined && event.data?.turn === claimedNativeTurn
-              && ownNativeTurn === undefined) {
+            if (event.type === 'turn/end' && claimedNativeTurn !== undefined && event.data?.turn === claimedNativeTurn && ownNativeTurn === undefined) {
               nativeEnded = true;
-              // Remove returned claims after publication unwinds, before the driver can wake again.
-              queueMicrotask(() => {
-                removePendingPrompt();
-                nativeSettlement.resolve();
-              });
+              const r = event.data?.reason;
+              if (!turnError && r && (r.kind === 'blocked' || r.kind === 'error' || (r.kind === 'aborted' && !signal.aborted))) turnError = new Error(`DSH turn ${r.kind}: ${(r.error && r.error.message) || (r.reason && r.reason.kind) || r.kind}`);
+              queueMicrotask(() => { removePendingPrompt(); nativeSettlement.resolve(); });
             }
             if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
           }
@@ -1186,7 +1183,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
 
         const unsubError = ctx.on('agent/error', ({ agent: evAgent, turn, error } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
-          if (trackPrompt && (evAgent !== agent || nativeEnded || ownNativeTurn === undefined || turn !== ownNativeTurn)) return;
+          if (trackPrompt && (evAgent !== agent || nativeEnded || (ownNativeTurn ?? claimedNativeTurn) === undefined || turn !== (ownNativeTurn ?? claimedNativeTurn))) return;
           turnError = error instanceof Error ? error : new Error(String(error || 'DSH agent error'));
         });
 
