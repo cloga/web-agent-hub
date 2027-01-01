@@ -4,16 +4,19 @@ const { hasHostRestartBoundary } = require('../hostRestartRecovery');
 const { hasHumanBoundary } = require('../humanBoundaryGate');
 const { reportedTurnState } = require('../turnLiveness');
 const { findBoundMainNode, getMainReceipt } = require('../workOrderAppendLifecycle');
-const { isTerminalExecutionReceipt } = require('../workOrderDeliveryEvidence');
-const { activeExecutionStage, currentInconclusiveState, currentSlaRecovery, isClosedForSweep, INCONCLUSIVE_STATUSES } = require('./classify');
+const { isTerminalExecutionReceipt, matchesExecutionReceipt } = require('../workOrderDeliveryEvidence');
+const {
+  activeExecutionStage, currentInconclusiveState, currentSlaRecovery, isClosedForSweep, INCONCLUSIVE_STATUSES, parseTimeMs,
+} = require('./classify');
 
 const SILENT_EXECUTION_MS = 30 * 60_000;
 
 function missingAfterRestart(host, node, now) {
-  const restarted = Date.parse(host?.startedAt);
-  const observed = Date.parse(host?.lastSeenAt);
-  return node?.turnId && node.execSessionId && now - Date.parse(node.startedAt) >= SILENT_EXECUTION_MS
-    && restarted > Date.parse(node.startedAt) && restarted <= observed && observed <= now
+  const started = parseTimeMs(node?.startedAt);
+  const restarted = parseTimeMs(host?.startedAt);
+  const observed = parseTimeMs(host?.lastSeenAt);
+  return node?.turnId && node.execSessionId && now - started >= SILENT_EXECUTION_MS
+    && restarted > started && restarted <= observed && observed <= now
     && host.status !== 'offline' && host.online !== false
     && reportedTurnState(host, node.turnId, now, node.execSessionId) === 'absent';
 }
@@ -34,47 +37,58 @@ function silentRestartTarget(order, hostMap, now) {
   });
 }
 
-// Once a lost pre-restart turn is old enough for this check, do not fall through
-// to the shorter generic orphan timeout if fresh activity or a safety fence wins.
+// Only a replay owns settlement. Declining a silent alert must not veto ordinary
+// restart confirmation, wait expiry or three-heartbeat orphan recovery.
 async function reconcileSilentExecution(store, order, hostId, host, now, replay) {
   const node = order.nodes?.[hostId];
-  if (!missingAfterRestart(host, node, now)) return null;
-  if (!canRecover(order, node)) return order;
+  if (!missingAfterRestart(host, node, now) || isClosedForSweep(order) || node.status !== 'running') return null;
   const { turnId, execSessionId: sessionId } = node;
   const { roomId, workOrderId } = order;
   const [session, pending, receipt] = await Promise.all([
     store.getSession(sessionId), store.getPendingTurn(hostId, turnId), getMainReceipt(store, sessionId, turnId),
   ]);
-  const active = session?.queueActiveTurns?.[turnId];
   if (!session || session.archivedAt || session.hostId !== hostId || session.workOrderId !== workOrderId
-    || session.workOrderRoomId !== roomId || pending || receipt || session.superMasterActiveTurns?.[turnId]
-    || (active && (active.hostId !== hostId || active.cancelRequestedAt || active.parentTurnIds?.length))
-    || session.queueOutbox?.some((entry) => entry.turnId === turnId)) return order;
+    || session.workOrderRoomId !== roomId) return null;
 
-  const messages = await store.listMessages(sessionId, 100);
+  const messages = receipt ? [] : await store.listMessages(sessionId, 100);
   const [latest, heartbeat] = await Promise.all([store.getWorkOrder(roomId, workOrderId), store.getHost(hostId)]);
   const current = findBoundMainNode(latest, hostId, sessionId, turnId);
-  if (!canRecover(latest, current) || current.startedAt !== node.startedAt || heartbeat?.startedAt !== host.startedAt
-    || !missingAfterRestart(heartbeat, current, now)) return order;
-  let last = Math.max(Date.parse(current.startedAt), Date.parse(current.lastActivityAt || '') || 0,
-    Date.parse(active?.deliveredAt || '') || 0);
+  if (current?.status !== 'running' || current.startedAt !== node.startedAt || isClosedForSweep(latest)
+    || latest.status !== 'running' || activeExecutionStage(latest) !== 'main'
+    || heartbeat?.startedAt !== host.startedAt || !missingAfterRestart(heartbeat, current, now)) return null;
+
+  const settle = async (body, options) => {
+    const result = await replay({ params: { sessionId }, json: async () => body }, { authenticatedHost: { hostId }, store, ...options });
+    if (result.status >= 400) throw new Error(`Could not settle work order ${workOrderId}: ${result.status}`);
+    if (result.status === 204) return null;
+    return store.getWorkOrder(roomId, workOrderId);
+  };
+  const terminal = (message) => matchesExecutionReceipt(message, latest, sessionId, turnId) && isTerminalExecutionReceipt(message);
+  if (receipt && !terminal(receipt)) return null;
+  const stored = receipt || messages.findLast(terminal);
+  if (stored) return settle(stored, { persistedMessage: stored });
+
+  const active = session.queueActiveTurns?.[turnId];
+  if (!canRecover(latest, current) || pending || session.superMasterActiveTurns?.[turnId]
+    || (active && (active.hostId !== hostId || active.cancelRequestedAt || active.parentTurnIds?.length))
+    || session.queueOutbox?.some((entry) => entry.turnId === turnId)) return null;
+  let last = Math.max(parseTimeMs(current.startedAt), parseTimeMs(current.lastActivityAt) || 0,
+    parseTimeMs(active?.deliveredAt) || 0);
   for (const message of messages) {
     if (message.role === 'user' || (message.turnId && message.turnId !== turnId)) continue;
-    if (message.turnId === turnId && isTerminalExecutionReceipt(message)) return order;
-    last = Math.max(last, Date.parse(message.createdAt));
+    const at = parseTimeMs(message.createdAt);
+    if (Number.isFinite(at)) last = Math.max(last, at);
   }
   const silentDurationMs = now - last;
-  if (!(silentDurationMs >= SILENT_EXECUTION_MS)) return order;
-  const result = await replay({ params: { sessionId }, json: async () => ({
+  if (silentDurationMs < SILENT_EXECUTION_MS) return null;
+  return settle({
     turnId, role: 'system', status: 'failed', failurePhase: 'orphan', zeroSideEffect: false,
     interruption: { reason: 'worker_restart', interruptedTurnId: turnId, hadToolExecution: null, recoverable: false },
     content: '宿主机重启后执行回合长期无进展，已转入有界恢复。',
-  }) }, {
-    authenticatedHost: { hostId }, orphanedAt: now, store,
+  }, {
+    orphanedAt: now,
     silentStall: { silentDurationMs, hostDraining: Boolean(heartbeat.drainingSessionIds?.includes(sessionId)) },
   });
-  if (result.status >= 400) throw new Error(`Could not settle silent work order ${workOrderId}: ${result.status}`);
-  return store.getWorkOrder(roomId, workOrderId);
 }
 
 module.exports = { reconcileSilentExecution, silentRestartTarget };

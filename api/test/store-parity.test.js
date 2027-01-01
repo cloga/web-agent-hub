@@ -2742,6 +2742,72 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.equal(message?.interruption?.reason, 'worker_restart');
   });
 
+  test(`store parity [${name}]: declining a silent alert leaves confirmed restart settlement intact`, async (t) => {
+    const now = Date.now();
+    const at = (minutes) => new Date(now - minutes * 60_000).toISOString();
+    for (const scenario of ['approved', 'handback', 'SLA', 'pre-crash progress', 'expired wait', 'active wait']) {
+      await t.test(scenario, async () => {
+        const store = create();
+        await startEvidenceOrder(store);
+        const wait = scenario.endsWith('wait') ? { deadlineAt: at(scenario === 'active wait' ? -5 : 1) } : null;
+        const { workOrder } = await store.mutateWorkOrder('room', 'evidence', (order) => ({ patch: {
+          ...(scenario === 'approved' ? { humanApprovedAt: at(55) } : {}),
+          ...(scenario === 'handback' ? { pendingHumanApproval: true } : {}),
+          nodes: { worker: { ...order.nodes.worker, startedAt: at(60), backgroundWait: wait } },
+        } }));
+        if (scenario === 'SLA') {
+          const generationKey = require('../src/lib/dueWorkOrderSweep').workOrderGeneration(workOrder).key;
+          await store.mutateWorkOrder('room', 'evidence', () => ({ patch: { slaRecovery: { generationKey, status: 'bounded_handoff' } } }));
+        }
+        if (scenario === 'pre-crash progress') await store.appendMessage('execution', {
+          role: 'system', turnId: 'original', content: 'Progress before crash', createdAt: at(2),
+        });
+        await store.updateSession('execution', { queueActiveTurns: { original: { hostId: 'worker', createdAt: at(60) } } });
+        const host = await store.upsertHost({ hostId: 'worker', startedAt: at(1), activeSessionIds: [], activeTurnIds: [] });
+        await sessionQueue.recoverHostQueues(store, 'worker', {
+          idle: true, hostStartedAt: host.startedAt, heartbeatSeenAt: host.lastSeenAt, activeSessionIds: [], activeTurnIds: [],
+        });
+        const node = (await store.getWorkOrder('room', 'evidence')).nodes.worker;
+        assert.equal(node.status, scenario === 'active wait' ? 'running' : wait ? 'timed_out' : 'failed');
+        assert.equal(Boolean((await store.getSession('execution')).queueActiveTurns.original), scenario === 'active wait');
+        assert.equal((await store.listAnomalies()).some((row) => row.category === 'silent_work_order_stalled'), false);
+      });
+    }
+  });
+
+  test(`store parity [${name}]: missing old turns replay durable results or use ordinary orphan evidence`, async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    for (const scenario of ['canonical', 'legacy', 'ordinary orphan']) {
+      await t.test(scenario, async () => {
+        const store = create();
+        await startEvidenceOrder(store);
+        const startedAt = new Date(now - 60 * 60_000).toISOString();
+        const restarted = new Date(now - 5 * 60_000).toISOString();
+        const { workOrder } = await store.mutateWorkOrder('room', 'evidence', (order) => ({ patch: {
+          ...(scenario !== 'canonical' ? { humanApprovedAt: startedAt } : {}),
+          nodes: { worker: { ...order.nodes.worker, startedAt } },
+        } }));
+        const completed = scenario !== 'ordinary orphan';
+        if (completed) await store.appendMessage('execution', {
+          ...(scenario === 'canonical' ? { messageId: executionReceiptId('original', false) } : {}),
+          role: 'assistant', turnId: 'original', status: 'completed', content: 'Existing result',
+        }, { insertOnly: true });
+        for (let i = 0; i < 3; i++) {
+          now += 1000;
+          await store.upsertHost({ hostId: 'worker', startedAt: restarted, activeSessionIds: [], activeTurnIds: [] });
+        }
+        const next = await reconcileWorkOrderLiveness(store, 'room', workOrder, now, {
+          hostMap: new Map([['worker', await store.getHost('worker')]]),
+        });
+        assert.equal(next.nodes.worker.status, completed ? 'completed' : 'failed');
+        if (completed) assert.equal(next.nodes.worker.resultPreview, 'Existing result');
+        else assert.equal(next.nodes.worker.failureReason, 'orphan_running_turn_lost');
+        assert.equal((await store.listMessages('execution')).length, 1);
+      });
+    }
+  });
+
   test(`store parity [${name}]: running orphan requires three consecutive heartbeats and 180 seconds`, async (t) => {
     const store = create();
     const started = Date.parse('2026-12-17T08:00:00Z');

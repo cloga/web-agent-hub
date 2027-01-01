@@ -841,7 +841,7 @@ async function hostRestartPathB(t, adapterType, { withFollowup = false } = {}) {
   };
 }
 
-for (const scenario of ['locked', 'released', 'concurrent heartbeat']) {
+for (const scenario of ['locked', 'released', 'concurrent heartbeat', 'malformed activity']) {
   test(`silent work order after upgrade: sweep alerts and recovers only once (${scenario})`, async (t) => {
     const draining = scenario !== 'released';
     const { store, workOrder, execution, pendingWrites } = await fixture(t);
@@ -870,6 +870,15 @@ for (const scenario of ['locked', 'released', 'concurrent heartbeat']) {
       activeTurnsCount: 1, activeTurnIds: ['other'], activeSessionIds: draining ? ['peer', execSessionId] : ['peer'],
       draining: false, drainingSessionIds: draining ? [execSessionId] : [], turnInventoryComplete: !draining });
     const sweep = () => sessions.reconcileAllExpiredRoomBatches(store, Date.now());
+    if (scenario === 'malformed activity') {
+      const list = store.listMessages.bind(store);
+      t.mock.method(store, 'listMessages', async (id, limit) => {
+        const rows = await list(id, limit);
+        if (id !== execSessionId) return rows;
+        return [...rows, { role: 'system', turnId, createdAt: 'invalid' }, { role: 'assistant', turnId },
+          { role: 'system', turnId, createdAt: new Date(now - 40 * 60_000).toISOString() }];
+      });
+    }
     if (!draining) {
       const patch = (fields) => store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: fields }));
       await patch({ pendingHumanApproval: true });
@@ -900,7 +909,8 @@ for (const scenario of ['locked', 'released', 'concurrent heartbeat']) {
     assert.equal(alert.memberId, 'owner');
     assert.equal(JSON.parse(alert.sample).hostDraining, draining);
     const { silentDurationMs } = JSON.parse(alert.sample);
-    if (draining) assert.ok(silentDurationMs >= 187 * 60_000);
+    if (scenario === 'malformed activity') assert.ok(silentDurationMs >= 40 * 60_000 && silentDurationMs < 41 * 60_000);
+    else if (draining) assert.ok(silentDurationMs >= 187 * 60_000);
     else assert.ok(silentDurationMs >= 30 * 60_000 && silentDurationMs <= 31 * 60_000);
     assert.ok(!JSON.stringify(alert).includes(PRIVATE_HISTORY));
     const recovered = await store.getWorkOrder(roomId, workOrderId);
