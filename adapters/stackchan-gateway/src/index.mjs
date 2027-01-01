@@ -150,6 +150,11 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     externalHost,
     externalPort,
     rollingStandby,
+    androidPhone: {
+      adbBin: String(env.STACKCHAN_ANDROID_ADB_BIN || 'adb').trim(),
+      serial: String(env.STACKCHAN_ANDROID_SERIAL || '').trim(),
+      allowedApps: String(env.STACKCHAN_ANDROID_ALLOWED_APPS || '').split(',').map(pkg => pkg.trim()).filter(Boolean),
+    },
     deviceToken: env.STACKCHAN_DEVICE_TOKEN || '',
     controlToken: env.STACKCHAN_CONTROL_TOKEN || '',
     otaToken: env.STACKCHAN_OTA_TOKEN || '',
@@ -325,6 +330,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   const version = readPackageVersion();
   const rollingStatus = createRollingStatusController(config.updateStatus, config.relayLifecycle);
   const gateway = createStackChanGateway({
+    androidPhone: config.androidPhone,
     host: config.host,
     port: config.port,
     externalPort: config.externalPort,

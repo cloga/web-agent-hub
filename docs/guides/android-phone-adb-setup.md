@@ -1,6 +1,6 @@
 # Android phone: local wireless ADB setup
 
-This is a standalone Node module, not a gateway route, remote tool or background service.
+The StackChan gateway connects its local controller to four owner-only Hub tools.
 Use only a phone you own or are authorized to control, on a trusted private LAN.
 ADB pairing gives the workstation **more access than this module permits**. Protect the
 workstation and do not forward debugging ports, share pairing codes or publish device output.
@@ -49,6 +49,25 @@ node --input-type=module -e "import {createAndroidPhoneAdb} from './adapters/sta
 transport and app scope are usable, **not** that the screen is unlocked or a write is safe.
 `PHONE_ERRORS` exports the stable failure codes. Construct a new controller after changing configuration.
 
+## Using the Hub tools
+
+Set the three variables above in the gateway environment. The binary defaults to `adb`;
+without an app allowlist **all writes are disabled**. Pairing and unlocking remain manual.
+In an owner desktop chat or authorized writable Chief turn on Copilot or DSH:
+
+1. `phone_status` checks readiness. Diagnostics retain only the last availability and
+   device/app counts. Prefer the configured target; never paste device identifiers in chat.
+2. `phone_snapshot` returns a compact `@eN` tree (`maxElements` 10–120). Use
+   `phone_action` with a fresh reference and check the returned `diff` before another read.
+   The Hub accepts directional swipes only and limits `type_text` to 200 safe ASCII characters.
+3. Only if the screen remains unclear, use `phone_screenshot`. It uses the private
+   session attachment channel (PNG up to 2 MiB), with no separate cloud vision fallback.
+   A screenshot can contain personal information. Never publish it or enter secrets.
+
+Readonly and StackChan voice turns do not receive these tools. Voice requests must use
+`handoff_to_chief(scope="action")` and wait for a human decision. A guard failure is
+not an invitation to use coordinates, another app or another method. Stop and ask the owner.
+
 ## Local action contract
 
 - `snapshot()` reads the unlocked foreground hierarchy, returns `tree`, `truncated` and
@@ -65,8 +84,8 @@ transport and app scope are usable, **not** that the screen is unlocked or a wri
   Use 1–256 ASCII letters, digits, spaces or `._@-`, with no leading hyphen. Never
   supply secrets: errors omit input, but local processes may see command arguments.
 - `captureScreenshot()` returns an in-memory PNG `buffer` on demand only, at most 8 MiB.
-  All operations except status accept an explicit local `serial`. Treat snapshots, diffs
-  and images as private; do not log, upload or attach them to issues.
+  All operations accept an explicit local `serial`. Treat snapshots, diffs
+  and images as private; do not log, redistribute or attach them to issues.
 
 ## Hard stops and recovery
 

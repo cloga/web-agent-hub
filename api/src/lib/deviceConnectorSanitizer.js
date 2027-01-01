@@ -1,7 +1,9 @@
 'use strict';
 const { screenPayload, screenResult } = require('./deviceScreenImage');
+const { PHONE_COMMANDS, phonePayload, phoneDiagnostics, phoneResult } = require('./devicePhoneSanitizer');
 
 const CONNECTOR_COMMAND_ACTIONS = new Set([
+  ...PHONE_COMMANDS,
   'smart_home_status',
   'smart_home_list',
   'weather_get',
@@ -186,12 +188,14 @@ function sanitizeYtdlpDiagnostics(raw) {
 
 function sanitizeConnectorDiagnostics(raw) {
   if (!isPlainObject(raw)) return {};
+  const phone = phoneDiagnostics(raw.phone);
   const smartHome = sanitizeSmartHomeDiagnostics(raw.smartHome);
   const netease = sanitizeNeteaseDiagnostics(raw.netease);
   const bilibili = sanitizeBilibiliDiagnostics(raw.bilibili);
   const musicAssistant = sanitizeMusicAssistantDiagnostics(raw.musicAssistant);
   const ytdlp = sanitizeYtdlpDiagnostics(raw.ytdlp);
   return {
+    ...(phone ? { phone } : {}),
     ...(smartHome ? { smartHome } : {}),
     ...(netease ? { netease } : {}),
     ...(bilibili ? { bilibili } : {}),
@@ -214,6 +218,7 @@ function sanitizePrimitiveMap(raw, maxKeys = 8) {
 }
 
 function sanitizeConnectorCommandPayload(action, out, rawPayload) {
+  if (PHONE_COMMANDS.includes(action)) return phonePayload(action, rawPayload);
   const src = isPlainObject(rawPayload) ? rawPayload : {};
   if (action === 'device_show_image') return screenPayload(src);
   if (action === 'weather_get') {
@@ -527,6 +532,7 @@ function sanitizeTvMusicFields(raw) {
 
 function sanitizeConnectorResultFields(action, inner) {
   if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !isPlainObject(inner)) return {};
+  if (PHONE_COMMANDS.includes(action)) return phoneResult(action, inner);
   if (action === 'device_show_image') return screenResult(inner);
   let out = {};
   if (action === 'smart_home_status') {

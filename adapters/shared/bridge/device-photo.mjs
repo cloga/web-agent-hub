@@ -37,7 +37,7 @@ export async function presentDeviceImages(bridge, commandResult, {
 }) {
   const { deviceId, commandId } = commandResult;
   const attachments = collectToolPhotoAttachments([], commandResult.attachments, memberId)
-    .filter(({ attachmentId }) => name !== 'tv_capture_screen' || attachmentId.startsWith('tv_'))
+    .filter(({ attachmentId }) => !['tv_capture_screen', 'phone_screenshot'].includes(name) || attachmentId.startsWith('tv_'))
     .slice(0, maxFrames);
   if (commandResult.frameCount === 0 || !attachments.length) {
     return { ok: false, deviceId, commandId, frameCount: 0,

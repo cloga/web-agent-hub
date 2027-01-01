@@ -17,6 +17,7 @@ const {
 const { coordinatorContextSwitchReason } = require('./coordinatorContext');
 const { sanitizeTurnOptions } = require('./cloudAgentSanitizers');
 const { resolveInteractiveTurnPolicy } = require('./interactiveTurnPolicy');
+const { canUsePhoneTools } = require('./devicePhoneAccess');
 const { resolveSessionModelPreference, resolveDirectChatReasoning, resolveSessionContextTier } = require('./chatPreferences');
 const { buildPromptWithPageContext } = require('./pageContext');
 const { canMemberAccessSession } = require('./auth');
@@ -204,6 +205,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
     const superMasterRestrictedEdit = usesRunnerLedger
       && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
     const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
+    const phoneToolsEnabled = !options.internalCallback && await canUsePhoneTools(store, session, member, effectiveExecutionMode, userMessage);
     const phase = isInteractiveSuperMasterSession(session) ? selectPhaseHandover(session, turnId) : null;
     const handoverPhase = phase?.base || phase?.brief ? phase : undefined;
     const handover = isSuperMasterTurn
@@ -233,7 +235,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         autoApprove: effectiveExecutionMode === 'autopilot',
         dshSessionId: session.dshSessionId || undefined,
         workspacePath: session.workspacePath || undefined,
-        member: memberPayload,
+        member: phoneToolsEnabled ? { ...memberPayload, phoneToolsEnabled } : memberPayload,
         ...(isInteractiveSuperMasterSession(session) || isProjectCoordinator(session) ? { hubMemoryContext: true } : {}),
         ...(!isSuperMasterTurn && session.kind !== 'room' && !session.workOrderId && !session.targetWorkOrderId
           && !session.hidden && (!session.sessionRole || isProjectCoordinator(session)) && isInteractiveHumanSession(session)

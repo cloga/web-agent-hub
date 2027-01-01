@@ -1,6 +1,7 @@
 import { buildCloudCostTool } from './cloud-cost.mjs';
 import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
 import { buildScreenImageTool } from './device-screen-image.mjs';
+import { buildPhoneTools } from './phone-tools.mjs';
 
 const TV_REMOTE_ACTIONS = Object.freeze([
   'home', 'back', 'menu', 'settings', 'up', 'down', 'left', 'right', 'ok', 'volume_up', 'volume_down',
@@ -82,6 +83,7 @@ async function dispatchDeviceCommand(bridge, { sessionId, deviceId = '', action,
       ok: false,
       deviceId: resolved.deviceId,
       httpStatus: res?.httpStatus || 500,
+      ...(res?.data?.code ? { code: res.data.code } : {}),
       error: res?.error || res?.data?.error || `Device command ${action} failed.`,
     };
   }
@@ -156,6 +158,7 @@ async function waitForDeviceCommandResult(bridge, {
     if (res?.ok && res.data?.ok === true && res.data.status === 'completed') {
       return { ok: true, status: 'completed', result: res.data.result || {} };
     }
+    if (res?.httpStatus === 403) return { ok: false, status: 'forbidden', code: res.data?.code, error: res.data?.error || 'Forbidden' };
     await sleepWithAbort(pollIntervalMs, signal);
   }
   return { ok: false, status: 'timeout', error: 'Timed out waiting for device camera capture result.' };
@@ -163,6 +166,7 @@ async function waitForDeviceCommandResult(bridge, {
 
 export function buildDeviceSensoryTools(bridge, {
   sessionId,
+  member, executionMode, phaseProfile,
   turnId = '',
   memberId = '',
   workspaceDir = '',
@@ -449,7 +453,7 @@ export function buildDeviceSensoryTools(bridge, {
         return dispatchDeviceCommand(bridge, { sessionId: sid, deviceId, action: 'unbind_werewolf', payload: {} });
       },
     },
-    ...buildGlobalConnectorTools(bridge, { sessionId: sid, turnId, memberId, workspaceDir, onToolAttachments, signal, onTool }),
+    ...buildGlobalConnectorTools(bridge, { sessionId: sid, turnId, memberId, member, executionMode, phaseProfile, workspaceDir, onToolAttachments, signal, onTool }),
   ];
 }
 
@@ -484,7 +488,7 @@ async function dispatchAndWaitConnectorCommand(bridge, {
     return { ok: false, code: 'DEVICE_NOT_ACCESSIBLE', deviceId: resolved.deviceId, error: '目标设备不存在或当前会话无权访问。' };
   }
   const supported = target.supportedCommands;
-  if ((action === 'device_show_image' || (Array.isArray(supported) && supported.length > 0))
+  if ((action === 'device_show_image' || action.startsWith('phone_') || (Array.isArray(supported) && supported.length > 0))
     && !(Array.isArray(supported) && supported.includes(action))) {
     const gatewayVersion = target.connectorGatewayVersion || target.version;
     return {
@@ -512,6 +516,7 @@ async function dispatchAndWaitConnectorCommand(bridge, {
       deviceId: dispatched.deviceId,
       commandId: dispatched.commandId,
       status: waited.status,
+      ...(waited.code ? { code: waited.code } : {}),
       error: waited.status === 'timeout' ? timeoutError : waited.error || timeoutError,
     };
   }
@@ -529,6 +534,7 @@ async function dispatchAndWaitConnectorCommand(bridge, {
 
 export function buildGlobalConnectorTools(bridge, {
   sessionId,
+  member, executionMode, phaseProfile,
   turnId = '',
   memberId = '',
   workspaceDir = '',
@@ -541,8 +547,8 @@ export function buildGlobalConnectorTools(bridge, {
   const sid = String(sessionId || '').trim();
   if (!sid) return [];
   const notify = (text) => { if (typeof onTool === 'function') onTool(text); };
-  const runTvCommand = (action, deviceId, payload) => dispatchAndWaitConnectorCommand(bridge, {
-    sessionId: sid, deviceId, action, payload, signal,
+  const runConnector = (action, deviceId, payload, timeoutError) => dispatchAndWaitConnectorCommand(bridge, {
+    sessionId: sid, deviceId, action, payload, signal, timeoutError,
     timeoutMs: Math.max(45_000, commandWaitTimeoutMs), pollIntervalMs: commandPollIntervalMs,
   });
   const tvTargetProperties = {
@@ -552,11 +558,9 @@ export function buildGlobalConnectorTools(bridge, {
 
   return [
     buildCloudCostTool(bridge, { sessionId: sid, onTool }),
-    buildScreenImageTool((deviceId, payload) => dispatchAndWaitConnectorCommand(bridge, {
-      sessionId: sid, deviceId, action: 'device_show_image', payload, signal,
-      timeoutMs: Math.max(45_000, commandWaitTimeoutMs), pollIntervalMs: commandPollIntervalMs,
-      timeoutError: '等待设备显示图片回执超时。',
-    })),
+    buildScreenImageTool((deviceId, payload) => runConnector('device_show_image', deviceId, payload, '等待设备显示图片回执超时。')),
+    ...buildPhoneTools(bridge, { sessionId: sid, turnId, memberId, member, executionMode, phaseProfile,
+      workspaceDir, signal, onToolAttachments, dispatch: runConnector }),
     {
       name: 'weather_get',
       description: 'Read current weather and 1..5 daily forecasts. Omit city for home weather (local Home Assistant first); specify a city for Open-Meteo. Returns Celsius, km/h and city-level location only, never precise home coordinates.',
@@ -592,7 +596,7 @@ export function buildGlobalConnectorTools(bridge, {
           return { ok: false, code: 'INVALID_TV_CAPTURE', error: 'Invalid TV capture parameters.' };
         }
         notify('读取 Home Assistant 的电视缓存画面…');
-        const result = await runTvCommand('tv_capture_screen', deviceId, { ...(adbEntityId !== undefined ? { adbEntityId } : {}) });
+        const result = await runConnector('tv_capture_screen', deviceId, { ...(adbEntityId !== undefined ? { adbEntityId } : {}) });
         if (!result.ok || !result.commandId) return result;
         if (result.sessionId !== sid) {
           return { ok: false, code: 'TV_CAPTURE_SESSION_MISMATCH', error: 'TV image was not returned for this session.' };
@@ -619,7 +623,7 @@ export function buildGlobalConnectorTools(bridge, {
           return { ok: false, code: 'INVALID_TV_REPEAT', error: 'Repeat requires an integer from 1 to 5 and a repeatable TV key.' };
         }
         notify('发送电视遥控按键…');
-        return runTvCommand('tv_remote_control', deviceId, { action, repeat, ...(adbEntityId !== undefined ? { adbEntityId } : {}) });
+        return runConnector('tv_remote_control', deviceId, { action, repeat, ...(adbEntityId !== undefined ? { adbEntityId } : {}) });
       },
     },
     {

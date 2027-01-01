@@ -233,7 +233,7 @@ export function createAndroidPhoneAdb({
     });
   }
 
-  async function getStatus() {
+  async function getStatus({ serial: target = serial } = {}) {
     const allowedAppCount = scope.ok ? [...scope.allowedApps].filter(pkg => inspectPackage(pkg).ok).length : 0;
     let devices;
     try {
@@ -242,12 +242,12 @@ export function createAndroidPhoneAdb({
       if (!(error instanceof PhoneError)) throw error;
       return { ...error.result, ready: false, adbAvailable: false, devices: [], allowedAppCount };
     }
-    const connected = devices.some(device => device.id === serial);
+    const connected = devices.some(device => device.id === target);
     const code = !scope.ok ? scope.code : !allowedAppCount ? E.ALLOWLIST_REQUIRED :
-      !validateAndroidTarget(serial).ok ? E.INVALID_TARGET : !connected ? E.OFFLINE : undefined;
+      !validateAndroidTarget(target).ok ? E.INVALID_TARGET : !connected ? E.OFFLINE : undefined;
     return {
       ok: true, ready: !code, code, adbAvailable: true, allowedAppCount,
-      devices: devices.map(({ id, transport }) => ({ transport, selected: id === serial })),
+      devices: devices.map(({ id, transport }) => ({ transport, selected: id === target })),
     };
   }
 

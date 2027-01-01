@@ -9,6 +9,10 @@ test('gateway advertises all connector RPCs and the two sensory tool aliases', a
   const advertised = connectorCommands.SUPPORTED_CONNECTOR_COMMANDS;
   assert.ok(Array.isArray(advertised));
   const connectorMethods = {
+    phone_status: 'phoneStatus',
+    phone_snapshot: 'phoneSnapshot',
+    phone_screenshot: 'phoneScreenshot',
+    phone_action: 'phoneAction',
     smart_home_status: 'smartHomeStatus',
     smart_home_list: 'smartHomeList',
     weather_get: 'weatherGet',

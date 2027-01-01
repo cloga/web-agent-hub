@@ -1,5 +1,7 @@
 'use strict';
 
+const { PHONE_COMMANDS } = require('./devicePhoneSanitizer');
+
 const CORE_DEVICE_COMMANDS = Object.freeze([
   'bind_session',
   'bind_compute',
@@ -9,6 +11,7 @@ const CORE_DEVICE_COMMANDS = Object.freeze([
 ]);
 
 const CONNECTOR_DEVICE_COMMANDS = Object.freeze([
+  ...PHONE_COMMANDS,
   'smart_home_status',
   'smart_home_list',
   'weather_get',

@@ -1,6 +1,11 @@
 import { MAX_HA_ENTITY_ID_LEN } from './homeAssistant.mjs';
+import { phoneDiagnostics, projectPhoneResult } from './androidPhoneConnector.mjs';
 
 const connectorHandlers = new Map([
+  ['phone_status', { method: 'phoneStatus', withPayload: true }],
+  ['phone_snapshot', { method: 'phoneSnapshot', withPayload: true }],
+  ['phone_screenshot', { method: 'phoneScreenshot', withPayload: true }],
+  ['phone_action', { method: 'phoneAction', withPayload: true }],
   ['smart_home_status', { method: 'smartHomeStatus', wrapStatus: true }],
   ['smart_home_list', { method: 'smartHomeList', withPayload: true }],
   ['weather_get', { method: 'weatherGet', withPayload: true }],
@@ -118,12 +123,14 @@ function sanitizeYtdlpSummary(raw) {
 }
 
 export function buildConnectorDiagnosticsSnapshot(status) {
+  const phone = phoneDiagnostics(status?.phone);
   const smartHome = sanitizeSmartHomeSummary(status?.smartHome);
   const netease = sanitizeNeteaseAuthSummary(status?.music?.netease);
   const bilibili = sanitizeBilibiliAuthSummary(status?.bilibili);
   const musicAssistant = sanitizeMusicAssistantSummary(status?.musicAssistant);
   const ytdlp = sanitizeYtdlpSummary(status?.ytdlp || status?.music?.ytdlp);
   return {
+    ...(phone ? { phone } : {}),
     ...(smartHome ? { smartHome } : {}),
     ...(netease ? { netease } : {}),
     ...(bilibili ? { bilibili } : {}),
@@ -142,6 +149,7 @@ export async function executeConnectorCommand(type, payload, gateway) {
 }
 
 export function projectConnectorCommandResult(action, result) {
+  if (CONNECTOR_COMMAND_ACTIONS.has(action) && action.startsWith('phone_')) return projectPhoneResult(action, result);
   if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !result || typeof result !== 'object') return {};
   if (action === 'device_show_image') {
     if (result.ok !== true) return { code: /^(IMAGE_[A-Z_]{1,48}|FIRMWARE_SCREEN_IMAGE_UNSUPPORTED)$/.test(result.code) ? result.code : 'IMAGE_DEVICE_FAILED' };
