@@ -16,13 +16,15 @@ async function until(predicate, label) {
   assert.fail(label);
 }
 
-async function dialog(t) {
+async function dialog(t, { rollover = false } = {}) {
   const traces = [], prompts = [], stops = [], messages = [], sessions = [];
+  const rollovers = [];
   const tail = Promise.withResolvers();
   const listenMode = createListenModeController();
   const audioFrontend = createAudioFrontend({ denoiseEnabled: false, sileroVadEnabled: false, highpassHz: 0 });
   const gateway = createStackChanGateway({
     host: '127.0.0.1', port: 0, defaultSessionId: 'test', captureCameraOnListen: false, lanPresenceProbe: false,
+    sessionAliases: { stackchan: 'test' },
     thinkingCue: false, toolCue: false, downlinkPacing: false, voicePromptHint: false, logger: {},
     audioFrontend, listenMode, turnTrace: { record: (entry) => traces.push(entry) },
     vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, completeSilenceMs: 180 },
@@ -44,7 +46,8 @@ async function dialog(t) {
     },
     hubClient: {
       sendTurn(_sid, { prompt }) { prompts.push(prompt); return { turnId: `t${prompts.length}` }; },
-      waitForTurnReply: async (_sid, id) => ({ status: 'completed', content: id === 't1'
+      rolloverSession: async (sid) => { rollovers.push(sid); return { ok: true, sessionId: 'next' }; },
+      waitForTurnReply: async (_sid, id) => ({ status: 'completed', rolloverRecommendation: { recommended: rollover }, content: id === 't1'
         ? 'Synthetic segment ALPHA。Synthetic segment BETA。' : '[SILENT]' }),
       stopTurn: async (_sid, options) => stops.push(options),
     },
@@ -70,7 +73,7 @@ async function dialog(t) {
     session.result = { ok: true, text, metrics };
     return session;
   }
-  return { traces, prompts, stops, messages, send, release, onset, end: () => frames(0),
+  return { traces, prompts, stops, messages, send, release, onset, rollovers, end: () => frames(0),
     mode: () => listenMode.getState(id).mode, interrupted: () => messages.some((m) => m.interrupt) };
 }
 
@@ -95,6 +98,21 @@ test('ambient speech and residual commands never stop a dialog or open the activ
     && f.messages.some((m) => m.state === 'sentence_start' && m.text.includes('BETA')), 'uninterrupted reply');
   assert.deepEqual(f.prompts, ['PRIMARY_REQUEST']);
   assert.deepEqual(f.stops, []);
+});
+
+test('silent interruptions cannot roll the session out from under a queued answer', async (t) => {
+  const f = await dialog(t, { rollover: true });
+  f.send({ type: 'listen', state: 'start', mode: 'manual' });
+  await until(f.interrupted, 'manual interruption');
+  for (let i = 1; i <= 2; i++) {
+    f.send({ type: 'listen', state: 'stop', text: `SYNTHETIC_BACKGROUND_${i}` });
+    await until(() => f.traces.filter((r) => r.decision === 'silent').length === i, 'silent turn');
+    assert.deepEqual(f.rollovers, []);
+  }
+  f.release();
+  await until(() => f.traces.some((r) => r.decisionReason === 'pending_remainder'), 'original delivered');
+  assert.equal(f.prompts.length, 3);
+  assert.equal(f.messages.filter((m) => m.state === 'sentence_start' && m.text.includes('ALPHA')).length, 1);
 });
 
 test('an ASR result after natural completion is handed off once without an interrupt', async (t) => {

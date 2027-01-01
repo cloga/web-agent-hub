@@ -309,6 +309,7 @@ export function createPendingTurnRecovery(options = {}) {
   }
 
   return { enabled, savePending, resolveIncomingAgainstPending, onHello, onDisconnect, beginIncoming, finishIncoming, close,
+    isQueued: (slot) => Boolean(slot && slots.get(slot.entry.deviceId) === slot),
     onAbort(device) {
       const slot = slots.get(device.id);
       if (slot) retire(slot, 'discarded', 'pending_superseded_command');

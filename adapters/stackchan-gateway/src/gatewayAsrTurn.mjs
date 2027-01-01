@@ -315,6 +315,8 @@ export function createGatewayAsrTurnHandler({
       pendingRecovery: pendingRecovery || recovery?.finishIncoming(device, pending, decision),
       turnId: currentTurnId, sessionId: currentTurnSessionId, decision, decisionReason, agent, abortReason: abortController.signal.reason,
     });
+    const logAbort = ({ dispatched, reply, spoken, toolCalls } = agentTrace) =>
+      logTrace('aborted', abortController.signal.reason?.code, currentTurnId ? { dispatched, reply, spoken, toolCalls } : undefined);
     let toolStarted = false;
     let cueHandle = null;
     let thinkingProgress = null;
@@ -633,8 +635,7 @@ export function createGatewayAsrTurnHandler({
           replyText: agentTrace.reply, replyReady: agentTrace.replyReady === true }) ?? pendingRecovery;
         if (!pendingRecovery || (currentTurnSessionId && !currentTurnId && !attempt)) return;
         currentTurnSessionId ||= gatedSessionId;
-        const { dispatched, reply, spoken, toolCalls } = agentTrace;
-        logTrace('aborted', reason?.code, currentTurnId ? { dispatched, reply, spoken, toolCalls } : undefined);
+        logAbort();
       };
       if (recovery?.enabled) abortController.signal.addEventListener('abort', capturePending, { once: true });
       if (attempt?.pending.remainingReplyText && attempt.action !== 'merge') {
@@ -744,7 +745,8 @@ export function createGatewayAsrTurnHandler({
         logTrace('silent', detailedReason, { dispatched: true, reply: reply?.content || '', spoken: '', toolCalls: turnMetrics?.toolCalls ?? 0 });
         recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);
         applySilentVisualCue('agent_silent', { isPassive: enterPassive, reason: baseSilentReason, silentReason });
-        await runAutoRollover(); return;
+        if (!recovery?.isQueued?.(pending)) await runAutoRollover();
+        return;
       }
       const replyReason = ignored ? 'passive_directive_ignored' : enterPassive ? 'passive_ack' : 'ok';
       logTrace(completed ? 'replied' : 'agent_incomplete', completed ? replyReason : (reply?.status || 'incomplete'), { dispatched: true, reply: reply?.content || '', spoken: spokenText || reply?.content || '', toolCalls: turnMetrics?.toolCalls ?? 0 });
@@ -774,11 +776,7 @@ export function createGatewayAsrTurnHandler({
         logTrace('turn_error', 'turn_error');
       }
     } finally {
-      if (asrTurnSummary || (capture && effectiveAsrSession) || abortController.signal.aborted) {
-        const { dispatched, reply, spoken, toolCalls } = agentTrace;
-        logTrace('aborted', '', currentTurnId && abortController.signal.reason?.code === 'voice_barge_in'
-          ? { dispatched, reply, spoken, toolCalls } : undefined);
-      }
+      if (asrTurnSummary || (capture && effectiveAsrSession) || abortController.signal.aborted) logAbort();
       await stopActiveCue();
       disarmOwnWatch();
       if (device.activeTurnAbort === abortController) {
