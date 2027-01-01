@@ -186,7 +186,7 @@ idle stall checks. Both adapters share `adapters/shared/runawayGuard.mjs` inside
   lease/budget renewals, checkpoints) whenever any tool or subagent activity
   occurred—even on healthy turns with zero warnings—and attaches
   `turnTelemetry.subagentToolBreakdown` aggregated from subagent `step` /
-  `tool_finish` events. Both `copilot-worker` and `dsh-plugin` (>= 0.2.148)
+  `tool_finish` events. Both `copilot-worker` and DSH plugin (`>= 0.2.148`)
   populate root and subagent `stepStats` plus `subagentToolBreakdown`.
 - **Repeated Critic subagent rounds in one turn**: warn above `3` (`2+1`,
   `HUB_CRITIC_ROUND_WARN=3`); hard cap defaults to `0` (`HUB_CRITIC_ROUND_CAP`)
@@ -505,7 +505,7 @@ profile allowlist. A merged commit is not proof that a live host has upgraded.
   `（第 N 步）` immediately after the subagent label (and `（共 N 步）` on
   completion/failure) so step counts survive the 160-character wire summary limit
   without inflating root `ToolTrace` step counts.
-- **DSH Desktop (`adapters/dsh-plugin/src/subagentProgress.mjs`, >= 0.2.148)**:
+- **DSH Desktop (DSH plugin `>= 0.2.148`)**:
   Subscribes to unscoped Cordis `subagent/start`, `subagent/end`, parent
   `subagent/catalog`, child `subagent/descriptor`, descendant `origin: 'subagent'`
   `session/event` (`tool/call` / `tool/result`), and throttled child
