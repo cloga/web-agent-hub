@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const ISSUE_PATROL_CATEGORY = 'delivery_ledger_omission';
 const CATEGORIES = [
   'api_5xx', 'work_order_failure', 'ask_agents_error', 'host_upgrade_issue', 'game_fallback', 'silent_degradation',
-  'cadence_failure', 'runaway_turn', ISSUE_PATROL_CATEGORY,
+  'cadence_failure', 'runaway_turn', 'silent_work_order_stalled', ISSUE_PATROL_CATEGORY,
 ];
 const TTL_MS = 7 * 86400000;
 const MAX_RECORDS = 500;

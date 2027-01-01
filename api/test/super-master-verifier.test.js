@@ -841,6 +841,77 @@ async function hostRestartPathB(t, adapterType, { withFollowup = false } = {}) {
   };
 }
 
+for (const scenario of ['locked', 'released', 'concurrent heartbeat']) {
+  test(`silent work order after upgrade: sweep alerts and recovers only once (${scenario})`, async (t) => {
+    const draining = scenario !== 'released';
+    const { store, workOrder, execution, pendingWrites } = await fixture(t);
+    const { roomId, workOrderId } = workOrder;
+    const now = Date.now();
+    // 22:23:54 dispatch -> 23:06:35 replacement worker -> 01:31 sweep.
+    const dispatched = new Date(now - (187 * 60 + 6) * 1000).toISOString();
+    const restarted = new Date(now - (144 * 60 + 25) * 1000).toISOString();
+    const turnId = 't_silent';
+    const execSessionId = execution.sessionId;
+    const workspace = { workspaceId: 'repo', path: 'C:\\work\\repo', git: { repo: 'example/project', pushHealth: 'ok' } };
+    await store.updateSession(execSessionId, { workOrderId, workOrderRoomId: roomId,
+      workspaceId: workspace.workspaceId, workspacePath: workspace.path,
+      ...(draining ? { queueActiveTurns: { [turnId]: { hostId: 'worker', createdAt: dispatched } } } : {}) });
+    await store.appendMessage(execSessionId, { turnId, role: 'user', createdAt: dispatched, content: PRIVATE_HISTORY });
+    await store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+      status: 'running', verificationStatus: 'pending_delivery', taskType: 'implementation', resultPreview: '',
+      createdAt: dispatched, ...(draining ? { dueAt: dispatched } : {}),
+      configSnapshot: { ...order.configSnapshot, nodes: { worker: {
+        hostId: 'worker', workspaceId: workspace.workspaceId, workspacePath: workspace.path,
+      } } },
+      nodes: { worker: { ...order.nodes.worker, status: 'running', turnId, startedAt: dispatched } },
+    } }));
+    await store.upsertHost({ hostId: 'reviewer', workspaceTree: [workspace] });
+    await store.upsertHost({ hostId: 'worker', workspaceTree: [workspace], startedAt: restarted,
+      activeTurnsCount: 1, activeTurnIds: ['other'], activeSessionIds: draining ? ['peer', execSessionId] : ['peer'],
+      draining: false, drainingSessionIds: draining ? [execSessionId] : [], turnInventoryComplete: !draining });
+    const sweep = () => sessions.reconcileAllExpiredRoomBatches(store, Date.now());
+    if (!draining) {
+      const patch = (fields) => store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: fields }));
+      await patch({ pendingHumanApproval: true });
+      await sweep();
+      await patch({ pendingHumanApproval: false });
+      await store.appendMessage(execSessionId, { turnId, role: 'system', content: 'Tool progress' });
+      await sweep();
+      assert.equal((await store.getWorkOrder(roomId, workOrderId)).status, 'running');
+      assert.equal((await store.listAnomalies()).some((a) => a.category === 'silent_work_order_stalled'), false);
+      assert.equal(pendingWrites.length, 0);
+      t.mock.timers.enable({ apis: ['Date'], now: now + 31 * 60_000 });
+      for (const id of ['worker', 'sm-host', 'reviewer']) await store.upsertHost(await store.getHost(id));
+    }
+    if (scenario === 'concurrent heartbeat') {
+      const host = await store.getHost('worker');
+      await Promise.all([sweep(), sessionQueue.recoverHostQueues(store, 'worker', {
+        activeTurnIds: host.activeTurnIds, activeSessionIds: host.activeSessionIds, drainingSessionIds: host.drainingSessionIds,
+        turnInventoryComplete: false, hostStartedAt: restarted, heartbeatSeenAt: host.lastSeenAt,
+      })]);
+    } else await sweep();
+    await sweep();
+    const alerts = (await store.listAnomalies()).filter((a) => a.category === 'silent_work_order_stalled');
+    assert.equal(alerts.length, 1);
+    const [alert] = alerts;
+    assert.equal(alert.occurrences, 1);
+    assert.equal(alert.workOrderId, workOrderId);
+    assert.equal(alert.hostId, 'worker');
+    assert.equal(alert.memberId, 'owner');
+    assert.equal(JSON.parse(alert.sample).hostDraining, draining);
+    const { silentDurationMs } = JSON.parse(alert.sample);
+    if (draining) assert.ok(silentDurationMs >= 187 * 60_000);
+    else assert.ok(silentDurationMs >= 30 * 60_000 && silentDurationMs <= 31 * 60_000);
+    assert.ok(!JSON.stringify(alert).includes(PRIVATE_HISTORY));
+    const recovered = await store.getWorkOrder(roomId, workOrderId);
+    assert.equal(recovered.hostRestartRecoveryAttempts, 1);
+    const recovery = recovered.triageHistory.at(-1).deterministicRecovery;
+    assert.equal(recovery.kind, draining ? 'same_repo_reassign' : 'same_host_resume');
+    assert.equal(recovery.hostId, draining ? 'reviewer' : 'worker');
+    assert.equal(pendingWrites.filter(({ envelope }) => envelope.hostId === recovery.hostId).length, 1);
+  });
+}
+
 test('host restart resumes the original execution without scanning handover evidence as a requested action', async (t) => {
   const f = await fixture(t);
   const { recordLeadTriage } = require('../src/lib/leadTriage');

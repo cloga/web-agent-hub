@@ -4334,6 +4334,7 @@ test('bridge diagnostics and stale reaping protect an in-flight tool and approva
   assert.deepEqual(bridge.reapStaleTurns(muchLater), []);
   bridge.pendingApprovals.get(approvalId).resolve('rejected');
   assert.deepEqual(bridge.reapStaleTurns(muchLater), []);
+  assert.equal(bridge.getActiveTurnDiagnostics(muchLater).hasLiveProgress, false, 'an open tool alone is not progress');
   markToolFinished();
   const inactive = bridge.getActiveTurnDiagnostics(muchLater);
   assert.equal(inactive.hasLiveProgress, false);

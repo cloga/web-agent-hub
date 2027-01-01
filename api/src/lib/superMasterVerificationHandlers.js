@@ -297,7 +297,7 @@ function createSuperMasterVerificationHandlers({
           }
           const orderNode = current.nodes?.[targetHostId];
           const execSession = orderNode?.execSessionId ? await s.getSession(orderNode.execSessionId) : null;
-          if (!execSession || execSession.archivedAt || execSession.hostId !== targetHostId
+          if (!execSession || execSession.archivedAt || execSession.hostId !== targetHostId || host.drainingSessionIds?.includes(execSession.sessionId)
             || (execSession.workOrderId && execSession.workOrderId !== current.workOrderId)
             || (execSession.workOrderRoomId && execSession.workOrderRoomId !== current.roomId)
             || !canMemberAccessSession(member, execSession, node, nodeMap)) {

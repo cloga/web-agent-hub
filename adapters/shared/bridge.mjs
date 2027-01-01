@@ -536,7 +536,7 @@ export class WebAgentHubBridge {
         idleMs,
         inFlightToolCount: tools,
         awaitingApprovalCount: waiting,
-        hasLiveProgress: idleMs < LIVE_PROGRESS_GRACE_MS || tools > 0 || waiting > 0,
+        hasLiveProgress: idleMs < LIVE_PROGRESS_GRACE_MS || waiting > 0,
         hadToolExecution: state.hadToolExecution === true ? true
           : (!state.runnerEntered || state.hasToolAdmissionGate ? false : null),
       });

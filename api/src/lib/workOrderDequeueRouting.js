@@ -58,6 +58,18 @@ function selectWorkspaceForDequeueHost(workspaceTree, repo, {
   return { workspace: null, reason: rejection || 'workspace_not_found' };
 }
 
+function executionHostFault(host, nowMs, merged = host) {
+  if (!isHostOnline(host, nowMs) || host.status === 'offline' || host.online === false) return 'host_offline';
+  const entries = merged === host ? [host] : [host, merged];
+  if (entries.some((entry) => copilotAuthStatus(entry) === 'signed_out')) return COPILOT_SIGNED_OUT;
+  const requireSdk = entries.some((entry) => entry.adapterType === 'copilot-cli');
+  if (entries.some((entry) => !isHostExecutionHealthy(entry, { requireSdk })
+    || ['failed', 'unhealthy', 'unreachable', 'error'].includes(entry.status))) return 'host_unhealthy';
+  if (entries.some((entry) => normalizeHostCapacity(entry).draining)) return 'host_draining';
+  if (entries.some((entry) => entry.controlPlane?.probes?.spawnPipe?.ok === false)) return 'spawn_pipe_unhealthy';
+  return '';
+}
+
 function evaluateDequeueHostCandidate(hostId, {
   hostMap, nodeMap, member, roomHostIds, preferredWorkspaceId, targetRepo, isWriteTask, nowMs, mergeHost,
   requireVerifiedWriteReadiness, allowMaintenance = false, machineLoads, requireAvailableCapacity = false, requiredToolchains,
@@ -70,19 +82,12 @@ function evaluateDequeueHostCandidate(hostId, {
   if (!canMemberAccessAgentNode(member, hostId, node)) return reject('acl_denied');
   const host = hostMap.get(hostId);
   if (!host) return reject('host_offline');
-  const offline = !isHostOnline(host, nowMs) || host.status === 'offline' || host.online === false;
-  if (offline && !requireAvailableCapacity) return reject('host_offline');
   const merged = mergeHost(node, host);
   const probes = merged.controlPlane?.probes;
   const ado = Boolean(projectScoped && parseAdoGitRepo(targetRepo?.repo));
-  // The merged directory view does not retain the raw heartbeat's health field.
-  const healthOptions = { requireSdk: merged.adapterType === 'copilot-cli' };
-  const healthy = isHostExecutionHealthy(host, healthOptions) && isHostExecutionHealthy(merged, healthOptions);
-  const signedOut = [host, merged].some((entry) => copilotAuthStatus(entry) === 'signed_out');
-  const availability = offline ? 'host_offline' : signedOut ? COPILOT_SIGNED_OUT : !healthy ? 'host_unhealthy'
-    : normalizeHostCapacity(merged).draining ? 'host_draining'
-      : probes?.spawnPipe?.ok === false ? 'spawn_pipe_unhealthy'
-        : isWriteTask && targetRepo?.repo && !ado && probes?.githubApi?.ok === false ? 'github_api_unhealthy' : '';
+  const availability = executionHostFault(host, nowMs, merged)
+    || (isWriteTask && targetRepo?.repo && !ado && probes?.githubApi?.ok === false ? 'github_api_unhealthy' : '');
+  const signedOut = availability === COPILOT_SIGNED_OUT;
   const workspaceOptions = {
     preferredWorkspaceId,
     projectScoped,
@@ -201,5 +206,5 @@ function selectDequeueHost({
   };
 }
 
-module.exports = { evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost, hasHostBacklog,
+module.exports = { executionHostFault, evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost, hasHostBacklog,
   hasVerifiedWriteReadiness, normalizeRequiredToolchains, requiresRepoWrite };

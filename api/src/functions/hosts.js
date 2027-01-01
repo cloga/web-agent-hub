@@ -621,7 +621,7 @@ async function handleHostHeartbeat(request) {
     ? new Set(reportedTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
   const drainingSessionIds = Array.isArray(body.drainingSessionIds) ? body.drainingSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean) : [];
-  const hostDraining = Boolean(body.draining === true || capacity.draining === true || drainingSessionIds.length > 0);
+  const hostDraining = body.draining === true;
   const turnInventoryComplete = typeof body.turnInventoryComplete === 'boolean' ? body.turnInventoryComplete : null;
   // An omitted draining session is not an idle session.
   const reportedTurns = (capacity.activeTurnsCount || 0) + (capacity.queuedTurnsCount || 0);
@@ -630,11 +630,11 @@ async function handleHostHeartbeat(request) {
     || activeSessionIds.size !== reportedSessionIds.length || activeTurnIds.size !== reportedTurnIds.length
     || reportedSessionIds.some((id) => !activeSessionIds.has(id)) || reportedTurnIds.some((id) => !activeTurnIds.has(id))
     || activeTurnIds.size < reportedTurns || (activeTurnIds.size > 0 && !activeSessionIds.size)
-    || ((body.busy === true || body.status === 'busy') && !capacity.draining && !activeTurnIds.size)
-    || ((body.draining === true || capacity.draining) && !body.drainingSessionIds?.length)
+    || ((body.busy === true || body.status === 'busy') && !drainingSessionIds.length && !activeTurnIds.size)
+    || (hostDraining && !drainingSessionIds.length)
     || (body.drainingSessionIds !== undefined && (!Array.isArray(body.drainingSessionIds)
       || body.drainingSessionIds.length >= 200 || body.drainingSessionIds.some((id) => !activeSessionIds.has(id))))
-    || (activeTurnIds.size === 0 && activeSessionIds.size > 0);
+    || (!activeTurnIds.size && activeSessionIds.size !== new Set(drainingSessionIds).size);
   const nowIso = new Date().toISOString();
   const turnActivity = normalizeTurnActivity(body.turnActivity, incompleteActivity ? null : activeTurnIds, requestStartedAtMs);
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
@@ -658,7 +658,7 @@ async function handleHostHeartbeat(request) {
     activeTurnsReported: Number.isSafeInteger(body.activeTurnsCount) && body.activeTurnsCount >= 0,
     ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
     activeSessionIds: activeSessionIds ? [...activeSessionIds] : null, activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
-    turnInventoryComplete, turnActivity,
+    drainingSessionIds, turnInventoryComplete, turnActivity,
     models: sanitizeHostModels(body.models),
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),
     ...(sanitizeModelId(body.defaultModel, { rejectAuto: true }) ? { defaultModel: sanitizeModelId(body.defaultModel, { rejectAuto: true }) } : {}),

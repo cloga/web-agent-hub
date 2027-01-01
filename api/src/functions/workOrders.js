@@ -15,16 +15,17 @@ const {
   workOrderTurnFields,
 } = require('../lib/workOrderAppendLifecycle');
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
+const { reconcileSilentExecution } = require('../lib/dueWorkOrderSweep/silentExecution');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { buildResultArtifactRef, readWorkOrderResultArtifactPage } = require('../lib/workOrderResultArtifact');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
 const { copilotAuthStatus } = require('../lib/hostCopilotAuth');
 const {
-  reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
+  canObserveAbsence, reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
 } = require('../lib/turnLiveness');
 const { evaluateDequeueHostCandidate, selectDequeueHost, hasVerifiedWriteReadiness, normalizeRequiredToolchains,
-  requiresRepoWrite } = require('../lib/workOrderDequeueRouting');
+  executionHostFault, requiresRepoWrite } = require('../lib/workOrderDequeueRouting');
 const { collectMachineLoads, requiredToolchainTaints } = require('../lib/clusterModel');
 const { queuedClaimHostIds, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
 const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision } = require('../lib/humanBoundaryGate');
@@ -36,7 +37,7 @@ const {
 
 const crypto = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { recordUnifiedPremergeDegradation } = require('../lib/anomalyInbox');
+const { recordAnomaly, recordUnifiedPremergeDegradation } = require('../lib/anomalyInbox');
 const { observePostDeployCanary } = require('../lib/postDeployCanary');
 const { app } = require('@azure/functions');
 const {
@@ -707,9 +708,10 @@ function replayWorkOrderReceipt(...args) {
   return require('./sessions').handleAppendMessage(...args);
 }
 
-async function settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery }) {
+async function settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery, silentStall }) {
   // A terminal retry may have returned a different, already durable receipt.
   const receipt = message.workOrderWait ? body : message;
+  const silentRestart = orphanRecovery && silentStall && receipt.failurePhase === 'orphan' && receipt.interruption?.reason === 'worker_restart';
   const resultText = message.content;
   const isFailureReply = receipt.role === 'system' || ['failed', 'timed_out', 'cancelled', 'stopped'].includes(receipt.status);
   const blockedCheck = isFailureReply ? { blocked: false, reason: '' } : detectBlockedWorkOrderReply(resultText, receipt.status);
@@ -814,6 +816,7 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
         receiptMessageId: executionFailed ? '' : (message.messageId || ''),
         resultArtifact: resultArtifact || null,
         error: resolvedNodeError,
+        ...(silentRestart ? { interruptionKind: 'host_restart' } : {}),
         ...(orphanRecovery && receipt.failurePhase === 'orphan' && resolvedNodeError.startsWith(`${ORPHAN_RUNNING_REASON}:`)
           ? { failureReason: ORPHAN_RUNNING_REASON } : {}),
       };
@@ -837,6 +840,14 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
     },
   );
 
+  if (woResult && silentRestart) {
+    await recordAnomaly(store, {
+      category: 'silent_work_order_stalled', source: 'work_order_liveness', memberId: session.memberId,
+      sessionId, workOrderId: session.workOrderId, hostId: hostAuth.hostId,
+      signalKey: `${session.workOrderId}:${body.turnId}`, message: 'Silent execution lost after host restart',
+      sample: silentStall,
+    });
+  }
   // Keep the active turn available for heartbeat replay until the ledger has accepted the receipt.
   if (body.turnId && (!message.workOrderWait || woResult?.waitExpired || woResult?.completedAppend)) await settleQueue();
   if (woResult && !woResult.inFlightWait && body.turnId && !message.workOrderWait && !orphanRecovery) {
@@ -911,7 +922,7 @@ async function resumePendingAppendDispatch(store, order, hostId, sessionId, nowM
   const index = (order.appends || []).findIndex((append) => append?.status === 'running'
     && append.dispatchStatus === 'pending' && !append.orphanRecoveryAttempts
     && findBoundAppend(order, hostId, sessionId, append.turnId) === append);
-  if (index < 0 || !canRecoverRunningAppend(order) || !isHostOnline(await store.getHost(hostId), nowMs)) return order;
+  if (index < 0 || !canRecoverRunningAppend(order) || executionHostFault(await store.getHost(hostId), nowMs)) return order;
   const append = order.appends[index];
   if (await findStoredAppendReceipt(store, order, append)) return order;
   const dispatch = await dispatchStoredAppend(store, order, append, index);
@@ -944,7 +955,7 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
     });
   };
 
-  if (!isHostOnline(host, nowMs)) return order;
+  if (executionHostFault(host, nowMs)) return order;
   if (append.orphanRecoveryAttempts && append.dispatchStatus === 'pending') {
     const [session, heartbeat, pending] = await Promise.all([
       store.getSession(sessionId), store.getHost(hostId), store.getPendingTurn(hostId, append.turnId),
@@ -954,16 +965,16 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
       return markAppendDispatchQueued(store, order, append);
     }
     // An unacknowledged registration may still be delivering. Let the heartbeat retire it before retrying.
-    if (active || !isHostOnline(heartbeat, nowMs) || heartbeat.draining || heartbeat.turnInventoryComplete === false || !Array.isArray(heartbeat.activeTurnIds)) return order;
+    if (active || executionHostFault(heartbeat, nowMs) || !canObserveAbsence(heartbeat, sessionId, nowMs)) return order;
     return dispatch(order, append, order.appends.indexOf(append));
   }
-  if (!appendOrphanReason(append, host, nowMs)) return order;
+  if (!appendOrphanReason(append, host, nowMs, sessionId)) return order;
   const claimed = await store.mutateWorkOrder(order.roomId, order.workOrderId, async (latest) => {
     const current = findBoundAppend(latest, hostId, sessionId, append.turnId);
     if (!canRecoverRunningAppend(latest)
       || current?.appendId !== append.appendId || current?.status !== 'running') return { abort: true };
     const [session, heartbeat] = await Promise.all([store.getSession(sessionId), store.getHost(hostId)]);
-    const reason = appendOrphanReason(current, heartbeat, nowMs);
+    const reason = appendOrphanReason(current, heartbeat, nowMs, sessionId);
     if (!reason || session?.workOrderId !== latest.workOrderId || session.workOrderRoomId !== latest.roomId
       || session.archivedAt || session.hostId !== hostId || session.queueActiveTurns?.[current.turnId]
       || session.superMasterActiveTurns?.[current.turnId]
@@ -1002,12 +1013,14 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   const graceMs = resolveWorkOrderOfflineGraceMs();
   let hostMap = options.hostMap;
   if (!hostMap) ({ hostMap } = await loadNodeAndHostMaps(store));
+  if (options.silentHostId) return await reconcileSilentExecution(store, workOrder, options.silentHostId,
+    hostMap.get(options.silentHostId), nowMs, replayWorkOrderReceipt) || workOrder;
   const settleUnregisteredTurn = async (entry, hostId, sessionId, allowAbsent) => {
     const { turnId, backgroundWait } = entry;
     if (!turnId || !sessionId || backgroundWait) return;
     const lost = (host) => {
       if (allowAbsent && isWorkOrderTurnOrphaned(host, entry, nowMs)) return ORPHAN_RUNNING_REASON;
-      return reportedTurnState(host, turnId, nowMs) === 'stalled' ? 'stalled' : '';
+      return reportedTurnState(host, turnId, nowMs, sessionId) === 'stalled' ? 'stalled' : '';
     };
     if (!lost(hostMap.get(hostId))) return;
     const [session, host, pending] = await Promise.all([
@@ -1074,7 +1087,8 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   if (runningEntries.length === 0) return workOrder;
 
   for (const [hostId, node] of runningEntries) {
-    workOrder = await settleUnregisteredTurn(node, hostId, node.execSessionId, true) || workOrder;
+    workOrder = await reconcileSilentExecution(store, workOrder, hostId, hostMap.get(hostId), nowMs, replayWorkOrderReceipt)
+      || await settleUnregisteredTurn(node, hostId, node.execSessionId, true) || workOrder;
   }
   const needsRecovery = runningEntries.some(([hid, n]) => {
     const waitExpired = Boolean(n.backgroundWait?.deadlineAt && nowMs >= Date.parse(n.backgroundWait.deadlineAt));
@@ -2451,7 +2465,6 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     const pInfo = participantInfos.find((p) => p.hostId === hid) || { hostId: hid, displayName: hid, adapterType: 'dsh' };
     const hostRecord = hostMap.get(hid) || null;
     const agentNode = nodeMap.get(hid) || null;
-    const online = isHostOnline(hostRecord, nowMs);
     const perm = canMemberDispatchHost(member, hid, pInfo, nodeMap);
     const wsCheck = resolveWorkOrderNodeWorkspace({
       hostId: hid,
@@ -2516,6 +2529,13 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       return { status: 409, jsonBody: { code: 'TARGET_HOST_COPILOT_SIGNED_OUT', hostId: hid,
         error: 'The target host is signed out of Copilot CLI.' } };
     }
+    const fault = perm.allowed && executionHostFault(hostRecord, nowMs);
+    if (fault) {
+      const code = fault === 'host_offline' ? 'TARGET_HOST_OFFLINE'
+        : fault === 'host_draining' ? 'TARGET_HOST_DRAINING' : 'TARGET_HOST_UNHEALTHY';
+      return { status: 409, jsonBody: { code, hostId: hid, reason: fault,
+        error: `目标节点 ${nodeSnap.displayName} 暂不可执行（${fault}），请切换节点或等待恢复。` } };
+    }
     if (perm.allowed && requiredToolchainTaints(hostRecord || {}, requiredToolchains).length) {
       return { status: 409, jsonBody: { code: 'TARGET_TOOLCHAINS_UNAVAILABLE', hostId: hid,
         error: 'The target host has not verified the required toolchains.' } };
@@ -2527,16 +2547,6 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         return {
           status: 403,
           jsonBody: { error: perm.reason || '无权派单给目标节点。', code: 'FORBIDDEN' },
-        };
-      }
-      if (!online) {
-        return {
-          status: 409,
-          jsonBody: {
-            error: `目标节点 ${nodeSnap.displayName} 当前离线，无法派单执行项目仓库 ${effectiveProjectRepo.repo}。`,
-            code: 'TARGET_HOST_OFFLINE',
-            hostId: hid,
-          },
         };
       }
       if (!wsCheck.ready) {
@@ -2551,7 +2561,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         };
       }
     }
-    resolvedTargets.push({ hid, online, perm, wsCheck, nodeSnap });
+    resolvedTargets.push({ hid, perm, wsCheck, nodeSnap });
   }
 
   // Phase 2: Durable receipt deduplication & atomic canonical-identity reservation
@@ -2684,7 +2694,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     workOrderPersisted = true;
     return await publishQueuedOrder(workOrder, await finalizeSuccessor());
   }
-  for (const { hid, online, perm, wsCheck, nodeSnap } of resolvedTargets) {
+  for (const { hid, perm, wsCheck, nodeSnap } of resolvedTargets) {
     if (continuationOf) {
       const reservation = await reserveChild(dispatchKeyInfo, nodeSnap, workOrderId);
       if (reservation.response) return reservation.response;
@@ -2711,29 +2721,6 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         effectiveModel: '',
         resultPreview: '',
         error: perm.reason,
-      };
-      continue;
-    }
-
-    if (!online) {
-      nodes[hid] = {
-        hostId: hid,
-        displayName: nodeSnap.displayName,
-        adapterType: nodeSnap.adapterType,
-        machine: nodeSnap.machine,
-        model: nodeSnap.model,
-        workspaceTitle: nodeSnap.workspaceTitle,
-        workspacePath: nodeSnap.workspacePath,
-        execSessionId: '',
-        turnId: '',
-        attempt: 1,
-        status: WORK_ORDER_NODE_STATUSES.OFFLINE,
-        startedAt: nowIso,
-        deadlineAt: '',
-        completedAt: nowIso,
-        effectiveModel: '',
-        resultPreview: '',
-        error: '节点当前离线',
       };
       continue;
     }
@@ -3128,7 +3115,7 @@ function continuationRevokedResponse(hostRestart) {
 }
 
 function isAutomaticHostReady(host, requiredToolchains, nowMs = Date.now()) {
-  return isHostOnline(host, nowMs) && host.online !== false && host.status !== 'offline'
+  return !executionHostFault(host, nowMs)
     && isHostExecutionHealthy(host, { requireSdk: true }) && !requiredToolchainTaints(host, requiredToolchains).length;
 }
 
@@ -3565,8 +3552,10 @@ async function handleRetryWorkOrder(request) {
       retryPlan[hid] = { status: WORK_ORDER_NODE_STATUSES.FAILED, error: perm.reason };
       continue;
     }
-    if (!isHostOnline(hostRecord, nowMs)) {
-      retryPlan[hid] = { status: WORK_ORDER_NODE_STATUSES.OFFLINE, error: '节点当前离线' };
+    const fault = executionHostFault(hostRecord, nowMs);
+    if (fault) {
+      retryPlan[hid] = fault === 'host_offline' ? { status: WORK_ORDER_NODE_STATUSES.OFFLINE, error: '节点当前离线' }
+        : { status: WORK_ORDER_NODE_STATUSES.FAILED, error: `节点暂不可执行（${fault}）` };
       continue;
     }
 
@@ -4150,15 +4139,16 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   }
 
   const hostRecord = hostMap.get(targetHostId) || null;
-  const online = isHostOnline(hostRecord, Date.now());
+  const fault = executionHostFault(hostRecord, Date.now());
+  const online = !fault;
   const allowHostRestartResume = Boolean(reworkActor?.hostRestartResume) && online && Boolean(node.execSessionId);
   if (!online || (node.status === WORK_ORDER_NODE_STATUSES.OFFLINE && !allowHostRestartResume)) {
     return {
       status: 409,
       jsonBody: {
-        error: `执行节点 ${node.displayName || targetHostId} 当前离线，无法追加需求。`,
+        error: `执行节点 ${node.displayName || targetHostId} 暂不可执行，无法追加需求。`,
         code: 'WORK_ORDER_NOT_APPENDABLE',
-        reason: 'offline',
+        reason: !fault || fault === 'host_offline' ? 'offline' : fault,
       },
     };
   }
@@ -4518,6 +4508,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     if (current.dispatchStatus !== 'pending'
       || (append.orphanRecoveryAttempts && !canRecoverRunningAppend(latest))
       || (append.rework && latest.verificationRunId !== workOrder.verificationRunId)) return false;
+    if (executionHostFault(await store.getHost(targetHostId), Date.now())) return false;
     // Two request/receipt handlers may race to dispatch; neither may bypass an earlier unsent append.
     if (latest.appends.slice(0, latest.appends.indexOf(current)).some((entry) => isActiveAppend(entry)
       && entry.dispatchStatus === 'pending' && appendTarget(latest, entry).sessionId === sessionId)) return false;

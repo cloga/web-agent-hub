@@ -638,7 +638,7 @@ async function defaultReadHostEvidence({ store, room, order, generation, hostMap
   }
 
   const turnId = runningAppend?.turnId || generation.activeTurnIds[0] || '';
-  const reported = reportedTurnState(host, turnId, nowMs);
+  const reported = reportedTurnState(host, turnId, nowMs, execSessionId);
   if (reported === 'stalled') {
     return { status: 'ok', signal: 'unknown', detail: `host_turn_stalled:${adapterType}`, hostId, adapterType };
   }
@@ -648,7 +648,7 @@ async function defaultReadHostEvidence({ store, room, order, generation, hostMap
   if (execSessionId && turnId && typeof store.getSession === 'function') {
     const execSession = await store.getSession(execSessionId);
     if (execSession && runningAppend) {
-      const reason = appendOrphanReason(runningAppend, host, nowMs);
+      const reason = appendOrphanReason(runningAppend, host, nowMs, execSessionId);
       // A lost turn may already have produced side effects; this is not proof of non-execution.
       if (reason) return { status: 'ok', signal: 'unknown', detail: `append_orphaned:${reason}`, hostId, adapterType };
     }

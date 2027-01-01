@@ -100,7 +100,7 @@ test('host heartbeat and host list expose turn counts but ignore legacy limits o
         [4, [], false, true], [8, [], false, true], [16, [], false, true],
         [undefined, [], true, true], [undefined, ['draining-session'], false, true, undefined, true],
         [undefined, undefined, false, true, true, true], [0, undefined, false, true, true, true],
-        [0, undefined, false, false], [0, [], false, false, true],
+        [0, undefined, false, false], [0, [], false, true, true, true],
         [null, [], false, false],
       ]) {
         const heartbeat = await handleHostHeartbeat(makeReq({
