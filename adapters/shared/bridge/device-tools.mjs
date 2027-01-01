@@ -1,5 +1,6 @@
 import { buildCloudCostTool } from './cloud-cost.mjs';
 import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
+import { buildDeviceDiagnosticsTool } from './device-diagnostics.mjs';
 import { buildScreenImageTool } from './device-screen-image.mjs';
 import { buildPhoneTools } from './phone-tools.mjs';
 
@@ -34,20 +35,7 @@ export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
   ...GLOBAL_CONNECTOR_TOOL_NAMES,
 ]);
 
-const DIAGNOSTIC_FIELDS = {
-  summary: ['volume', 'lastDiagnostics', 'telemetry', 'turnTrace', 'ambientGate', 'cloudConnectivity'],
-  asr: ['asrCircuit', 'asrTelemetry'], e2e: ['e2eTelemetry'], logs: ['recentLogs'], doa: ['doaTelemetry'],
-  hardware: ['hardwareHealth', 'visionWatch'], voiceprints: ['voiceprints', 'recentFiltered'], audio: ['audioFrontend', 'audioDiag'],
-};
-const DIAGNOSTIC_SECTIONS = [...Object.keys(DIAGNOSTIC_FIELDS), 'all'];
 const READ_DEVICE_ACTIONS = new Set(['get_diagnostics', 'smart_home_list', 'weather_get']);
-
-// Older gateways may ignore section filters; the relay can also add empty fields.
-function selectDiagnostics(raw, sections) {
-  if (!raw || !Array.isArray(sections) || sections.includes('all')) return raw ?? null;
-  const keys = ['ok', 'truncated', ...sections.flatMap((section) => DIAGNOSTIC_FIELDS[section])];
-  return Object.fromEntries(keys.filter((key) => Object.hasOwn(raw, key)).map((key) => [key, raw[key]]));
-}
 
 // One session-bound lookup per tool set. Never reuse an ACL snapshot across turns.
 function createDeviceLookup(bridge, sessionId, ttlMs = 8000, signal) {
@@ -268,85 +256,9 @@ export function buildDeviceSensoryTools(bridge, {
         };
       },
     },
-    {
-      name: 'device_get_diagnostics',
-      description: 'Zero-LLM direct read-only RPC to fetch live diagnostics from a connected StackChan/device gateway (audioFrontend denoising/Silero VAD status, ASR telemetry summary + recent turns, lastError, and sanitized recent gateway logs) without routing through Chief.',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          deviceId: { type: 'string', description: 'Optional target deviceId (defaults to accessible StackChan).' },
-          relayId: { type: 'string', description: 'Optional specific LAN relay deviceId (e.g. stackchan-dell-7400).' },
-          sections: { type: 'array', items: { type: 'string', enum: DIAGNOSTIC_SECTIONS }, minItems: 1, description: 'Request only relevant sections; omit for all.' },
-          logLimit: { type: 'integer', minimum: 1, maximum: 60, default: 15 },
-          asrLimit: { type: 'integer', minimum: 1, maximum: 30, default: 8 },
-        },
-      },
-      async execute({ deviceId = '', relayId = '', sections, logLimit = 15, asrLimit = 8 } = {}) {
-        if (sections !== undefined && sections !== 'all' && (!Array.isArray(sections) || !sections.length
-          || !sections.every((s) => DIAGNOSTIC_SECTIONS.includes(s)))) {
-          return { ok: false, error: 'Invalid diagnostics sections.' };
-        }
-        notify('直连拉取设备实时诊断、ASR 遥测与近期日志（零 LLM）…');
-        const safeLogLimit = Math.max(1, Math.min(60, Math.floor(Number(logLimit) || 15)));
-        const safeAsrLimit = Math.max(1, Math.min(30, Math.floor(Number(asrLimit) || 8)));
-        const payload = {
-          logLimit: safeLogLimit,
-          asrLimit: safeAsrLimit,
-          ...(Array.isArray(sections) ? { sections: [...new Set(sections)] } : {}),
-          ...(relayId ? { relayId: String(relayId).trim() } : {}),
-        };
-        const dispatched = await dispatchDeviceCommand(bridge, {
-          sessionId: sid,
-          deviceId,
-          action: 'get_diagnostics',
-          payload,
-        });
-        if (!dispatched.ok) return dispatched;
-        if (!dispatched.deviceOnline) {
-          return {
-            ok: false,
-            deviceId: dispatched.deviceId,
-            deviceOnline: false,
-            error: 'Target device is currently offline.',
-          };
-        }
-        if (!dispatched.commandId) return dispatched;
-        const waited = await waitForDeviceCommandResult(bridge, {
-          sessionId: sid,
-          deviceId: dispatched.deviceId,
-          commandId: dispatched.commandId,
-          timeoutMs: 10_000,
-          pollIntervalMs: 250,
-          lookup,
-          signal,
-        });
-        if (!waited.ok) {
-          return {
-            ok: false,
-            deviceId: dispatched.deviceId,
-            commandId: dispatched.commandId,
-            status: waited.status,
-            error: waited.error || 'Timed out waiting for device diagnostics.',
-          };
-        }
-        const cmdRes = waited.result || {};
-        if (cmdRes.ok === false) {
-          return {
-            ok: false,
-            deviceId: dispatched.deviceId,
-            commandId: dispatched.commandId,
-            error: cmdRes.error || 'Device diagnostics command failed.',
-          };
-        }
-        return {
-          ok: true,
-          deviceId: dispatched.deviceId,
-          diagnostics: selectDiagnostics(cmdRes.diagnostics, sections),
-          completedAt: cmdRes.completedAt || '',
-        };
-      },
-    },
+    buildDeviceDiagnosticsTool({
+      bridge, sessionId: sid, signal, lookup, notify, dispatchDeviceCommand, waitForDeviceCommandResult,
+    }),
     buildDevicePhotoTool({
       bridge, sessionId: sid, turnId, memberId, workspaceDir, signal, onToolAttachments,
       photoWaitTimeoutMs, photoPollIntervalMs, notify, dispatchDeviceCommand, waitForDeviceCommandResult,

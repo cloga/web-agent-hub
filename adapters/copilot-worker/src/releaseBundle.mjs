@@ -47,6 +47,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/bridge/cloud-cost.mjs',
   'adapters/shared/bridge/decision-tools.mjs',
   'adapters/shared/bridge/device-tools.mjs',
+  'adapters/shared/bridge/device-diagnostics.mjs',
   'adapters/shared/bridge/device-photo.mjs',
   'adapters/shared/bridge/phone-tools.mjs',
   'adapters/shared/bridge/device-screen-image.mjs',
