@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createCopilotRunner } from '../src/runner.mjs';
+import { readonlyParityFixture } from '../../shared/test/readonlyParity.mjs';
+import { createReadonlyToolExecutor } from '../../shared/readonlyToolExecutor.mjs';
 import { createFleetLifecycleTracker, createTaskCompleteSettleGuard } from '../src/fleet.mjs';
 import { createTurnClientPool } from '../src/turn-client-pool.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
@@ -149,6 +151,72 @@ function makeSdkFixture(t, {
   t.after(() => runner.stop());
   return { root, clients, runner };
 }
+
+test('read concurrency defaults to four for absent or nonnumeric settings and clamps explicit limits', async () => {
+  for (const [concurrency, expected] of [[null, 4], [true, 4], [false, 4], ['', 4], ['  ', 4], [[], 4], ['2', 2], [0, 1], [100, 8]]) {
+    const gate = Promise.withResolvers();
+    let started = 0;
+    const batch = createReadonlyToolExecutor({ concurrency }).executeBatch(Array.from({ length: 9 }, (_, id) => ({
+      name: 'list_devices', args: { id }, run() { started++; return gate.promise; },
+    })));
+    await new Promise(setImmediate);
+    gate.resolve();
+    assert.equal(started, expected);
+    await batch;
+  }
+});
+
+test('read batches enforce dependencies, failure isolation, ordered results, bounded work and abort', async () => {
+  const started = [];
+  const gate = Promise.withResolvers();
+  const executor = createReadonlyToolExecutor({ concurrency: 2 });
+  const third = Promise.withResolvers();
+  const pending = executor.executeBatch([0, 1, 2, 3].map((id) => ({
+    name: 'list_devices', args: { id }, dependsOn: id === 3 ? [2] : [],
+    async run() {
+      started.push(id);
+      if (id < 2) await gate.promise;
+      if (id === 1) throw new Error('failed');
+      if (id === 2) await third.promise;
+      return id;
+    },
+  })));
+  await new Promise(setImmediate);
+  assert.deepEqual(started, [0, 1]);
+  gate.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(started, [0, 1, 2]);
+  third.resolve();
+  const results = await pending;
+  assert.deepEqual(results.map((r) => r.value ?? r.reason.message), [0, 'failed', 2, 3]);
+  assert.deepEqual(started, [0, 1, 2, 3]);
+  const retry = { name: 'weather_get', args: { days: 1 }, run: () => { throw new Error('offline'); } };
+  const failed = await executor.executeBatch([retry, retry]);
+  assert.equal(failed[0].reason, failed[1].reason);
+  assert.equal(await executor.execute({ ...retry, run: () => 'ok' }), 'ok');
+  const ac = new AbortController();
+  const cancelled = createReadonlyToolExecutor({ concurrency: 0, signal: ac.signal });
+  let runs = 0;
+  const abortBatch = cancelled.executeBatch([1, 2].map((id) => ({
+    name: 'weather_get', args: { id }, run() { runs++; return new Promise(() => {}); },
+  })));
+  await new Promise(setImmediate);
+  ac.abort();
+  assert.deepEqual((await abortBatch).map((r) => r.reason.name), ['AbortError', 'AbortError']);
+  assert.equal(runs, 1);
+});
+
+test('Copilot Hub handlers overlap independent reads, coalesce duplicates and fence writes', async (t) => {
+  const { ctx, exercise } = readonlyParityFixture();
+  const { runner, root } = makeSdkFixture(t, {
+    async onSend({ options, emit }) {
+      await exercise((name, args) => options.tools.find((s) => s.name === name).handler(args));
+      emit({ type: 'assistant.message', data: { messageId: 'm', content: 'ok' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+  await runner.runTurn({ ...ctx, workspaceDir: root });
+});
 
 test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub turns and routes per-turn callbacks via activeTurnRef', async (t) => {
   const toolLog = [];

@@ -21,6 +21,29 @@ function sanitizeVoiceprintMinScore(raw) {
 const BLOCKED_PAYLOAD_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
 const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min_score', 'delete', 'rename', 'merge', 'clear', ...OWNER_VOICEPRINT_ACTIONS]);
 const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
+const DIAGNOSTIC_SECTIONS = new Set(['summary', 'asr', 'e2e', 'logs', 'doa', 'hardware', 'voiceprints', 'audio', 'all']);
+
+function sanitizeDiagnosticsCommand(raw, sanitizeDeviceId) {
+  const payload = {};
+  if (raw.sections !== undefined) {
+    const sections = raw.sections === 'all' ? ['all'] : raw.sections;
+    if (!Array.isArray(sections) || !sections.length || sections.some((key) => !DIAGNOSTIC_SECTIONS.has(key))) {
+      return { ok: false, error: 'Invalid diagnostics sections.' };
+    }
+    payload.sections = [...new Set(sections)];
+  }
+  for (const [key, max] of [['logLimit', 60], ['asrLimit', 30]]) {
+    if (raw[key] === undefined) continue;
+    const limit = typeof raw[key] === 'string' && raw[key].trim() ? Number(raw[key]) : raw[key];
+    if (!Number.isInteger(limit) || limit < 1 || limit > max) return { ok: false, error: `${key} must be 1-${max}.` };
+    payload[key] = limit;
+  }
+  if (raw.relayId !== undefined && raw.relayId !== '') {
+    payload.relayId = sanitizeDeviceId(raw.relayId);
+    if (!payload.relayId) return { ok: false, error: 'Invalid relayId.' };
+  }
+  return { ok: true, payload };
+}
 
 function sanitizeVoiceprintSettings(raw) {
   const policy = String(raw.voiceprintGatePolicy || '').trim().toLowerCase();
@@ -49,6 +72,7 @@ function createCommandPayloadSanitizer({
   isPlainObject,
   cleanText,
   sanitizeSafeId,
+  sanitizeDeviceId = sanitizeSafeId,
   sanitizeLanUrl,
   sanitizeSpeechVoice,
   ALLOWED_SPEECH_PROVIDERS,
@@ -61,6 +85,7 @@ function createCommandPayloadSanitizer({
   return function sanitizeCommandPayload(action, rawPayload) {
     if (rawPayload === undefined || rawPayload === null) rawPayload = {};
     if (!isPlainObject(rawPayload)) return { ok: false, error: 'Command payload must be an object.' };
+    if (action === 'get_diagnostics') return sanitizeDiagnosticsCommand(rawPayload, sanitizeDeviceId);
     if (CONNECTOR_COMMAND_ACTIONS.has(action)) return sanitizeConnectorCommandPayload(action, {}, rawPayload);
     const out = {};
     for (const [key, val] of Object.entries(rawPayload)) {

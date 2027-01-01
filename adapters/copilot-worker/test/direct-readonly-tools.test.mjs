@@ -59,12 +59,55 @@ test('device_get_diagnostics dispatches get_diagnostics and returns zero-LLM dia
   const diagTool = tools.find((t) => t.name === 'device_get_diagnostics');
   assert.ok(diagTool);
 
-  const listed = await listTool.execute();
+  const [compact, listed] = await Promise.all([listTool.execute(), listTool.execute({ includeDiagnostics: true })]);
+  assert.equal('diagnostics' in compact.devices[0], false);
   assert.equal(listed.devices[0].diagnostics.lastDiagnostics.lastError, 'Azure TTS 401');
 
+  assert.deepEqual((await diagTool.execute({ sections: ['summary'] })).diagnostics, {});
+  assert.deepEqual(calls.find((c) => c.method === 'POST').body.payload, { sections: ['summary'], logLimit: 15, asrLimit: 8 });
   const diagRes = await diagTool.execute({ logLimit: 20, asrLimit: 10 });
+  assert.equal(calls.filter((c) => c.url.startsWith('/api/devices?')).length, 1);
+  assert.deepEqual(calls.filter((c) => c.method === 'POST').at(-1).body.payload, { logLimit: 20, asrLimit: 10 });
   assert.equal(diagRes.ok, true);
   assert.equal(diagRes.diagnostics.recentLogs[0].message, '401');
+  await diagTool.execute({ logLimit: true, asrLimit: [3] });
+  assert.deepEqual(calls.filter((c) => c.method === 'POST').at(-1).body.payload, { logLimit: 15, asrLimit: 8 });
+});
+
+test('device lookups isolate sessions, expire, and invalidate on commands and errors; polling backs off', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const polls = [];
+  let lists = 0;
+  const bridge = {
+    async _hubApiRequest(method, url) {
+      if (url.startsWith('/api/devices?')) {
+        lists++;
+        return { ok: true, data: { ok: true, devices: [{ deviceId: new URLSearchParams(url.split('?')[1]).get('sessionId') }] } };
+      }
+      if (method === 'POST') return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'test' } } };
+      polls.push(Date.now());
+      return { ok: true, data: { ok: true, status: polls.length < 5 ? 'pending' : 'completed', result: { ok: false, error: 'offline' } } };
+    },
+  };
+  const tools = (sessionId) => Object.fromEntries(buildDeviceSensoryTools(bridge, { sessionId, deviceCacheTtlMs: 1000 }).map((s) => [s.name, s]));
+  const a = tools('a');
+  await a.list_devices.execute();
+  assert.equal((await tools('b').list_devices.execute()).devices[0].deviceId, 'b');
+  t.mock.timers.tick(1001);
+  await a.list_devices.execute();
+  assert.equal(lists, 3);
+  await a.device_set_volume.execute({ volume: 20 });
+  await a.list_devices.execute();
+  assert.equal(lists, 4);
+  const diag = a.device_get_diagnostics.execute();
+  for (const ms of [0, 50, 100, 200, 250]) {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  }
+  assert.equal((await diag).error, 'offline');
+  assert.deepEqual(polls, [2001, 2051, 2151, 2351, 2601]);
+  await a.list_devices.execute();
+  assert.equal(lists, 5);
 });
 
 test('ask_host_readonly posts directly to target host and polls until completed', async () => {

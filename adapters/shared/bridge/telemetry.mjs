@@ -1,6 +1,7 @@
 // Strictly metadata-only turn telemetry normalization, payload construction,
 // runtime metric tracking, and fire-and-forget beacon delivery for both adapters.
 // Never includes prompt text, assistant replies, or tool arguments/outputs.
+import { safeToolIdentifier } from '../tool-telemetry.mjs';
 
 const MAX_TOKEN_COUNT = 1e9;
 const DEFAULT_BEACON_TIMEOUT_MS = 5000;
@@ -229,25 +230,29 @@ function buildToolSummary(turnTelemetry = {}, toolTrace = null) {
       if (safeK && safeV !== undefined && safeV > 0) failureKinds[safeK] = safeV;
     }
   }
-  const topTools = breakdown
+  const tools = breakdown
     .filter((row) => row && typeof row === 'object')
-    .slice(0, 10)
     .map((row) => {
-      const name = safeToken(row.name || row.toolName || 'tool', 64) || 'tool';
+      const name = safeToolIdentifier(row.tool || row.name || row.toolName) || 'tool';
       const calls = safeInt(row.calls) ?? 0;
-      const failures = safeInt(row.failures) ?? 0;
-      const totalMs = safeInt(row.totalMs ?? row.durationMs, 86_400_000);
+      const failures = row.failures && typeof row.failures === 'object' && !Array.isArray(row.failures)
+        ? Object.values(row.failures).reduce((sum, n) => sum + (safeInt(n) ?? 0), 0)
+        : safeInt(row.failures) ?? 0;
+      const totalMs = safeInt(row.latency?.totalMs ?? row.totalMs ?? row.durationMs, 86_400_000);
+      const maxMs = safeInt(row.latency?.maxMs ?? row.maxMs, 86_400_000) ?? (calls === 1 ? totalMs : undefined);
       const avgMs = safeInt(row.avgMs, 86_400_000) ?? (totalMs !== undefined && calls > 0 ? Math.round(totalMs / calls) : null);
-      return { name, calls, failures, ...(avgMs !== null ? { avgMs } : {}) };
+      return { name, calls, failures, ...(avgMs !== null ? { avgMs } : {}),
+        ...(totalMs !== undefined ? { totalMs } : {}), ...(maxMs !== undefined ? { maxMs } : {}) };
     });
 
   return {
-    calls: safeInt(turnTelemetry.toolCalls ?? toolTrace?.totalCount) ?? 0,
-    failures: safeInt(turnTelemetry.toolFailures) ?? 0,
+    calls: safeInt(turnTelemetry.toolCalls ?? toolTrace?.totalCount) ?? tools.reduce((sum, row) => sum + row.calls, 0),
+    failures: safeInt(turnTelemetry.toolFailures) ?? tools.reduce((sum, row) => sum + row.failures, 0),
     failureKinds,
     loopDetections: safeInt(turnTelemetry.loopDetections) ?? 0,
     traceIncomplete: Boolean(toolTrace?.traceIncomplete || turnTelemetry.toolBreakdownTruncated),
-    topTools,
+    topTools: tools.slice(0, 10),
+    breakdownMs: tools.reduce((sum, row) => row.totalMs === undefined ? sum : (sum ?? 0) + row.totalMs, null),
   };
 }
 
@@ -262,10 +267,8 @@ export function buildTurnTelemetryPayload(ctx = {}) {
   const prepareMs = safeMs(tel.prepareMs);
   const queueWaitMs = safeMs(ctx.queueWaitMs ?? tel.queueWaitMs);
   const approvalWaitMs = safeMs(tel.approvalWaitMs);
-  const breakdownToolMs = Array.isArray(tel.toolBreakdown)
-    ? tel.toolBreakdown.reduce((sum, row) => sum + (safeInt(row?.totalMs ?? row?.durationMs, 86_400_000) || 0), 0)
-    : null;
-  const toolWaitMs = safeMs(tel.toolWaitMs ?? (breakdownToolMs && breakdownToolMs > 0 ? breakdownToolMs : null));
+  const { breakdownMs, ...toolSummary } = buildToolSummary(tel, ctx.toolTrace);
+  const toolWaitMs = safeMs(tel.toolWaitMs) ?? safeMs(breakdownMs);
   const generationMs = totalMs !== null && ttftMs !== null && totalMs >= ttftMs
     ? Math.max(0, totalMs - ttftMs - (toolWaitMs || 0) - (approvalWaitMs || 0))
     : null;
@@ -294,7 +297,7 @@ export function buildTurnTelemetryPayload(ctx = {}) {
       totalMs,
     },
     tokenUsage: normalizeTokenUsage(ctx.tokenUsage || tel.tokenUsage),
-    toolSummary: buildToolSummary(tel, ctx.toolTrace),
+    toolSummary,
     compactionCount: safeInt(tel.compactionCount) ?? 0,
     compactionTokensRemoved: safeInt(tel.compactionTokensRemoved) ?? 0,
     subagentCount: safeInt(tel.subagentCount) ?? 0,

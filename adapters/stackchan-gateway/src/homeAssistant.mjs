@@ -298,12 +298,15 @@ export function createHomeAssistantClient({
   denyKeywords = process.env.STACKCHAN_HA_DENY_KEYWORDS || '',
   fetchImpl = globalThis.fetch,
   timeoutMs = 8000,
+  statesCacheTtlMs = 5000,
   logger = console,
 } = {}) {
   const cleanBaseUrl = validateHomeAssistantUrl(baseUrl);
   const resolvedAuthFile = String(authFile || DEFAULT_HA_AUTH_FILE).trim() || DEFAULT_HA_AUTH_FILE;
   const extraDenyList = parseCsvList(denyKeywords);
   const servicesWithoutResponses = new Set();
+  const ttlMs = Number.isFinite(statesCacheTtlMs) ? Math.max(0, statesCacheTtlMs) : 5000;
+  let states;
 
   function loadToken() {
     const envTok = String(token || '').trim();
@@ -321,6 +324,7 @@ export function createHomeAssistantClient({
   const isEnabled = () => Boolean(cleanBaseUrl && loadToken());
 
   async function haRequest(endpoint, { method = 'GET', body = null } = {}) {
+    if (method !== 'GET') states = null;
     if (!cleanBaseUrl) return { ok: false, error: 'Home Assistant 未配置局域网/环回地址（STACKCHAN_HA_URL）' };
     const authToken = loadToken();
     if (!authToken) return { ok: false, error: 'Home Assistant 尚未配置访问令牌（STACKCHAN_HA_TOKEN）' };
@@ -354,6 +358,7 @@ export function createHomeAssistantClient({
       const msg = err?.name === 'AbortError' ? '连接 Home Assistant 超时' : `连接 Home Assistant 失败：${err?.message || err}`;
       return { ok: false, error: msg };
     } finally {
+      if (method !== 'GET') states = null;
       clearTimeout(timer);
     }
   }
@@ -368,9 +373,24 @@ export function createHomeAssistantClient({
     };
   }
 
+  function getStates({ forControl = false } = {}) {
+    if (!ttlMs) return haRequest('/api/states');
+    const auth = loadToken();
+    // Controls can join a live request, but never authorize from a stale device name or state.
+    if (auth && states?.auth === auth && Date.now() < states.expires
+      && (!forControl || states.expires === Infinity)) return states.promise;
+    const entry = { auth, expires: Infinity };
+    entry.promise = haRequest('/api/states').then((res) => {
+      entry.expires = res.ok && Array.isArray(res.data) ? Date.now() + ttlMs : 0;
+      return res;
+    });
+    states = entry;
+    return entry.promise;
+  }
+
   async function listDevices({ domain = '', query = '', includeSensors = true, includeMediaCapabilities = false, limit = 50 } = {}) {
     if (!isEnabled()) return { ok: false, error: 'Home Assistant 智能家居控制未启用' };
-    const res = await haRequest('/api/states');
+    const res = await getStates();
     if (!res.ok) return res;
     const rawList = Array.isArray(res.data) ? res.data : [];
     const filterDomain = String(domain || '').trim().toLowerCase();
@@ -430,7 +450,7 @@ export function createHomeAssistantClient({
     if (cleanId) return getEntityState(cleanId);
     const cleanQuery = String(query || '').trim().toLowerCase();
     if (!cleanQuery) return { ok: false, error: '请提供设备 entityId 或设备名称 query' };
-    const res = await haRequest('/api/states');
+    const res = await getStates({ forControl: true });
     if (!res.ok) return res;
     const list = Array.isArray(res.data) ? res.data : [];
     const cleanDomain = String(domain || '').trim().toLowerCase();

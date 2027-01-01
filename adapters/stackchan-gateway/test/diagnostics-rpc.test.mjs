@@ -21,11 +21,19 @@ test('logRing redacts secrets and keeps bounded recent entries', () => {
 });
 
 test('gateway.getDiagnostics and hubDeviceSync expose heartbeat diagnostics and execute get_diagnostics RPC', async () => {
-  const gw = createStackChanGateway({ lanPresenceProbe: false });
+  const { createE2eTelemetryStore } = await import('../src/e2eTelemetry.mjs');
+  const store = createE2eTelemetryStore();
+  const gw = createStackChanGateway({ lanPresenceProbe: false, e2eTelemetry: store });
   const diag = gw.getDiagnostics({ logLimit: 10, asrLimit: 5 });
   assert.equal(diag.ok, true);
   assert.ok(diag.audioFrontend);
   assert.ok(Array.isArray(diag.recentLogs));
+  assert.deepEqual(Object.keys(gw.getDiagnostics({ sections: ['logs'] })), ['ok', 'recentLogs']);
+  assert.deepEqual(Object.keys(gw.getDiagnostics({ sections: ['all'] })), Object.keys(diag));
+  for (let i = 0; i < 35; i++) store.record({ ok: true, totalMs: i });
+  assert.equal(gw.getDiagnostics().e2eTelemetry.recent.length, 8);
+  assert.equal(gw.getDiagnostics({ asrLimit: true }).e2eTelemetry.recent.length, 8);
+  assert.equal(gw.getDiagnostics({ sections: ['e2e'], asrLimit: 30 }).e2eTelemetry.recent.length, 30);
 
   const postedBodies = [];
   let beatCount = 0;
@@ -44,7 +52,7 @@ test('gateway.getDiagnostics and hubDeviceSync expose heartbeat diagnostics and 
           async json() {
             return {
               ok: true,
-              commands: [{ commandId: 'cmd_diag_99', action: 'get_diagnostics', payload: { logLimit: 10, asrLimit: 5 } }],
+              commands: [{ commandId: 'cmd_diag_99', action: 'get_diagnostics', payload: { sections: ['audio', 'e2e'], logLimit: 10, asrLimit: 5 } }],
             };
           },
         };
@@ -62,9 +70,57 @@ test('gateway.getDiagnostics and hubDeviceSync expose heartbeat diagnostics and 
   assert.ok(postedBodies[1].commandResults[0].diagnostics.audioFrontend);
   assert.ok(postedBodies[0].diagnostics.e2eTelemetry);
   assert.ok(postedBodies[1].commandResults[0].diagnostics.e2eTelemetry);
+  assert.equal(postedBodies[1].commandResults[0].diagnostics.e2eTelemetry.recent.length, 5);
+  assert.equal(postedBodies[1].commandResults[0].diagnostics.e2eTelemetry.summary.recent, undefined);
+  assert.equal(postedBodies[1].commandResults[0].diagnostics.recentLogs, undefined);
 
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/logRing.mjs'));
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/e2eTelemetry.mjs'));
+});
+
+test('measured zero ranks above missing durations in voice comparisons', async () => {
+  const { compareE2eTelemetryWindows } = await import('../src/e2eTelemetry.mjs');
+  const { after } = compareE2eTelemetryWindows([], [{ toolBreakdown: [
+    { tool: 'unmeasured', calls: 4 }, { tool: 'measured', calls: 1, totalMs: 0 },
+  ] }]);
+  assert.deepEqual(after.byTool.map((item) => item.tool), ['measured', 'unmeasured']);
+});
+
+test('voice telemetry preserves timing without tool content and compares windows by tool and turn', async () => {
+  const { createE2eTelemetryStore, recordGatewayE2eTurn, compareE2eTelemetryWindows } = await import('../src/e2eTelemetry.mjs');
+  const store = createE2eTelemetryStore();
+  const privateText = 'sensitive content';
+  const { record, lastTurn } = recordGatewayE2eTurn(store, {
+    turnStartedAt: 1000, turnMetrics: { firstAudioAt: 1300 }, transcript: privateText,
+    reply: { content: privateText, message: { reasoningMeta: { toolCalls: 3, toolBreakdown: [
+      { tool: 'weather_get', calls: 2, failures: { timeout: 1 }, latency: { totalMs: 500, maxMs: 400 }, args: privateText },
+      { name: 'list_devices', calls: 1, totalMs: 100, output: privateText },
+      { tool: privateText, calls: 2 }, { tool: 'ghp_unsafe', calls: 1 },
+    ] } } }, error: new Error(privateText),
+  });
+  assert.equal(lastTurn.toolWaitMs, 600);
+  assert.equal(record.slowestTool, 'weather_get');
+  assert.equal(record.slowestToolMs, 400);
+  assert.equal(record.toolBreakdown.length, 2);
+  assert.deepEqual(lastTurn.toolBreakdown, record.toolBreakdown);
+  store.record({ ok: true, ttfaMs: 100, toolCalls: 0 });
+  const summary = store.getSummary();
+  assert.equal(summary.toolTurnRatio, 0.5);
+  assert.equal(summary.avgToolCalls, 1.5);
+  assert.equal(summary.series.toolWaitMs.p90, 600);
+  assert.equal(summary.toolFailureRate, 1 / 3);
+  assert.deepEqual(summary.byTool[0], { tool: 'weather_get', calls: 2, failures: 1, totalMs: 500, maxMs: 400, avgMs: 250 });
+  const { delta } = compareE2eTelemetryWindows(store.getRecent(), [
+    { ok: true, ttfaMs: 90, toolBreakdown: [{ tool: 'weather_get', calls: 1, totalMs: 50 }] },
+  ]);
+  assert.equal(delta.ttfaP50Ms, -10);
+  assert.equal(delta.ttfaP90Ms, -210);
+  assert.equal(delta.avgToolCalls, -0.5);
+  assert.equal(delta.toolTurnRatio, 0.5);
+  assert.equal(delta.failureRate, -0.5);
+  assert.equal(delta.byTool[0].totalMs, -450);
+  assert.doesNotMatch(JSON.stringify({ summary, delta, lastTurn }), /sensitive content|ghp_unsafe/);
+  assert.equal(compareE2eTelemetryWindows([], []).delta.ttfaP90Ms, null);
 });
 
 test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and exposes /control/telemetry/e2e', async () => {

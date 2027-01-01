@@ -710,6 +710,7 @@ export function createGatewayAsrTurnHandler({
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry, agentTrace,
         onBeforeFirstSpeech: async () => { await stopActiveCue(); },
+        onFirstReplyDelta: thinkingCue?.toolWaitCueMs ? () => cueHandle?.cancel() : undefined,
         onToolEvent: (ev) => {
           toolStarted = true;
           cueHandle?.triggerToolCue?.(ev);

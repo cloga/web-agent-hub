@@ -2,6 +2,20 @@
 
 Zero-dependency Node.js gateway bridging **StackChan** (xiaozhi-esp32 v2 JSON + StackChan binary frame protocol) to **Web Agent Hub**, with continuous camera ring-buffer sampling, zero-secret Hub Speech Broker (or local Azure Speech) STT/TTS, dynamic session switching, and a stdio MCP server.
 
+## Voice tool latency
+
+Prefer context over tools and batch independent reads in one step. Three calls is a soft target, not a permission grant. Both host adapters schedule overlapping Hub callbacks per turn (`HUB_READONLY_TOOL_CONCURRENCY`, default 4, range 1–8); they cannot parallelize callbacks withheld by an upstream SDK. Writes fence reads. Device lookup snapshots expire after 8 seconds or at turn end; Home Assistant state snapshots expire after 5 seconds. Writes invalidate both relevant snapshots.
+
+Use `list_devices` for compact status (`includeDiagnostics: true` for details). Request just the relevant `device_get_diagnostics` sections, for example `["asr","e2e"]`; omitted sections return all, with 15 log lines and 8 recent turns by default. Narrow `smart_home_list` by `domain`, `query` and `limit`. `STACKCHAN_TOOL_CUE` opts into a single spoken transition on a tool start; handoffs and human decisions remain silent.
+
+The Hub validates diagnostic sections and limits (60 logs, 30 recent samples maximum). RPC results exclude raw transcripts, speaker profiles and local paths. If the 24 KiB result budget is exceeded, `truncated` is set; request fewer sections or samples. Heartbeats and merged relay history retain per-tool timing metadata. A missing duration is distinct from a measured zero.
+
+Set `STACKCHAN_TOOL_WAIT_CUE_MS=2500` for a delayed transition instead of an immediate cue. It defaults to off and does not require `STACKCHAN_TOOL_CUE`. Finishing the last non-silent tool cancels only this short transition. The `STACKCHAN_SLOW_PROGRESS_CUE_MS` fallback runs from the first non-silent tool start (30 seconds by default), even across fast calls and subsequent reply generation. With delayed transitions enabled, the first reply delta cancels both timers. At most one cue plays per turn. Set the Home Assistant client option `statesCacheTtlMs` to `0` to disable snapshot reuse.
+
+Both hosts recognize `voiceTurn: true` even without a prompt prefix, or the StackChan voice prefix before host annotations. They redact secrets and retain the head and tail of long tool results within 12,000 characters (`WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS`, `0` uses the regular host limit). A stricter host limit still applies. Non-voice turns retain the normal 64,000-character default.
+
+Compare local metadata windows with `compareE2eTelemetryWindows(beforeEntries, afterEntries)` from `src/e2eTelemetry.mjs`. Deltas are after minus before. `failureRate` counts failed turns; `toolFailureRate` uses attributed calls. `toolWaitMs` falls back to summed tool durations, which may overlap; use TTFA percentiles for wall-clock impact.
+
 ## Architecture
 
 ```

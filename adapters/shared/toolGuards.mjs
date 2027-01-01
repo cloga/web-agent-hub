@@ -4,6 +4,7 @@
 // Shared host adapters import this module; see each runner for runtime-specific hook seams.
 
 export const DEFAULT_TOOL_OUTPUT_MAX_CHARS = 64_000;
+export const VOICE_TOOL_OUTPUT_MAX_CHARS = 12_000;
 const MIN_POSITIVE_OUTPUT_MAX_CHARS = 4_000;
 const HEAD_RATIO = 0.6;
 const NEWLINE_SNAP_WINDOW = 200;
@@ -74,17 +75,24 @@ function parseBoolEnv(raw, defaultValue) {
 }
 
 function parseMaxCharsEnv(raw, defaultValue) {
-  if (raw === undefined || raw === null || raw === '') return defaultValue;
-  const n = Number(String(raw).trim());
+  const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
   if (!Number.isFinite(n) || n < 0) return defaultValue;
   if (n === 0) return 0;
   return Math.max(MIN_POSITIVE_OUTPUT_MAX_CHARS, Math.floor(n));
 }
 
-export function resolveToolGuardConfig(env = process.env) {
+// Both gateway prefixes use this marker. It selects limits only, never permissions.
+export function isStackChanVoicePrompt(prompt) {
+  return typeof prompt === 'string' && prompt.trimStart().startsWith('[StackChan 语音对话]');
+}
+
+export function resolveToolGuardConfig(env = process.env, { isVoiceTurn = false } = {}) {
+  const maxChars = parseMaxCharsEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_MAX_CHARS, DEFAULT_TOOL_OUTPUT_MAX_CHARS);
+  const voiceMax = parseMaxCharsEnv(env?.WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS, VOICE_TOOL_OUTPUT_MAX_CHARS);
   return {
-    redactOutput: parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_REDACT, false),
-    maxOutputChars: parseMaxCharsEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_MAX_CHARS, DEFAULT_TOOL_OUTPUT_MAX_CHARS),
+    redactOutput: isVoiceTurn || parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_REDACT, false),
+    maxOutputChars: isVoiceTurn && voiceMax ? Math.min(voiceMax, maxChars || Infinity) : maxChars,
+    ...(isVoiceTurn ? { isVoiceTurn: true } : {}),
     inputGuard: parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_INPUT_GUARD, true),
   };
 }
@@ -220,6 +228,15 @@ function sanitizeDshContentField(value, config) {
     return g.changed ? { value: g.text, changed: true, redactedCount: g.redactedCount, truncated: g.truncated } : null;
   }
   if (Array.isArray(value)) {
+    if (config.isVoiceTurn && config.maxOutputChars) {
+      const blocks = value.filter((item) => item?.type === 'text' && typeof item.text === 'string');
+      if (blocks.length > 1 && blocks.reduce((n, item) => n + item.text.length, 0) > config.maxOutputChars) {
+        const g = guardToolOutput(blocks.map((item) => item.text).join('\n'), config);
+        const next = value.flatMap((item) => item?.type !== 'text' || typeof item.text !== 'string' ? [item]
+          : item === blocks[0] ? [{ ...item, text: g.text }] : []);
+        return { value: next, changed: true, redactedCount: g.redactedCount, truncated: g.truncated };
+      }
+    }
     let anyChanged = false;
     let redactedCount = 0;
     let truncated = false;

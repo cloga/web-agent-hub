@@ -18,6 +18,7 @@ export const THINKING_CUE_PHRASES = Object.freeze({
 export const TOOL_CUE_PHRASES = Object.freeze({
   web: '好，我帮你上网查一下。',
   photo: '好，我拍张照看看。',
+  device: '我查一下设备状态。',
   generic: '稍等，我查一下。',
 });
 
@@ -36,6 +37,7 @@ export function classifyToolCueCategory(ev) {
   if (/(?:device_take_photo|take_photo|capture_photo|拍照|摄像头)/.test(combined)) {
     return 'photo';
   }
+  if (['list_devices', 'smart_home_list', 'device_get_diagnostics'].includes(name)) return 'device';
   return 'generic';
 }
 
@@ -64,6 +66,11 @@ export function resolveSlowProgressCueMs(raw) {
   return Math.max(50, Math.min(180_000, Math.round(num)));
 }
 
+export function resolveToolWaitCueMs(raw) {
+  const ms = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+  return Number.isFinite(ms) && ms > 0 ? Math.max(50, Math.min(180_000, Math.round(ms))) : 0;
+}
+
 function normalizePhraseList(list, fallback) {
   const arr = Array.isArray(list)
     ? list.map((s) => String(s || '').trim()).filter(Boolean)
@@ -77,6 +84,7 @@ export function createThinkingCueController({
   downlinkPacing = true,
   downlinkPrebufferFrames = 5,
   delayMs = DEFAULT_THINKING_CUE_DELAY_MS,
+  toolWaitCueMs = 0,
   slowProgressCueMs = DEFAULT_SLOW_PROGRESS_CUE_MS,
   enabled = false,
   toolCueEnabled = false,
@@ -87,6 +95,7 @@ export function createThinkingCueController({
   const isEnabled = Boolean(enabled);
   const isToolCueEnabled = Boolean(toolCueEnabled);
   const effectiveDelayMs = resolveDelayMs(delayMs);
+  const waitMs = resolveToolWaitCueMs(toolWaitCueMs);
   const effectiveSlowCueMs = resolveSlowProgressCueMs(slowProgressCueMs);
   const parsedSuppress = Number(autoListenSuppressMs);
   const safeSuppressMs = Number.isFinite(parsedSuppress) && parsedSuppress >= 0
@@ -143,7 +152,7 @@ export function createThinkingCueController({
 
   function warmPhrase(phrase, { device = null, volume = null } = {}) {
     const clean = String(phrase || '').trim();
-    const allowWarm = (isEnabled && effectiveDelayMs > 0) || isToolCueEnabled || effectiveSlowCueMs > 0;
+    const allowWarm = (isEnabled && effectiveDelayMs > 0) || isToolCueEnabled || waitMs > 0 || effectiveSlowCueMs > 0;
     if (!clean || !allowWarm || !speechProvider?.configured || typeof speechProvider.synthesize !== 'function') {
       return Promise.resolve(null);
     }
@@ -206,8 +215,8 @@ export function createThinkingCueController({
       if (normalPhrases[0]) targets.push(normalPhrases[0]);
       if (toolPhrases[0]) targets.push(toolPhrases[0]);
     }
-    if (isToolCueEnabled) {
-      targets.push(TOOL_CUE_PHRASES.web, TOOL_CUE_PHRASES.photo, TOOL_CUE_PHRASES.generic);
+    if (isToolCueEnabled || waitMs) {
+      targets.push(...Object.values(TOOL_CUE_PHRASES));
     }
     const unique = Array.from(new Set(targets));
     if (unique.length === 0) return Promise.resolve([]);
@@ -225,7 +234,7 @@ export function createThinkingCueController({
   } = {}) {
     const timerActive = isEnabled && effectiveDelayMs > 0;
     const slowCueActive = effectiveSlowCueMs > 0;
-    if (!allowPlayback || (!timerActive && !isToolCueEnabled && !slowCueActive) || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
+    if (!allowPlayback || (!timerActive && !isToolCueEnabled && !waitMs && !slowCueActive) || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
       return {
         cancel() {},
         triggerToolCue() { return false; },
@@ -242,6 +251,8 @@ export function createThinkingCueController({
     let playingPromise = null;
     let timer = null;
     let slowTimer = null;
+    let waitTimer = null;
+    const activeTools = new Map();
     const cueAbort = new AbortController();
 
     const cleanupTurnSignal = () => {
@@ -277,7 +288,9 @@ export function createThinkingCueController({
           }
           let packets = cache.get(key);
           if ((!Array.isArray(packets) || packets.length === 0) && allowOnDemandSynth) {
-            packets = await warmPhrase(phrase, { device, volume });
+            // A cancelled transition must not hold up the real reply on a cold synthesis.
+            packets = await Promise.race([warmPhrase(phrase, { device, volume }),
+              new Promise((resolve) => cueAbort.signal.addEventListener('abort', () => resolve(null), { once: true }))]);
           }
           if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
             return;
@@ -331,17 +344,17 @@ export function createThinkingCueController({
       })();
     };
 
+    const clearTimers = () => {
+      clearTimeout(timer);
+      clearTimeout(waitTimer);
+      clearTimeout(slowTimer);
+      timer = waitTimer = slowTimer = null;
+    };
+
     const cancel = () => {
       if (cancelled) return;
       cancelled = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (slowTimer) {
-        clearTimeout(slowTimer);
-        slowTimer = null;
-      }
+      clearTimers();
       cleanupTurnSignal();
       if (!cueAbort.signal.aborted) {
         cueAbort.abort(new Error('Thinking cue cancelled'));
@@ -354,33 +367,51 @@ export function createThinkingCueController({
         return false;
       }
       const phase = String(ev?.phase || '').trim().toLowerCase();
-      if (phase === 'finish') return false;
+      const id = ev?.ordinal ?? ev?.id;
+      const key = id ?? ev?.name;
+      if (phase === 'finish') {
+        // The Hub's activeCount includes silent tools that must not keep a cue alive.
+        if (waitMs && activeTools.has(key)) {
+          const remaining = activeTools.get(key) - 1;
+          if (remaining) activeTools.set(key, remaining);
+          else activeTools.delete(key);
+          // Only the short cue tracks active tools. The turn can still be waiting for a reply.
+          if (!activeTools.size) {
+            clearTimeout(waitTimer);
+            waitTimer = null;
+          }
+        }
+        return false;
+      }
       const category = classifyToolCueCategory(ev);
+      if (waitMs && (phase === 'start' || ev?.name)) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (!category || category === 'silent') return false;
-      if (isToolCueEnabled) {
+      const speak = (phrase, bubbleText = '') => {
+        clearTimers();
+        if (cancelled || fired || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
+          cleanupTurnSignal();
+          return;
+        }
         fired = true;
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
+        playPhrase(phrase, { allowOnDemandSynth: true, bubbleText });
+      };
+      const phrase = TOOL_CUE_PHRASES[category] || TOOL_CUE_PHRASES.generic;
+      if (waitMs) {
+        if (phase !== 'start' && !ev?.name) return false;
+        activeTools.set(key, id == null ? (activeTools.get(key) || 0) + 1 : 1);
+        if (!waitTimer) {
+          waitTimer = setTimeout(() => speak(phrase), waitMs);
+          waitTimer.unref?.();
         }
-        if (slowTimer) {
-          clearTimeout(slowTimer);
-          slowTimer = null;
-        }
-        const phrase = TOOL_CUE_PHRASES[category] || TOOL_CUE_PHRASES.generic;
-        playPhrase(phrase, { allowOnDemandSynth: true });
+      } else if (isToolCueEnabled) {
+        speak(phrase);
         return true;
       }
       if (slowCueActive && !slowTimer) {
-        slowTimer = setTimeout(() => {
-          slowTimer = null;
-          if (cancelled || fired || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
-            cleanupTurnSignal();
-            return;
-          }
-          fired = true;
-          playPhrase(SLOW_PROGRESS_CUE_PHRASE, { allowOnDemandSynth: true, bubbleText: '还在帮你查，稍等…' });
-        }, effectiveSlowCueMs);
+        slowTimer = setTimeout(() => speak(SLOW_PROGRESS_CUE_PHRASE, '还在帮你查，稍等…'), effectiveSlowCueMs);
         slowTimer.unref?.();
       }
       return false;
@@ -424,6 +455,7 @@ export function createThinkingCueController({
   }
 
   return {
+    toolWaitCueMs: waitMs,
     slowProgressCueMs: effectiveSlowCueMs,
     getCacheSize,
     warmPhrase,

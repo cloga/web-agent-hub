@@ -704,7 +704,7 @@ export async function runStreamingTurnReply({
   hubClient, sessionId, turnId, device, signal, stage, sessionRouter, speakToDevice,
   speechProvider, audioCodec, volume, rate = '', speed = null, pitch = '',
   downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, agentTrace = null,
-  telemetry = null, onBeforeFirstSpeech = null, onToolEvent = null, onBackgroundTimeout = null, logger, agentDispatchAt = Date.now(),
+  telemetry = null, onBeforeFirstSpeech = null, onFirstReplyDelta = null, onToolEvent = null, onBackgroundTimeout = null, logger, agentDispatchAt = Date.now(),
 }) {
   let beforeFirstSpeechCalled = false;
   const ensureBeforeFirstSpeech = typeof onBeforeFirstSpeech === 'function'
@@ -724,17 +724,17 @@ export async function runStreamingTurnReply({
   });
   let waitResult;
   try {
-    waitResult = await waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker: streamingSpeaker, onToolEvent, logger });
+    waitResult = await waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker: streamingSpeaker, onFirstReplyDelta, onToolEvent, logger });
   } catch (err) {
     try { await streamingSpeaker.abort(); } catch { logger?.warn?.('[stackchan-gateway] Failed to stop streaming after voice turn error'); }
     throw err;
   }
-  const { reply, firstRawDeltaAt, observedToolCount } = waitResult;
+  const { reply } = waitResult;
   if (reply?.status === 'timeout') {
     logger?.warn?.(`[stackchan-gateway] Turn reply timed out (reason=${reply.timeoutReason || 'timeout'}, extensions=${reply.leaseExtensions ?? 0}, elapsedMs=${reply.elapsedMs ?? (Date.now() - agentDispatchAt)})`);
   }
   const replyReadyAt = Date.now();
-  const baseAgentMetrics = buildAgentTimingMetrics(reply?.message, { firstRawDeltaAt, agentDispatchAt, replyReadyAt, observedToolCount });
+  const baseAgentMetrics = buildAgentTimingMetrics(reply?.message, { ...waitResult, agentDispatchAt, replyReadyAt });
   if (agentTrace) agentTrace.toolCalls = baseAgentMetrics.toolCalls ?? 0;
   const noSpeechMetrics = { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null };
   if (signal?.aborted || reply.status === 'aborted') {

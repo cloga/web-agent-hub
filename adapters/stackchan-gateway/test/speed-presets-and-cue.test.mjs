@@ -25,6 +25,7 @@ import {
   TOOL_CUE_PHRASES,
   classifyToolCueCategory,
   resolveSlowProgressCueMs,
+  resolveToolWaitCueMs,
   createThinkingCueController,
 } from '../src/thinkingCue.mjs';
 import { resolveFirmwareEmotion, createHardwareController, speakToDevice } from '../src/deviceSpeaker.mjs';
@@ -33,6 +34,7 @@ import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voice
 import { buildVoiceTurnPrompt, VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX } from '../src/streamingSpeaker.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
+import { waitForVoiceTurnReply } from '../src/streamingTurnWait.mjs';
 import { wrapPcm16AsWav } from '../src/speech.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 import { buildGatewayBundle, GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
@@ -886,6 +888,7 @@ test('event-driven tool cue: silent by default, suppresses handoff_to_chief/requ
   assert.equal(classifyToolCueCategory({ name: 'web_search', label: '正在调用 web_search…' }), 'web');
   assert.equal(classifyToolCueCategory({ name: 'device_take_photo', label: '正在拍照…' }), 'photo');
   assert.equal(classifyToolCueCategory({ name: 'powershell', label: '正在执行命令…' }), 'generic');
+  assert.equal(classifyToolCueCategory({ name: 'device_get_diagnostics' }), 'device');
   assert.equal(classifyToolCueCategory({ name: 'handoff_to_chief', label: '正在调用 handoff_to_chief…' }), 'silent');
   assert.equal(classifyToolCueCategory({ name: 'request_human_decision', label: '正在调用 request_human_decision…' }), 'silent');
 
@@ -957,6 +960,7 @@ test('event-driven tool cue: silent by default, suppresses handoff_to_chief/requ
   assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.web), 'warmThinkingCues should pre-warm web tool cue');
   assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.photo), 'warmThinkingCues should pre-warm photo tool cue');
   assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.generic), 'warmThinkingCues should pre-warm generic tool cue');
+  assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.device));
   synthCalls.length = 0;
 
   // Start a turn in auto mode; fire web_search tool -> speaks cached web cue once
@@ -1078,7 +1082,12 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
   assert.equal(envCfg.deepModel, 'deepseek-official/deepseek-v4-pro');
 
   // 2. Compact prompt prefix is dramatically smaller while keeping [StackChan 语音对话] marker
-  assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_COMPACT_PREFIX, 'utf8') < 150);
+  assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_COMPACT_PREFIX, 'utf8') < 360);
+  for (const compact of [false, true]) {
+    const prompt = buildVoiceTurnPrompt('test', { compact, readonlyFrontDesk: true });
+    assert.match(prompt, /直接答，不调工具.*只读查询同一步并行.*≤3次.*不盲目重试.*Chief 一次/);
+    assert.match(prompt, /已启用 Skill/);
+  }
   assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_PREFIX, 'utf8') > 600);
   const compactPrompt = buildVoiceTurnPrompt('讲个笑话', { compact: true, presetHint: SPEED_PRESETS.fast.promptHint });
   assert.equal(compactPrompt, `${VOICE_TURN_PROMPT_COMPACT_PREFIX}\n${SPEED_PRESETS.fast.promptHint}\n\n用户语音：讲个笑话`);
@@ -1194,6 +1203,110 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
 
   await gateway.stop();
   assert.equal(hubClosed, true, 'gateway.stop() must close hubClient persistent PubSub resources');
+});
+
+test('tool wait delay accepts only positive numeric settings', () => {
+  for (const raw of [undefined, null, true, false, '', '  ', [2500], {}, Infinity]) assert.equal(resolveToolWaitCueMs(raw), 0);
+  assert.equal(resolveToolWaitCueMs('2500'), 2500);
+  assert.equal(resolveToolWaitCueMs(1), 50);
+});
+
+for (const calls of [1, 14]) {
+  test(`tool wait: ${calls} fast call(s) preserve the original 30s turn deadline`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { toolWaitCueMs, slowProgressCueMs } = loadConfigFromEnv({ STACKCHAN_TOOL_WAIT_CUE_MS: '2500' });
+    const phrases = [];
+    const device = { conn: { readyState: 'open', sendJson() {} } };
+    const handle = createThinkingCueController({
+      toolWaitCueMs, slowProgressCueMs,
+      speechProvider: { configured: true, async synthesize(phrase) { phrases.push(phrase); return null; } },
+    }).startTurnCue({ device });
+    for (let ordinal = 1; ordinal <= calls; ordinal++) {
+      const tool = { name: 'list_devices', ordinal };
+      handle.triggerToolCue({ ...tool, phase: 'start' });
+      t.mock.timers.tick(2000);
+      handle.triggerToolCue({ ...tool, phase: 'finish' });
+    }
+    t.mock.timers.tick(29_999 - calls * 2000);
+    assert.equal(handle.fired(), false);
+    t.mock.timers.tick(1);
+    await handle.waitForIdle();
+    assert.deepEqual(phrases, [SLOW_PROGRESS_CUE_PHRASE]);
+    handle.triggerToolCue({ name: 'smart_home_list', phase: 'start' });
+    t.mock.timers.tick(30_000);
+    assert.equal(phrases.length, 1);
+  });
+}
+
+test('delayed tool transition is opt-in, ignores fast and silent tools, and drains on the first reply delta', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  assert.equal(loadConfigFromEnv({}).toolWaitCueMs, 0);
+  const config = loadConfigFromEnv({ STACKCHAN_TOOL_WAIT_CUE_MS: '2500', STACKCHAN_SLOW_PROGRESS_CUE_MS: 'off' });
+  const events = [];
+  const device = { id: 'cue', conn: { readyState: 'open', sendJson: (m) => events.push(m), sendBinary() {} },
+    audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60 };
+  const cue = createThinkingCueController({
+    toolWaitCueMs: config.toolWaitCueMs, slowProgressCueMs: config.slowProgressCueMs, downlinkPacing: false,
+    enabled: true, delayMs: 500,
+    speechProvider: { configured: true, synthesize: async () => ({ audio: wrapPcm16AsWav(Buffer.alloc(320)) }) },
+    audioCodec: { encodeAudioToOpus: async () => [Buffer.from([1])] },
+  });
+  const handle = cue.startTurnCue({ device });
+  for (const name of ['handoff_to_chief', 'request_human_decision']) handle.triggerToolCue({ name, phase: 'start' });
+  t.mock.timers.tick(3000);
+  const start = { name: 'list_devices', phase: 'start', ordinal: 1 };
+  handle.triggerToolCue(start);
+  t.mock.timers.tick(2499);
+  handle.triggerToolCue({ ...start, phase: 'finish', activeCount: 2 });
+  t.mock.timers.tick(100);
+  assert.equal(handle.fired(), false);
+  handle.triggerToolCue({ ...start, ordinal: 2 });
+  handle.triggerToolCue({ ...start, ordinal: 3 });
+  handle.triggerToolCue({ ...start, ordinal: 2, phase: 'finish' });
+  t.mock.timers.tick(2499);
+  assert.equal(handle.fired(), false);
+  t.mock.timers.tick(1);
+  assert.equal(handle.fired(), true);
+  await new Promise(setImmediate);
+  handle.cancel();
+  await handle.waitForIdle();
+  assert.equal(events.filter((m) => m.state === 'sentence_start').length, 1);
+  assert.equal(events.filter((m) => m.state === 'stop').length, 1);
+
+  const fast = createThinkingCueController({ toolWaitCueMs: 2500 }).startTurnCue({ device });
+  let firstDeltas = 0;
+  await waitForVoiceTurnReply({
+    speaker: { notifyTool() {}, pushDelta() {} },
+    onToolEvent: fast.triggerToolCue, onFirstReplyDelta() { firstDeltas++; fast.cancel(); },
+    hubClient: {
+      subscribeTurnDeltas(_session, _turn, { onTool, onDelta }) {
+        onTool(start);
+        onDelta({ delta: ' ' });
+        assert.equal(firstDeltas, 0);
+        onDelta({ delta: 'reply' });
+        onDelta({ delta: ' continued' });
+        t.mock.timers.tick(30_000);
+      },
+      waitForTurnReply() { return { status: 'completed' }; },
+    },
+  });
+  assert.equal(fast.fired(), false);
+  assert.equal(firstDeltas, 1);
+
+  const cold = Promise.withResolvers();
+  const pending = createThinkingCueController({
+    toolWaitCueMs: 2500,
+    speechProvider: { configured: true, synthesize: () => cold.promise },
+  }).startTurnCue({ device });
+  pending.triggerToolCue(start);
+  t.mock.timers.tick(2500);
+  assert.equal(pending.fired(), true);
+  pending.cancel();
+  await pending.waitForIdle();
+  cold.resolve(null);
+  t.mock.timers.tick(30_000);
+  await new Promise(setImmediate);
+  assert.equal(events.filter((m) => m.state === 'sentence_start').length, 1);
 });
 
 test('slow progress cue defaults to 30s, fires once during slow tool calls, ignores silent tools, and cancels cleanly', async () => {

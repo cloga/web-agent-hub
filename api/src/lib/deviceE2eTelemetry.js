@@ -1,5 +1,7 @@
 'use strict';
 
+const { safeToolIdentifier } = require('./toolTelemetry');
+
 const MAX_STORED_E2E_HISTORY = 50;
 const RECENT_SUMMARY_LIMIT = 8;
 const ALLOWED_PRESETS = new Set(['fast', 'balanced', 'deep']);
@@ -33,8 +35,7 @@ function sanitizeSafeMapKey(raw, maxLen = 80) {
 }
 
 function sanitizeBoundedNonNegInt(value, max = 1_000_000) {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
-  const n = Number(value);
+  const n = typeof value === 'string' && value.trim() ? Number(value) : value;
   if (!Number.isFinite(n) || n < 0) return null;
   return Math.min(max, Math.round(n));
 }
@@ -63,13 +64,13 @@ function summarizeLatencySeries(values) {
   };
 }
 
-function sanitizeLatencySeries(raw) {
+function sanitizeLatencySeries(raw, maxMs = 3_600_000) {
   if (!isPlainObjectLocal(raw)) return null;
   return {
     count: sanitizeBoundedNonNegInt(raw.count) ?? 0,
-    p50: sanitizeBoundedNonNegInt(raw.p50, 3_600_000),
-    p90: sanitizeBoundedNonNegInt(raw.p90, 3_600_000),
-    avg: sanitizeBoundedNonNegInt(raw.avg, 3_600_000),
+    p50: sanitizeBoundedNonNegInt(raw.p50, maxMs),
+    p90: sanitizeBoundedNonNegInt(raw.p90, maxMs),
+    avg: sanitizeBoundedNonNegInt(raw.avg, maxMs),
   };
 }
 
@@ -112,6 +113,71 @@ function sanitizePauseSummary(raw) {
   return summary;
 }
 
+const MAX_TOOL_MS = 86_400_000;
+
+function sanitizeToolRows(raw, summary = false) {
+  if (!Array.isArray(raw)) return [];
+  const rows = new Map();
+  for (const item of raw.slice(0, summary ? 10 : 16)) {
+    if (!isPlainObjectLocal(item)) continue;
+    const tool = safeToolIdentifier(item.tool);
+    const calls = sanitizeBoundedNonNegInt(item.calls, summary ? 1_000_000 : 1000);
+    if (!tool || !calls || rows.has(tool)) continue;
+    rows.set(tool, {
+      tool, calls, failures: Math.min(calls, sanitizeBoundedNonNegInt(item.failures) ?? 0),
+      totalMs: sanitizeBoundedNonNegInt(item.totalMs, summary ? MAX_TOOL_MS * 2000 : MAX_TOOL_MS),
+      maxMs: sanitizeBoundedNonNegInt(item.maxMs, MAX_TOOL_MS),
+      ...(summary ? { avgMs: sanitizeBoundedNonNegInt(item.avgMs, MAX_TOOL_MS) } : {}),
+    });
+  }
+  return [...rows.values()];
+}
+
+function sanitizeVoiceToolTiming(raw) {
+  const toolBreakdown = sanitizeToolRows(raw.toolBreakdown);
+  const toolWaitMs = sanitizeBoundedNonNegInt(raw.toolWaitMs, MAX_TOOL_MS);
+  const slowestTool = safeToolIdentifier(raw.slowestTool);
+  const slowestToolMs = sanitizeBoundedNonNegInt(raw.slowestToolMs, MAX_TOOL_MS);
+  return {
+    ...(toolBreakdown.length ? { toolBreakdown } : {}),
+    ...(toolWaitMs !== null ? { toolWaitMs } : {}),
+    ...(slowestTool ? { slowestTool, slowestToolMs } : {}),
+  };
+}
+
+function sanitizeToolRates(raw) {
+  const rates = {};
+  for (const key of ['toolTurnRatio', 'avgToolCalls', 'failureRate', 'toolFailureRate']) {
+    const n = raw[key];
+    if (n === null || (Number.isFinite(n) && n >= 0 && n <= (key === 'avgToolCalls' ? 1000 : 1))) rates[key] = n;
+  }
+  return rates;
+}
+
+function summarizeVoiceTools(entries) {
+  const tools = new Map();
+  let attributedCalls = 0;
+  let failures = 0;
+  for (const item of entries) {
+    for (const row of item.toolBreakdown ?? []) {
+      const tool = tools.get(row.tool) ?? { tool: row.tool, calls: 0, failures: 0, totalMs: null, maxMs: null };
+      tool.calls += row.calls;
+      tool.failures += row.failures;
+      attributedCalls += row.calls;
+      failures += row.failures;
+      if (row.totalMs !== null) tool.totalMs = (tool.totalMs ?? 0) + row.totalMs;
+      if (row.maxMs !== null) tool.maxMs = Math.max(tool.maxMs ?? 0, row.maxMs);
+      tools.set(row.tool, tool);
+    }
+  }
+  return {
+    toolFailureRate: attributedCalls ? failures / attributedCalls : null,
+    byTool: [...tools.values()]
+      .sort((a, b) => (b.totalMs ?? -1) - (a.totalMs ?? -1) || b.calls - a.calls || a.tool.localeCompare(b.tool))
+      .slice(0, 10).map((row) => ({ ...row, avgMs: row.totalMs === null ? null : Math.round(row.totalMs / row.calls) })),
+  };
+}
+
 function sanitizeE2eRecentRecord(raw) {
   if (!isPlainObjectLocal(raw)) return null;
   const errText = cleanText(raw.error, 120);
@@ -119,7 +185,7 @@ function sanitizeE2eRecentRecord(raw) {
   return {
     ts: sanitizeIsoLocal(raw.ts),
     ok: Boolean(raw.ok),
-    ...(errText ? { error: errText } : {}),
+    ...(errText ? { error: 'turn_failed' } : {}),
     ...(vadMethod ? { vadMethod } : {}),
     asrProvider: cleanText(raw.asrProvider, 40),
     asrModel: cleanText(raw.asrModel, 80),
@@ -136,6 +202,7 @@ function sanitizeE2eRecentRecord(raw) {
     agentTtftMs: sanitizeBoundedNonNegInt(raw.agentTtftMs, 3_600_000),
     agentTotalMs: sanitizeBoundedNonNegInt(raw.agentTotalMs, 3_600_000),
     toolCalls: sanitizeBoundedNonNegInt(raw.toolCalls, 1000),
+    ...sanitizeVoiceToolTiming(raw),
     replyChars: sanitizeBoundedNonNegInt(raw.replyChars, 100_000) ?? 0,
     ttsProvider: cleanText(raw.ttsProvider, 40),
     ttsVoice: cleanText(raw.ttsVoice, 80),
@@ -160,6 +227,7 @@ function sanitizeE2eTelemetry(raw) {
     sttMs: sanitizeLatencySeries(seriesRaw.sttMs),
     agentTtftMs: sanitizeLatencySeries(seriesRaw.agentTtftMs),
     agentTotalMs: sanitizeLatencySeries(seriesRaw.agentTotalMs),
+    toolWaitMs: sanitizeLatencySeries(seriesRaw.toolWaitMs, MAX_TOOL_MS),
     ttsFirstMs: sanitizeLatencySeries(seriesRaw.ttsFirstMs),
     ttfaMs: sanitizeLatencySeries(seriesRaw.ttfaMs),
     totalMs: sanitizeLatencySeries(seriesRaw.totalMs),
@@ -229,6 +297,8 @@ function sanitizeE2eTelemetry(raw) {
     failed: sanitizeBoundedNonNegInt(raw.failed) ?? 0,
     streamedCount: sanitizeBoundedNonNegInt(raw.streamedCount) ?? 0,
     toolTurnCount: sanitizeBoundedNonNegInt(raw.toolTurnCount) ?? 0,
+    ...sanitizeToolRates(raw),
+    byTool: sanitizeToolRows(raw.byTool, true),
     ...sanitizePauseSummary(raw),
     ...(isPlainObjectLocal(raw.lastTurn) ? { lastTurn: sanitizeE2eRecentRecord(raw.lastTurn) } : {}),
     series,
@@ -260,7 +330,10 @@ function mergeE2eHistory(existingHistory, incomingRecords, { cap = MAX_STORED_E2
       if (!rec || !rec.ts) continue;
       const key = buildE2eDedupKey(rec);
       const previous = byKey.get(key);
-      byKey.set(key, previous ? { ...sanitizePlaybackPause(previous), ...rec } : rec);
+      byKey.set(key, previous ? {
+        ...sanitizePlaybackPause(previous), ...sanitizeVoiceToolTiming(previous), ...rec,
+        toolCalls: rec.toolCalls ?? previous.toolCalls,
+      } : rec);
     }
   };
   ingest(existingHistory);
@@ -275,7 +348,7 @@ function mergeE2eHistory(existingHistory, incomingRecords, { cap = MAX_STORED_E2
 }
 
 function summarizeE2eHistory(history) {
-  const entries = Array.isArray(history) ? history : [];
+  const entries = Array.isArray(history) ? history.map(sanitizeE2eRecentRecord).filter(Boolean) : [];
   if (entries.length === 0) return null;
   let okCount = 0;
   let failedCount = 0;
@@ -407,6 +480,10 @@ function summarizeE2eHistory(history) {
     failed: failedCount,
     streamedCount,
     toolTurnCount,
+    toolTurnRatio: toolTurnCount / entries.length,
+    avgToolCalls: entries.reduce((sum, entry) => sum + (entry.toolCalls ?? 0), 0) / entries.length,
+    failureRate: failedCount / entries.length,
+    ...summarizeVoiceTools(entries),
     ...pauseCounts,
     pauseBreakdown,
     series: {
@@ -415,6 +492,7 @@ function summarizeE2eHistory(history) {
       sttMs: summarizeLatencySeries(sttList),
       agentTtftMs: summarizeLatencySeries(agentTtftList),
       agentTotalMs: summarizeLatencySeries(agentTotalList),
+      toolWaitMs: summarizeLatencySeries(entries.map((item) => item.toolWaitMs)),
       ttsFirstMs: summarizeLatencySeries(ttsFirstList),
       ttfaMs: summarizeLatencySeries(ttfaList),
       totalMs: summarizeLatencySeries(totalList),
@@ -457,6 +535,7 @@ function buildLastTurnFromE2eRecord(rec) {
     ...(rec.ttsUnderruns !== null && rec.ttsUnderruns !== undefined ? { ttsUnderruns: rec.ttsUnderruns } : {}),
     ...(rec.ttsMaxGapMs !== null && rec.ttsMaxGapMs !== undefined ? { ttsMaxGapMs: rec.ttsMaxGapMs } : {}),
     ...sanitizePlaybackPause(rec),
+    ...sanitizeVoiceToolTiming(rec),
     ...(rec.toolCalls !== null && rec.toolCalls !== undefined ? { toolCalls: rec.toolCalls } : {}),
     streamed: Boolean(rec.streamed),
     spokenSentences: rec.spokenSentences ?? 0,
@@ -471,6 +550,11 @@ function resolveEffectiveE2eTelemetry(liveE2e, history, { hasExternalRecords = f
     return summarizeE2eHistory(safeHistory);
   }
   const liveRecent = Array.isArray(liveE2e.recent) ? liveE2e.recent : [];
+  // A legacy heartbeat can replay the same turns without their stored timing.
+  if (safeHistory.length === liveTotal && !liveE2e.byTool?.length && safeHistory.some((r) => r.toolBreakdown?.length)) {
+    const keys = new Set(safeHistory.map(buildE2eDedupKey));
+    if (liveRecent.every((r) => keys.has(buildE2eDedupKey(r)))) return summarizeE2eHistory(safeHistory);
+  }
   if (liveRecent.length > 0) {
     const liveRecentKeys = new Set(liveRecent.map(buildE2eDedupKey));
     const minLiveRecentMs = Math.min(...liveRecent.map((r) => Date.parse(r?.ts || '') || Infinity));
@@ -495,7 +579,10 @@ function mergeEffectiveTelemetry(liveTelemetry, effectiveE2e) {
   const liveLastMs = Date.parse(liveLast?.updatedAt || '') || 0;
   const lastTurn = (!liveLast || latestRecMs > liveLastMs)
     ? (buildLastTurnFromE2eRecord(latestRec) || liveLast)
-    : latestRecMs === liveLastMs ? { ...sanitizePlaybackPause(latestRec), ...liveLast } : liveLast;
+    : latestRecMs === liveLastMs ? {
+      ...sanitizePlaybackPause(latestRec), ...sanitizeVoiceToolTiming(latestRec),
+      ...(latestRec.toolCalls != null ? { toolCalls: latestRec.toolCalls } : {}), ...liveLast,
+    } : liveLast;
   return {
     turns: Math.max(liveTelemetry?.turns ?? 0, effectiveE2e.total),
     sttErrors: liveTelemetry?.sttErrors ?? 0,
@@ -521,6 +608,7 @@ module.exports = {
   summarizeLatencySeries,
   sanitizeLatencySeries,
   sanitizePlaybackPause,
+  sanitizeVoiceToolTiming,
   sanitizeE2eRecentRecord,
   sanitizeE2eTelemetry,
   buildE2eDedupKey,

@@ -30,6 +30,23 @@ test('toolGuards: resolveToolGuardConfig defaults and env overrides', () => {
 
 // Build synthetic secret tokens dynamically so static credential scanners never flag test source.
 const fakeGhToken = () => ['ghp', '1234567890abcdefghijklmnopQRSTUV'].join('_');
+
+test('voice budget is configurable, respects tighter host limits and spans DSH text blocks', () => {
+  const voice = { isVoiceTurn: true };
+  assert.equal(resolveToolGuardConfig({ WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS: '   ' }, voice).maxOutputChars, 12_000);
+  const config = resolveToolGuardConfig({ WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS: '6000' }, voice);
+  const result = { content: [
+    { type: 'text', text: `start ${fakeGhToken()} ${'x'.repeat(5000)}` },
+    { type: 'image', data: 'image' },
+    { type: 'text', text: `${'y'.repeat(5000)} end` },
+  ] };
+  guardDshToolResult(result, config);
+  const text = result.content.map((item) => item.text).join('');
+  assert.ok(text.length <= 6000);
+  assert.match(text, /^start \[REDACTED:GITHUB_TOKEN\][\s\S]*truncated[\s\S]* end$/);
+  assert.ok(result.content.some((item) => item.type === 'image'));
+  assert.equal(resolveToolGuardConfig({ WEB_AGENT_HUB_TOOL_OUTPUT_MAX_CHARS: '5000' }, voice).maxOutputChars, 5000);
+});
 const fakeGhPat = () => ['github', 'pat', '11ABCDEFGH', '0123456789abcdefghijklmnop'].join('_');
 const fakeApiKey = () => ['sk', 'proj', 'abcdefghijklmnopqrstuvwxyz123456'].join('-');
 const fakeAwsKey = () => ['AKIA', 'IOSFODNN7EXAMPLE'].join('');

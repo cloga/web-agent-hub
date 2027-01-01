@@ -178,7 +178,7 @@ export function createHubToolRegistry({
                 console.warn(`[dsh-web-agent-hub] image route resolution failed: ${capabilityError}`);
                 return false;
               }));
-              const supported = isHubImageTool(toolName) ? await resolveImageSupport() : false;
+              let supported = false;
               let prepared = false;
               const prepareImageOutput = async (result) => {
                 prepared = true;
@@ -188,7 +188,17 @@ export function createHubToolRegistry({
                   workspaceDir: active?.workspaceDir, supported: imageSupported, capabilityError, signal: imageExec.signal,
                 });
               };
-              let res = await liveSpec.execute(args || {}, { imageInputSupported: supported, prepareImageOutput });
+              const run = async () => {
+                if (isHubImageTool(toolName)) supported = await resolveImageSupport();
+                imageExec.signal?.throwIfAborted();
+                if (active && (activeByDshSession.get(dshSessionId) !== active || (spec.turnBound && !active.ownsTool(spec)))) {
+                  return { ok: false, code: 'TURN_INACTIVE', error: 'The bound DSH prompt is not active.' };
+                }
+                return liveSpec.execute(args || {}, { imageInputSupported: supported, prepareImageOutput, signal: imageExec.signal });
+              };
+              let res = active?.hubExecutor
+                ? await active.hubExecutor.execute({ name: toolName, args: args || {}, run })
+                : await run();
               if (!prepared) {
                 if (typeof res === 'string') {
                   try {

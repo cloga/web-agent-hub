@@ -203,12 +203,15 @@ export function coalesceSpokenSentences(sentences, {
   return merged;
 }
 
+const VOICE_TOOL_DISCIPLINE = '已有上下文或常识足够就直接答，不调工具；必要时独立只读查询同一步并行，常规轮次尽量≤3次。相同工具或设备调用失败不盲目重试，报错或按权限转交 Chief 一次。';
+
 export const VOICE_TURN_PROMPT_PREFIX =
   '[StackChan 语音对话] 请保持正常思考深度，但回复请用自然口语、直接给结论（优先 1~3 句，避免长列表、表格和 Markdown 格式）；调用工具排查期间不要输出中间进度或英文过程说明，直接静默执行工具，最后只输出最终口语结论；如需展示长内容请简述要点并提示在网页端查看。'
+  + VOICE_TOOL_DISCIPLINE
   + '（本机内置免等待语音口令：声纹「记住我的声音，我是XXX / 开启声纹过滤 / 关闭声纹过滤 / 清空声纹」、控制「大声点 / 小声点 / 换个音色 / 看我 / 回正 / 暂停 / 继续 / 闭嘴 / 新开对话 / 玩狼人杀 / 你会哪些口令」，需要深入思考时直接说「认真想想…」，用户询问用法时可直接告知。）';
 
 export const VOICE_TURN_PROMPT_COMPACT_PREFIX =
-  '[StackChan 语音对话] 自然口语简答，无 Markdown；工具调用静默执行仅说最终结论。';
+  '[StackChan 语音对话] 自然口语简答，无 Markdown；工具调用静默执行仅说最终结论。' + VOICE_TOOL_DISCIPLINE;
 
 export const VOICE_FRONT_DESK_HINT =
   '你当前作为只读语音前台运行（已启用 Skill）：非隐私的本地/跨机只读查询、日志/PR状态诊断以及只读查询类 Skill 请直接完成并口语总结（需跨机协同查状态时调 handoff_to_chief(scope="readonly", waitForReply=false) 零阻塞转后台，提交后立刻 1~2 句口语回复并结束本轮，严禁在同一轮调用 read_chief_handoff_result 轮询等待）；遇到查看或操作手机、改代码、修 Bug、提 PR、部署运维、重型写文件类 Skill（如生成 PPT/Word/动画/游戏），或涉及财务实盘、公司机密、个人隐私的查询时，绝不自己动手也不公放敏感明细，调用 handoff_to_chief(scope="action") 零阻塞提交到「待你拍板」，且向公开仓库转交需求时严禁带入家人姓名、住址或个人隐私。';

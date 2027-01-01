@@ -1,3 +1,5 @@
+import { toolIdentifier } from './toolTiming.mjs';
+
 const PUBSUB_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const PUBSUB_DEFAULT_TTL_MS = 55 * 60 * 1000;
 
@@ -27,12 +29,18 @@ function dispatchPubSubEnvelope(env, { safeId, turnId, onDelta, onTool, onActivi
     if (turnId && env.turnId && env.turnId !== turnId) return;
     if (typeof onTool === 'function') {
       try {
+        const step = payload.step;
+        const status = ['running', 'success', 'failed', 'finished'].includes(step?.status) ? step.status : '';
         onTool({
           label: typeof payload.label === 'string' ? payload.label : '',
           totalCount: Number.isFinite(Number(payload.totalCount)) ? Number(payload.totalCount) : 0,
           activeCount: Number.isFinite(Number(payload.activeCount)) ? Number(payload.activeCount) : 0,
-          phase: typeof payload.step?.phase === 'string' ? payload.step.phase : (typeof payload.phase === 'string' ? payload.phase : ''),
-          name: typeof payload.step?.name === 'string' ? payload.step.name : (typeof payload.name === 'string' ? payload.name : ''),
+          phase: status ? (status === 'running' ? 'start' : 'finish')
+            : typeof step?.phase === 'string' ? step.phase : (typeof payload.phase === 'string' ? payload.phase : ''),
+          name: toolIdentifier(step?.name || payload.name || step?.label),
+          ...(status ? { status } : {}),
+          ...(Number.isInteger(step?.ordinal) ? { ordinal: step.ordinal, revision: step.revision } : {}),
+          ...(Number.isInteger(step?.durationMs) ? { durationMs: step.durationMs } : {}),
         });
       } catch {
         // Keep subscription resilient if caller callback throws

@@ -184,7 +184,7 @@ test('buildGlobalConnectorTools dispatches smart_home_list, smart_home_control, 
           data: {
             ok: true,
             status: 'completed',
-            result: { ok: true, count: 1, devices: [{ entityId: 'light.study', name: '书房灯', state: 'off' }] },
+            result: { ok: true, count: 1, devices: [{ entityId: 'light.study', name: '书房灯', state: 'off', unit: '', protected: false, brightnessPct: 0 }] },
           },
         };
       }
@@ -233,7 +233,7 @@ test('buildGlobalConnectorTools dispatches smart_home_list, smart_home_control, 
   const listRes = await tools.get('smart_home_list').execute({ domain: 'light', query: '书房', limit: 10 });
   assert.equal(listRes.ok, true);
   assert.equal(listRes.count, 1);
-  assert.equal(listRes.devices[0].entityId, 'light.study');
+  assert.deepEqual(listRes.devices[0], { entityId: 'light.study', name: '书房灯', state: 'off', protected: false, brightnessPct: 0 });
 
   const ctrlRes = await tools.get('smart_home_control').execute({
     entityId: 'light.study',
