@@ -283,14 +283,8 @@ export function createHubSpeechProvider({
     }
     const rawCaps = capabilitiesCache?.data || null;
     if (restOnly) {
-      if (rawCaps?.providers && typeof rawCaps.providers === 'object') {
-        const azureInfo = rawCaps.providers.azure;
-        if (azureInfo && azureInfo.configured === false) return '';
-        if (azureInfo && azureInfo.configured === true && !asrCircuit.isTripped('azure')) return 'azure';
-        return '';
-      }
-      if (asrCircuit.isTripped('volcengine') && !asrCircuit.isTripped('azure')) return 'azure';
-      return 'auto';
+      // Azure is the only REST backend; a cold cache isn't an explicit opt-out.
+      return rawCaps?.providers?.azure?.configured === false || asrCircuit.isTripped('azure') ? '' : 'azure';
     }
     const avail = rawCaps?.providers
       ? ASR_CIRCUIT_PROVIDERS.filter((p) => isCapabilityProviderUsable(rawCaps, p))

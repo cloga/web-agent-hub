@@ -5,7 +5,20 @@ import path from 'node:path';
 
 const DEFAULT_MAX_ENTRIES = 100;
 const DEFAULT_MAX_LOG_BYTES = 1024 * 1024;
-const DISK_REASONS = /^(?:fallback:)?(?:empty|empty_transcript|no_final_phrase|missing_final|aborted|ws_error|ws_closed|ws_timeout|timeout|finish_timeout)$/;
+const DISK_REASONS = /^(?:fallback:)?(?:empty|empty_transcript|no_final_phrase|missing_final|aborted|ws_error|ws_closed|ws_timeout|timeout|finish_timeout|retry_failed|stream_unavailable|asr_error|provider_status)$/;
+const RETRY_REASONS = new Set(['ws_error', 'ws_closed', 'ws_timeout', 'timeout', 'finish_timeout']);
+
+function attemptMetrics(raw) {
+  const retryCount = raw.retryCount === 1 ? 1 : 0;
+  const fallbackReason = typeof raw.fallbackReason === 'string' && DISK_REASONS.test(raw.fallbackReason)
+    ? raw.fallbackReason : 'asr_error';
+  return {
+    retryCount,
+    retrySucceeded: retryCount === 1 && raw.retrySucceeded === true,
+    ...(retryCount && RETRY_REASONS.has(raw.retryReason) ? { retryReason: raw.retryReason } : {}),
+    ...(raw.fallbackUsed ? { fallbackReason } : {}),
+  };
+}
 
 /**
  * Detect whether a streaming partial transcript revised/retracted earlier text
@@ -110,6 +123,7 @@ export function normalizeAsrTelemetryRecord(raw = {}, nowImpl = Date.now) {
     ...(raw.mode ? { mode: String(raw.mode) } : {}),
     ...(raw.noiseSuppression === 0 || raw.noiseSuppression === 1 ? { noiseSuppression: raw.noiseSuppression } : {}),
     ...segmentMetrics(raw),
+    ...attemptMetrics(raw),
     usedStreaming: Boolean(raw.usedStreaming),
     fallbackUsed: Boolean(raw.fallbackUsed),
     ok: Boolean(raw.ok),
@@ -199,9 +213,10 @@ export function createAsrTelemetryStore({
     logWarned = true;
     logger?.warn?.(`[asr-telemetry] local JSONL persistence failed (${err?.code || 'write_failed'})`);
   }
-  function diskLine({ reason, errorCode, lastPartial: _omittedPartial, ...record }) {
+  function diskLine({ reason, errorCode, lastPartial: _omittedPartial, retryReason, fallbackReason, ...record }) {
     return `${JSON.stringify({
       ...record,
+      ...attemptMetrics({ ...record, retryReason, fallbackReason }),
       ...(reason ? { reason: DISK_REASONS.test(reason) ? reason : record.ok ? 'provider_status' : 'asr_error' } : {}),
       ...(errorCode ? { errorCode: /^[A-Z][A-Z_0-9]{0,63}$/.test(errorCode) ? errorCode : 'provider_error' } : {}),
     })}\n`;
@@ -280,12 +295,15 @@ export function createAsrTelemetryStore({
     let okCount = 0;
     let failedCount = 0;
     let fallbackCount = 0;
+    let retries = 0, retrySuccesses = 0;
     let emptyCount = 0;
 
     for (const item of entries) {
       if (item.ok) okCount += 1;
       else failedCount += 1;
       if (item.fallbackUsed) fallbackCount += 1;
+      retries += item.retryCount;
+      if (item.retrySucceeded) retrySuccesses++;
       if (item.ok && item.textChars === 0) emptyCount += 1;
 
       const key = item.model && item.model !== item.provider
@@ -349,6 +367,10 @@ export function createAsrTelemetryStore({
       total: entries.length,
       ok: okCount,
       failed: failedCount,
+      failureRate: entries.length ? failedCount / entries.length : 0,
+      retries,
+      retrySuccesses,
+      retrySuccessRate: retries ? retrySuccesses / retries : 0,
       fallbacks: fallbackCount,
       emptyCount,
       logFile: resolvedLogFile || null,
@@ -409,6 +431,11 @@ export function recordGatewayAsrTurn(store, {
   const streamingDenoise = denoiseMetrics.denoiseMode === 'utterance' && streamRes?.metrics?.denoiseMode
     ? normalizeDenoiseMetrics(streamRes.metrics) : null;
   const lastPartial = String(streamRes?.lastPartial || base?.lastPartial || '').trim();
+  const fallbackUsed = Boolean(usedFallback || base?.fallbackUsed);
+  const attempts = attemptMetrics({
+    ...streamRes?.metrics, fallbackUsed,
+    fallbackReason: streamRes?.metrics?.fallbackReason || streamRes?.reason || (streamRes ? 'asr_error' : 'stream_unavailable'),
+  });
   const rec = store.record({
     provider,
     model,
@@ -417,7 +444,8 @@ export function recordGatewayAsrTurn(store, {
     noiseSuppression: base?.noiseSuppression,
     ...segmentMetrics(streamRes?.metrics ?? {}),
     usedStreaming: Boolean(base && base.usedStreaming !== false),
-    fallbackUsed: Boolean(usedFallback || base?.fallbackUsed),
+    fallbackUsed,
+    ...attempts,
     ok,
     reason,
     errorCode: base?.errorCode || streamRes?.metrics?.errorCode || '',
@@ -442,6 +470,7 @@ export function recordGatewayAsrTurn(store, {
     asrModel: rec.model,
     asrUsedStreaming: rec.usedStreaming,
     asrFallback: rec.fallbackUsed,
+    ...attempts,
     ...segmentMetrics(rec),
     audioDurationMs: rec.audioDurationMs,
     sttMs: rec.totalMs,

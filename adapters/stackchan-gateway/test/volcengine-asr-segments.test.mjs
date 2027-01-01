@@ -184,11 +184,12 @@ test('default finish budget accepts a late 20s final; explicit deadlines still b
   assert.equal((await bounded).reason, 'timeout');
 });
 
-test('a failed single segment gets one Azure attempt before partial promotion, and abort cancels a pending recovery', async () => {
+test('fixed Volcengine with confirmed Azure gets one segment recovery before partial promotion, abort cancels it', async () => {
   const calls = [];
   const failures = [];
   const provider = {
-    configured: true, getAsrProvider: () => 'auto',
+    configured: true, getAsrProvider: () => 'volcengine',
+    getCachedCapabilities: () => ({ providers: { azure: { configured: true } } }),
     recordAsrFailure: (name) => failures.push(name),
     usageTracker: createCapabilityUsageTracker(),
     transcribe: async (wav) => {
@@ -220,6 +221,8 @@ test('a failed single segment gets one Azure attempt before partial promotion, a
   await next.session.flush();
   next.ws.fail();
   const pending = next.session.finish();
+  await flushMicrotasks();
+  next.instances[1].fail();
   await flushMicrotasks();
   assert.equal(calls.length, 2);
   next.session.abort();
@@ -358,7 +361,7 @@ test('auto: three real Volcengine failures yield one gateway REST call each, the
         if (backends.length === 1) this.receiveJson({ type: 'session.failed', error: { code: 'invalid_value', message: 'rejected' } });
         else this.receiveJson({ type: 'session.created' });
       } else if (type === 'session.close') {
-        if (backends.length === 2) this.fail('connection lost');
+        if ([2, 3, 5].includes(backends.length)) this.fail('connection lost');
         else partial(this, 'a', 'not final');
       }
     }
@@ -416,12 +419,13 @@ test('auto: three real Volcengine failures yield one gateway REST call each, the
       assert.equal(record.usedStreaming, false);
       assert.equal(record.partialSafetyNetUsed, false);
       assert.equal(record.finalSegmentsCount, 0);
+      assert.equal(record.retryCount, turn === 1 ? 0 : 1);
     }
   }
   assert.deepEqual(calls, ['azure', 'azure', 'azure']);
-  assert.deepEqual(backends, ['volcengine', 'volcengine', 'volcengine', 'azure']);
+  assert.deepEqual(backends, [...Array(5).fill('volcengine'), 'azure']);
   const usage = speech.usageTracker.peekDelta().items.find((row) => row.provider === 'volcengine');
-  assert.deepEqual([usage.calls, usage.errors, usage.units, usage.audioDurationMs], [3, 3, 32000, 1000]);
+  assert.deepEqual([usage.calls, usage.errors, usage.units, usage.audioDurationMs], [5, 5, 64000, 2000]);
 });
 
 test('auto delegates zero-final rollover failure once, without hiding the WS failure behind a partial', async () => {

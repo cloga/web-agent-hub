@@ -1,5 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
 import { parseSpeechVoiceCommand } from './speech.mjs';
+import { resolveAutoRestFallbackProvider } from './streamingAsr.mjs';
 import { classifySpeechError, formatTurnError, syncDiagnosticsLastError, toStreamError, isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
@@ -77,6 +78,7 @@ export function createGatewayAsrTurnHandler({
   async function runUtteranceStt({ device, rawChunks, asrSession, capture, abortController, turnStartedAt, vadMethod, priorAudioMs, livenessProbePromise = null }) {
     let lastAttemptedAsr = String(asrSession?.backend || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
     let lastStreamRes = null;
+    let usedFallback = false;
     let wavLen = 0;
     const prep = createUtteranceAudioPrep({ rawChunks, device, codec: audioCodec, audioFrontend, capture, lastDiagnostics, logger });
     const ensureUplinkWav = prep.ensure;
@@ -117,6 +119,7 @@ export function createGatewayAsrTurnHandler({
         ? await asrSession.finish({ signal: abortController.signal }).catch((err) => { streamErr = err; return null; })
         : null;
       lastStreamRes = streamRes;
+      if (abortController.signal.aborted || streamRes?.reason === 'aborted' || streamErr?.name === 'AbortError') return { aborted: true };
       if (asrSession) {
         denoise = updateLastDenoiseDiagnostics(lastDiagnostics, { denoiseMs: 0, ...streamRes?.metrics });
         const streamPcmBytes = Number(streamRes?.metrics?.audioBytes ?? streamRes?.audioBytes) || 0;
@@ -129,27 +132,20 @@ export function createGatewayAsrTurnHandler({
       const activeAsr = (streamProvider === 'volcengine' || streamProvider === 'azure') ? streamProvider : configuredAsr;
       lastAttemptedAsr = activeAsr;
       const streamOk = Boolean(!streamErr && streamRes?.ok && String(streamRes.text || '').trim());
-      let usedFallback = false;
       let sttResult = null;
-
-      const resolveAutoRestFallbackProvider = () => {
-        if (configuredAsr !== 'auto' || !speechProvider?.configured) return '';
-        if (typeof speechProvider.resolveAsrProvider === 'function') {
-          const candidate = speechProvider.resolveAsrProvider({ restOnly: true });
-          if (candidate === 'azure') return 'azure';
-        }
-        return '';
-      };
 
       const transcribeWithLazyWav = async (providerOverride = '') => {
         usingRest = true;
         const built = prep.built || await ensureUplinkWav();
         const targetWav = built?.wav || Buffer.alloc(0);
+        abortController.signal.throwIfAborted();
         if (targetWav.length === 0) return { text: '' };
         wavLen = targetWav.length;
         prep.recordCapture();
         denoise = updateLastDenoiseDiagnostics(lastDiagnostics, prep.denoise);
         wav = targetWav;
+        usedFallback = Boolean(asrSession || providerOverride);
+        if (providerOverride) lastAttemptedAsr = providerOverride;
         return speechProvider.transcribe(targetWav, {
           contentType: built?.contentType || 'audio/wav',
           ...(providerOverride ? { provider: providerOverride } : {}),
@@ -166,19 +162,16 @@ export function createGatewayAsrTurnHandler({
           sttResult = { text: '', provider: 'volcengine-ws' };
           recordNoFinalFiltered(streamRes);
         } else if (streamErr || streamRes?.error || (streamRes && !streamRes.ok)) {
-          if (streamRes?.reason === 'aborted' && abortController.signal.aborted) return { aborted: true };
           const volcErr = toStreamError(streamErr, streamRes, 'volcengine');
-          const restFallback = resolveAutoRestFallbackProvider();
+          const restFallback = !streamRes?.metrics?.fallbackUsed && resolveAutoRestFallbackProvider(speechProvider, configuredAsr);
           if (restFallback) {
             recordAsrFailureOnce('volcengine', volcErr);
-            lastAttemptedAsr = restFallback; usedFallback = true;
             sttResult = await transcribeWithLazyWav(restFallback);
           } else { throw volcErr; }
         } else {
           // Volcengine only supports streaming WebSocket ASR; never mask with invalid REST /api/speech/stt.
-          const restFallback = resolveAutoRestFallbackProvider();
+          const restFallback = resolveAutoRestFallbackProvider(speechProvider, configuredAsr);
           if (restFallback) {
-            lastAttemptedAsr = restFallback; usedFallback = true;
             sttResult = await transcribeWithLazyWav(restFallback);
           } else {
             const err = new Error('Volcengine streaming ASR session is unavailable');
@@ -194,10 +187,8 @@ export function createGatewayAsrTurnHandler({
       } else if (asrSession && (streamErr || (streamRes && !streamRes.ok)) && isNonRetriableAsrError(streamErr, streamRes)) {
         throw toStreamError(streamErr, streamRes, activeAsr || 'azure');
       } else if (speechProvider?.configured) {
-        usedFallback = Boolean(asrSession && !streamOk);
         sttResult = await transcribeWithLazyWav();
       } else if (streamErr || (streamRes && !streamRes.ok && !isEmptyStreamSilence(streamRes, streamErr))) {
-        if (streamRes?.reason === 'aborted' && abortController.signal.aborted) return { aborted: true };
         throw toStreamError(streamErr, streamRes, activeAsr);
       }
 
@@ -234,7 +225,8 @@ export function createGatewayAsrTurnHandler({
       recordAsrFailureOnce(errProvider, err);
       const classified = classifySpeechError(err, { stage: 'stt', provider: errProvider });
       const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
-        streamRes: lastStreamRes, sttMs: Date.now() - turnStartedAt, wavLen, speechProvider,
+        streamRes: lastStreamRes, usedFallback, sttMs: Date.now() - turnStartedAt, wavLen, speechProvider,
+        ...(usedFallback ? { sttResult: { provider: errProvider } } : {}),
         vadMethod, denoise, error: err, audioDurationMs: (usingRest ? prep.durationMs : lastStreamRes?.metrics?.rawAudioDurationMs) ?? priorAudioMs,
       });
       lastDiagnostics.lastSttError = classified;

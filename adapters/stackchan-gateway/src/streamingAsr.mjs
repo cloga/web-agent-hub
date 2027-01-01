@@ -8,6 +8,14 @@ import { normalizeVolcengineRealtimeConfig, startVolcengineRealtimeSession } fro
 
 const CAPABILITIES_CACHE_TTL_MS = 30_000;
 
+export function resolveAutoRestFallbackProvider(speechProvider, mode) {
+  if (mode !== 'auto' || !speechProvider?.configured || typeof speechProvider.transcribe !== 'function') return '';
+  const candidate = speechProvider.resolveAsrProvider?.({ restOnly: true }) ?? 'auto';
+  if (candidate !== 'azure' && candidate !== 'auto') return '';
+  if (speechProvider.getAsrCircuitState?.()?.providers?.azure?.tripped) return '';
+  return speechProvider.getCachedCapabilities?.({ allowStale: true })?.providers?.azure?.configured === false ? '' : 'azure';
+}
+
 function toPositiveInt(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
   const n = Number(value);
@@ -251,15 +259,15 @@ export function createStreamingAsrManager({
   function resolveRecovery(hasFinals) {
     if (speechProvider?.configured === false || typeof speechProvider?.transcribe !== 'function') return '';
     const mode = String(speechProvider.getAsrProvider?.() ?? speechProvider.getProvider?.() ?? speechProvider.provider ?? '').trim().toLowerCase();
-    if (mode === 'azure') return 'azure';
-    if (typeof speechProvider.resolveAsrProvider === 'function') {
-      const rest = speechProvider.resolveAsrProvider({ restOnly: true });
-      // The gateway owns auto-mode full-turn REST, including failure/circuit accounting.
-      if (rest === 'azure') return !hasFinals && mode === 'auto' && speechProvider.configured ? 'gateway' : 'azure';
-      if (mode === 'auto' && rest !== 'auto') return '';
+    if (mode === 'auto') {
+      if (!resolveAutoRestFallbackProvider(speechProvider, mode)) return '';
+      // Only the gateway owns full-turn REST and its failure/circuit accounting.
+      return hasFinals ? 'azure' : 'gateway';
     }
+    if (speechProvider.getAsrCircuitState?.()?.providers?.azure?.tripped) return '';
+    if (mode === 'azure') return 'azure';
     const azure = speechProvider.getCachedCapabilities?.()?.providers?.azure;
-    return azure?.configured === true || (mode === 'auto' && azure?.configured !== false) ? 'azure' : '';
+    return azure?.configured === true ? 'azure' : '';
   }
 
   function startSession(device, { onPartial = null, capture = null } = {}) {
@@ -285,6 +293,7 @@ export function createStreamingAsrManager({
           if (serverVadUnsupportedModels.size < 32) serverVadUnsupportedModels.add(model);
         },
         resolveRecovery,
+        isCircuitTripped: () => speechProvider?.getAsrCircuitState?.()?.providers?.volcengine?.tripped === true,
         onRecoveredFailure: (error) => speechProvider?.recordAsrFailure?.('volcengine', error),
         recoverPcm: (pcm) => speechProvider.transcribe(wrapPcm16AsWav(pcm, { sampleRate, channels }), {
           contentType: `audio/wav; codecs=audio/pcm; samplerate=${sampleRate}`,
