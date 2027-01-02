@@ -11,14 +11,25 @@ import { createPhysicalInteraction } from '../src/physicalInteraction.mjs';
 import { parseXiaozhiJson } from '../src/protocol.mjs';
 
 const events = ['screen_poke', 'fall_tipped', 'fall_recovered', 'hard_shake'];
+const reactions = [
+  ['fall_tipped', 'fall_cry', '呜呜，我倒啦！帮我扶起来好吗？'],
+  ['fall_tipped', 'fall_dizzy', '哎呀，摔得我头晕眼花啦！快扶我起来吧！'],
+  ['hard_shake', 'fall_cry', '呜呜，晃得我好难受，轻一点嘛！'],
+  ['hard_shake', 'fall_dizzy', '哎呀呀，晃得我头好晕，轻一点哦！'],
+];
 
 test('device events are allowlisted and carry no caller-supplied speech or identity', () => {
   for (const event of events) {
     const raw = { type: 'device_event', event, deviceId: 'other', text: 'untrusted' };
     assert.deepEqual(parseXiaozhiJson(JSON.stringify(raw)), { type: 'device_event', event });
+    for (const emotion of ['fall_cry', 'fall_dizzy', 'stumped_dizzy', 'fall_dizzy ', ['fall_cry'], {}, 1, null]) {
+      const allowed = reactions.some(([name, variant]) => name === event && variant === emotion);
+      assert.deepEqual(parseXiaozhiJson(JSON.stringify({ ...raw, emotion })),
+        { type: 'device_event', event, ...(allowed ? { emotion } : {}) });
+    }
   }
   for (const event of [undefined, 'shake', 'constructor', 'screen_poke ', ['fall_tipped'], 1, null]) {
-    assert.equal(parseXiaozhiJson(JSON.stringify({ type: 'device_event', event })), null);
+    assert.equal(parseXiaozhiJson(JSON.stringify({ type: 'device_event', event, emotion: 'fall_dizzy' })), null);
   }
 });
 
@@ -69,6 +80,27 @@ test('all four responses are distinct, with independent cooldowns per event and 
     'poke_angry', 'poke_angry', 'poke_angry', 'fall_cry', 'fall_cry', 'fall_cry',
     'neutral', 'neutral', 'neutral', 'fall_cry', 'fall_cry', 'fall_cry',
   ]);
+});
+
+test('changing the visual cannot bypass the base cooldown; legacy events still cry', async () => {
+  const device = { id: 'a', conn: { readyState: 'open' } };
+  const played = [];
+  let time = 0;
+  const gate = createPhysicalInteraction({
+    now: () => time, isBusy: () => false,
+    async speakToDevice(_device, text, { shouldStart }) { if (shouldStart()) played.push(text); },
+  });
+  for (const [event, , text] of reactions.filter(([, emotion]) => emotion === 'fall_cry')) {
+    assert.equal(gate.handle(device, event, 'fall_dizzy'), true);
+    await setImmediate();
+    time += 5999;
+    assert.equal(gate.handle(device, event, 'fall_cry'), false);
+    time++;
+    assert.equal(gate.handle(device, event), true);
+    await setImmediate();
+    assert.equal(played.at(-1), text);
+    assert.equal(gate.handle(device, event, 'fall_dizzy'), false);
+  }
 });
 
 test('busy, no-longer-current and stale queued feedback cannot claim the speaker', async () => {
@@ -150,6 +182,27 @@ test('the device WebSocket advertises and routes physical events only after hell
   assert.equal((await waitFor('physical:stop')).physical_feedback, true);
   assert.deepEqual(utterances, ['谢谢你扶我起来，我好啦！']);
 });
+
+for (const [event, emotion, text] of reactions) {
+  test(`WebSocket ${event} ${emotion} uses the same local line for TTS and Stage`, { timeout: 5000 }, async (t) => {
+    const utterances = [];
+    const { gateway, frames, waitFor, send } = await openPhysicalGateway(t, async (line) => {
+      utterances.push(line);
+      return { audio: null };
+    });
+    send({ type: 'hello', version: 2 });
+    await waitFor('hello');
+    send({ type: 'device_event', event, emotion, text: 'untrusted', deviceId: 'other' });
+    await waitFor('physical:stop');
+    assert.deepEqual(utterances, [text]);
+    assert.deepEqual(gateway.getStageState().subtitle, { author: 'StackChan', text, emotion, seatNumber: 0 });
+    const start = frames.indexOf(await waitFor('physical:start'));
+    assert.deepEqual(frames.slice(start), [
+      { type: 'tts', state: 'start', physical_feedback: true },
+      { type: 'tts', state: 'stop', physical_feedback: true },
+    ]);
+  });
+}
 
 for (const mode of ['auto', 'realtime', 'manual', 'abort', 'alert']) {
   test(`physical feedback yields to ${mode} while its synthesis is still pending`, { timeout: 5000 }, async (t) => {

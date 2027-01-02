@@ -9,7 +9,7 @@ import { BIRTHDAY_EMOTIONS, BIRTHDAY_HELPERS, APPLY_BIRTHDAY_IMPL } from './firm
 import { PHYSICAL_EMOTIONS, PHYSICAL_FIELDS, PHYSICAL_HELPERS, PHYSICAL_DISPLAY_IMPL } from './firmware-physical-interaction.mjs';
 import { physicalFirmwareTargets } from './firmware-physical-wire.mjs';
 
-export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V8_PATCHED';
+export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V9_PATCHED';
 const LEGACY_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_PATCHED';
 const PHOTO_POSES = ['Sunglasses', 'Heart', 'Wink', 'Peace', 'Puffy', 'Star'];
 
@@ -187,6 +187,7 @@ void StackChanAvatarDisplay::StopCustomEmotionVisuals()
         avatar.leftEye().setSize(0);
         avatar.rightEye().setSize(0);
         avatar.mouth().setRotation(0);
+        if (custom_emotion_ == "fall_dizzy") avatar.mouth().setWeight(0);
         if (custom_overlay_) {
             avatar.leftEye().setVisible(true);
             avatar.rightEye().setVisible(true);
@@ -308,7 +309,7 @@ ${PHYSICAL_DISPLAY_IMPL}
 
 void StackChanAvatarDisplay::SetEmotion(const char* emotion)`;
 
-const SET_EMOTION_OPEN_REPLACEMENT = `    if (PhysicalUiCovered() && (strcmp(emotion, "poke_angry") == 0 || strcmp(emotion, "fall_cry") == 0)) return;
+const SET_EMOTION_OPEN_REPLACEMENT = `    if (PhysicalUiCovered() && (${PHYSICAL_EMOTIONS.map((name) => `strcmp(emotion, "${name}") == 0`).join(' || ')})) return;
     if (strcmp(emotion, "thinking") != 0 || thinking_modifier_id_ < 0) {
         StopCustomEmotionVisuals();
     }
@@ -390,7 +391,7 @@ function replaceOnce(text, pattern, replacement, label) {
 
 function isPatched(text) {
   if (text.includes(NATIVE_EMOTIONS_MARKER)) return true;
-  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[234567]_PATCHED/.test(text)) {
+  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[2345678]_PATCHED/.test(text)) {
     throw new Error('Legacy native emotion patch found; apply this patch to the original upstream files.');
   }
   return false;
@@ -462,7 +463,7 @@ export function patchEmotionsDisplaySource(source) {
     '~StackChanAvatarDisplay() resetAvatar() cleanup in stackchan_display.cc',
   );
   patched = replaceOnce(patched, '#include "stackchan_display.h"',
-    '#include "stackchan_display.h"\n#include <application.h>\n#include <atomic>\n#include <cmath>\n#include <functional>', 'display include');
+    '#include "stackchan_display.h"\n#include <application.h>\n#include <atomic>\n#include <cmath>\n#include <esp_random.h>\n#include <functional>', 'display include');
   patched = replaceOnce(patched, /[ \t]*avatar->getPanel\(\)->onClick\(\)\.connect\(\[\]\(\) \{[\s\S]*?hal_bridge::toggle_xiaozhi_chat_state\(\);[\s\S]*?^    \}\);\r?\n/m, '',
     'avatar panel native click/toggle callback');
   patched = replaceOnce(patched, /    stackchan\.addModifier\(std::make_unique<HeadPetModifier>\(\)\);\r?\n    stackchan\.addModifier\(std::make_unique<ImuEventModifier>\(\)\);/,

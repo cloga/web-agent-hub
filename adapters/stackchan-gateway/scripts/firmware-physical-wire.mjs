@@ -54,7 +54,7 @@ void Servo::update_angle_anim_target(int angle)
     patch(xiaozhi('application.h'), [
       ['#define _APPLICATION_H_', '#define _APPLICATION_H_\n#include <mutex>'],
       ['    void SendMcpMessage(const std::string& payload);', '    void SendMcpMessage(const std::string& payload);\n'
-        + '    void SendStackChanDeviceEvent(const char* event);'],
+        + '    void SendStackChanDeviceEvent(const char* event, const char* emotion = nullptr);'],
       ['    std::unique_ptr<Protocol> protocol_;', '    std::unique_ptr<Protocol> protocol_;\n'
         + '    std::mutex physical_feedback_mutex_;\n    bool physical_feedback_ = false;\n'
         + '    void ClearPhysicalFeedbackLocked(bool interrupt);\n    void StopPhysicalFeedback();'],
@@ -107,9 +107,17 @@ void Application::StopPhysicalFeedback() {
             }
             if (start || stop) StopPhysicalFeedback();
             if (strcmp(state->valuestring, "start") == 0) {`],
-      ['void Application::SendMcpMessage(const std::string& payload) {', `void Application::SendStackChanDeviceEvent(const char* event) {
-    Schedule([this, event = std::string(event)]() {
-        if (protocol_) protocol_->SendStackChanDeviceEvent(event);
+      ['void Application::SendMcpMessage(const std::string& payload) {', String.raw`void Application::SendStackChanDeviceEvent(const char* event, const char* emotion) {
+    std::string payload = std::string("{\"type\":\"device_event\",\"event\":\"") + event + "\"";
+    if (emotion && (strcmp(event, "fall_tipped") == 0 || strcmp(event, "hard_shake") == 0)
+            && (strcmp(emotion, "fall_cry") == 0 || strcmp(emotion, "fall_dizzy") == 0)) {
+        payload += ",\"emotion\":\"";
+        payload += emotion;
+        payload += "\"";
+    }
+    payload += "}";
+    Schedule([this, payload = std::move(payload)]() {
+        if (protocol_) protocol_->SendStackChanDeviceEvent(payload);
     });
 }
 
@@ -129,7 +137,7 @@ void Application::SendMcpMessage(const std::string& payload) {`],
     patch(xiaozhi('protocols', 'websocket_protocol.cc'), [
       ['bool WebsocketProtocol::SendText(const std::string& text) {', String.raw`void WebsocketProtocol::SendStackChanDeviceEvent(const std::string& event) {
     if (!stackchan_device_events_.load() || !IsAudioChannelOpened()) return;
-    if (!websocket_->Send("{\"type\":\"device_event\",\"event\":\"" + event + "\"}")) {
+    if (!websocket_->Send(event)) {
         ESP_LOGW(TAG, "Could not report StackChan physical interaction");
     }
 }

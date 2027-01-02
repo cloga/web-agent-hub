@@ -283,8 +283,37 @@ test('physical emotions use the shared overlay and the native touch/IMU anchors'
   assert.match(source, /ApplyPhysicalEmotion\(emotion\)/);
   assert.match(source, /RemovePhysicalInteraction\(\);[\s\S]*StopCustomEmotionVisuals\(\);[\s\S]*resetAvatar\(\);/);
   const mcp = patchEmotionsMcpServerSource(UPSTREAM_MCP_SERVER_CC).source;
-  for (const expression of ['poke_angry', 'fall_cry']) assert.ok(mcp.includes(`\\"${expression}\\"`));
+  for (const expression of ['poke_angry', 'fall_cry', 'fall_dizzy']) assert.ok(mcp.includes(`\\"${expression}\\"`));
   assert.deepEqual(patchEmotionsDisplaySource(source), { source, changed: false });
+  assert.throws(() => patchEmotionsDisplaySource(`${UPSTREAM_DISPLAY_CC}\n/* STACKCHAN_NATIVE_EMOTIONS_V8_PATCHED */`), /original upstream/);
+});
+
+test('physical dizzy reuses the firmware choice and tears down the native face without riddle glasses', () => {
+  const { source } = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC);
+  const physical = source.split('bool StackChanAvatarDisplay::IsPhysicalEmotion() const')[1].split('void StackChanAvatarDisplay::SetEmotion(')[0];
+  assert.match(source, /#include <esp_random.h>/);
+  assert.match(source, /esp_random\(\) & 1/);
+  assert.match(physical, /custom_emotion_ == "fall_dizzy"/);
+  assert.match(source, /PhysicalUiCovered\(\) && \([^;]*strcmp\(emotion, "fall_dizzy"\) == 0/);
+  assert.match(physical, /physical_holds_motion_ = true;[\s\S]*yawServo\(\).setPhysicalHold\(true\);[\s\S]*pitchServo\(\).setPhysicalHold\(true\);/);
+  assert.match(physical, /FallRecovered[\s\S]*physical_holds_motion_ = false;[\s\S]*yawServo\(\).setPhysicalHold\(false\);[\s\S]*pitchServo\(\).setPhysicalHold\(false\);/);
+  assert.doesNotMatch(physical, /goHome|DrawRoundGlasses|StumpedMouthModifier/);
+  assert.match(physical, /fall_emotion = state.fallEmotionName\(\);[\s\S]*!PhysicalUiCovered\(\)[\s\S]*custom_emotion_\.empty\(\)[\s\S]*SetEmotion\(fall_emotion\);/);
+  assert.match(physical, /HardShake\) physical_visual_started_ = state.reaction_started;/);
+  for (const event of ['fall_tipped', 'hard_shake']) {
+    assert.ok(physical.includes(`SendStackChanDeviceEvent("${event}", fall_emotion)`));
+  }
+  assert.match(physical, /avatar.setModifyLock\(true\);[\s\S]*leftEye\(\).setVisible\(false\);[\s\S]*rightEye\(\).setVisible\(false\);/);
+  for (const decorator of ['DizzyDecorator>(overlay, 0, 300)', 'ShyDecorator>(overlay, 0)']) {
+    assert.ok(physical.includes(`custom_decorator_ids_.push_back(avatar.addDecorator(std::make_unique<${decorator}));`));
+  }
+  assert.match(physical, /game_modifier_id_ = robot.addModifier\(std::make_unique<[^>]*Dizzy[^>]*>/);
+  const wobble = source.split('class FallDizzyMouthModifier')[1].split('\n};')[0];
+  assert.match(wobble, /now - last_toggle_ < 600[\s\S]*rotation_ == -25 \? 25 : -25/);
+  assert.match(wobble, /mouth.setRotation\(rotation_\);\s*mouth.setWeight\(65\);/);
+  assert.match(physical, /avatar.setSpeech\("头好晕呀…"\);/);
+  const cleanup = source.split('void StackChanAvatarDisplay::StopCustomEmotionVisuals()')[1].split('bool StackChanAvatarDisplay::ApplyPhotoPose')[0];
+  assert.match(cleanup, /removeModifier\(game_modifier_id_\)[\s\S]*mouth\(\).setRotation\(0\)[\s\S]*mouth\(\).setWeight\(0\)/);
 });
 
 test('native photo geometry and decorator ownership are present for all advertised poses', () => {
@@ -613,7 +642,7 @@ test('patchEmotionsMcpServerSource advertises native emotions capability as vali
   assert.equal(parsed.protocolVersion, '2024-11-05');
   assert.deepEqual(parsed.capabilities, { tools: {}, emotions: [
     'thinking', 'curious', 'photo_sunglasses', 'photo_heart', 'photo_wink', 'photo_peace', 'photo_puffy', 'photo_star',
-    ...MINI_GAME_EMOTIONS, 'game_companion_idle', 'game_wolf_clap', 'game_sunglasses_mock', 'poke_angry', 'fall_cry',
+    ...MINI_GAME_EMOTIONS, 'game_companion_idle', 'game_wolf_clap', 'game_sunglasses_mock', 'poke_angry', 'fall_cry', 'fall_dizzy',
     ...postcards.map((theme) => `place_${theme.toLowerCase()}`), 'stumped_dizzy', 'birthday_cake_lit', 'birthday_cake_confetti',
   ] });
   assert.ok(parsed.capabilities.emotions.length <= 64, 'gateway only consumes the first 64 capabilities');
@@ -684,9 +713,10 @@ test('patchNativeEmotionFiles and patchWerewolfHudFiles compose cleanly in BOTH 
       const read = (...parts) => fs.readFileSync(path.join(tmpRoot, ...parts), 'utf8');
       const ws = read('xiaozhi-esp32', 'main', 'protocols', 'websocket_protocol.cc');
       assert.match(ws, /!stackchan_device_events_\.load\(\) \|\| !IsAudioChannelOpened\(\)/);
-      assert.match(ws, /\\\"type\\\":\\\"device_event\\\"/);
+      assert.match(ws, /websocket_->Send\(event\)/);
       const app = read('xiaozhi-esp32', 'main', 'application.cc');
-      assert.match(app, /Schedule\(\[this, event = std::string\(event\)\]\(\) \{/);
+      assert.match(app, /\\\"type\\\":\\\"device_event\\\"/);
+      assert.match(app, /Schedule\(\[this, payload = std::move\(payload\)\]\(\) \{/);
       const pet = read('main', 'stackchan', 'modifiers', 'head_pet.h');
       assert.match(pet, /_physical_suppressed\(\)[\s\S]*removeDecorator\(_heart_decorator_id\)[\s\S]*return;/);
       assert.match(pet, /_event_swipe = false;\s*_event_release = false;/,
