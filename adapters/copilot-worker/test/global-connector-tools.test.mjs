@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { win32 } from 'node:path';
 import {
   DEVICE_SENSORY_TOOL_NAMES,
   GLOBAL_CONNECTOR_TOOL_NAMES,
@@ -46,7 +47,7 @@ test('image push prefers the capable gateway, normalizes only strict Hub paths a
   await tool.execute({ ...args, url: foreign });
   assert.equal(posts[1].url, foreign);
   for (const [patch, hint] of [
-    [{ url: 'file:///fixture' }, /本地|local/i], [{ url: 'C:\\fixture\\one.jpg' }, /本地|local/i],
+    [{ url: 'file:///fixture' }, /本地|local/i], [{ url: win32.join('C:', 'fixture', 'one.jpg') }, /本地|local/i],
     [{ url: '/tmp/fixture' }, /本地|local/i], [{ url: 'http://localhost/fixture' }, /公网|public/i],
     [{ url: `https://${[192, 168, 0, 1].join('.')}/fixture` }, /公网|public/i],
     [{ url: 'http://[::1]/fixture' }, /公网|public/i], [{ url: 'x'.repeat(2049) }, /2048/],
