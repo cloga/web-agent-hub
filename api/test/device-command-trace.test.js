@@ -9,7 +9,7 @@ const { dispatchDeviceCommand, recordDeviceHeartbeat, getDeviceCommandResult, li
 const { handlePostDeviceCommand, handleGetDeviceCommandResult } = require('../src/functions/devices');
 
 const deviceId = 'car';
-const drive = { velocity: 0, angularVelocity: 0.7, durationMs: 500, watchdogTimeoutMs: 500, minBatteryPct: 15 };
+const drive = { velocity: 0, angularVelocity: 0.7, durationMs: 5000, watchdogTimeoutMs: 500, minBatteryPct: 15 };
 const heartbeat = (store, now, commandResults = []) => recordDeviceHeartbeat(store, {
   now, hostId: 'gateway', body: { deviceId, kind: 'mobile_robot', commandResults },
 });
@@ -60,7 +60,8 @@ test('HTTP 202 wakes only the device host with metadata and GET returns a redact
   const delivered = await read(commandId);
   assert.equal(delivered.status, 'in_progress');
   assert.ok(Date.parse(delivered.deliveredAt) >= Date.parse(createdAt));
-  const data = { protocol: 't1', left: -0.35, right: 0.35, durationMs: 500 };
+  const data = { protocol: 't1', left: -0.35, right: 0.35,
+    durationMs: 5000, effectiveDurationMs: 5000, watchdogTimeoutMs: 500 };
   await heartbeat(store, Date.now(), [{ commandId, action: 'drive', ok: true, data: { ...data, token: 'omit-me' } }]);
   const completed = await read(commandId);
   assert.equal(completed.status, 'completed');
@@ -71,6 +72,11 @@ test('HTTP 202 wakes only the device host with metadata and GET returns a redact
   assert.equal(completed.deliveredAt, delivered.deliveredAt);
   assert.doesNotMatch(JSON.stringify(completed), /omit-me/);
   delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const other = (await send('drive', drive)).jsonBody.command.commandId;
+  await heartbeat(store);
+  await heartbeat(store, Date.now(), [{ commandId: other, action: 'drive', ok: true,
+    data: { protocol: 't1', durationMs: 5001, effectiveDurationMs: 5001, watchdogTimeoutMs: 501 } }]);
+  assert.deepEqual((await read(other)).result.data, { protocol: 't1' });
   const led = await send('set_led', { io4: 0, io5: 255 });
   assert.equal(led.status, 202);
   assert.equal((await send('set_led', { io4: 256, io5: 0 })).status, 400);

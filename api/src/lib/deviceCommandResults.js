@@ -252,7 +252,8 @@ function roverData(action, raw) {
     if (Number.isFinite(raw[key])) data[key] = raw[key];
   }
   for (const key of ['durationMs', 'effectiveDurationMs', 'watchdogTimeoutMs']) {
-    if (Number.isInteger(raw[key]) && raw[key] >= 0 && raw[key] <= 500) data[key] = raw[key];
+    const max = action === 'drive' && key !== 'watchdogTimeoutMs' ? 5000 : 500;
+    if (Number.isInteger(raw[key]) && raw[key] >= 0 && raw[key] <= max) data[key] = raw[key];
   }
   for (const key of ['moving', 'reachable', 'stopped']) {
     if (typeof raw[key] === 'boolean') data[key] = raw[key];

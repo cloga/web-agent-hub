@@ -176,7 +176,7 @@ async function motionFixture(t) {
     stop: async () => { calls.push('stop'); },
   };
   const adapter = createRoverDeviceAdapter({
-    hubUrl: 'https://hub.example', hostToken: 'fixture', roverClient: client,
+    hubUrl: 'https://hub.example', hostToken: 'fixture', roverClient: client, nowMs: Date.now,
     logger: { warn: entry => warnings.push(entry) },
   });
   await adapter.refreshTelemetry();
@@ -236,6 +236,24 @@ test('stop, dock and shutdown preempt renewals; a replacement owns its own deadl
   assert.deepEqual(calls, [0.2, -0.1, -0.1, 'stop']);
 });
 
+test('a replacement waiting for telemetry cannot extend the previous slice or restart after expiry', async t => {
+  const { client, drive, tick, calls } = await motionFixture(t);
+  await tick(800);
+  await drive(500);
+  await tick(300);
+  const refresh = Promise.withResolvers();
+  client.fetchTelemetry = () => refresh.promise;
+  const pending = drive(1500, 500, -0.1);
+  await tick(199);
+  assert.deepEqual(calls, [0.2]);
+  await tick(1);
+  assert.deepEqual(calls, [0.2, 'stop']);
+  refresh.resolve({ batteryPct: 60 });
+  assert.equal((await pending).errorCode, 'ROVER_CANCELLED');
+  await tick(2000);
+  assert.deepEqual(calls, [0.2, 'stop']);
+});
+
 test('a failed or stalled renewal stops within its own slice and never restarts', async t => {
   const { client, drive, tick, calls, warnings } = await motionFixture(t);
   const normal = client.drive;
@@ -290,10 +308,15 @@ test('renewals recheck fresh battery and cannot outlive a stop during telemetry 
     const refresh = Promise.withResolvers();
     client.fetchTelemetry = () => refresh.promise;
     for (let i = 0; i < 3; i++) await tick(400);
-    if (!low) await adapter.executeCommand({ action: 'stop' });
+    if (!low) {
+      await adapter.executeCommand({ action: 'stop' });
+      client.fetchTelemetry = async () => ({ batteryPct: 14 });
+      await adapter.refreshTelemetry();
+    }
     refresh.resolve({ batteryPct: low ? 14 : 60 });
     await tick(0);
     if (low) assert.equal(warnings.at(-1).errorCode, 'ROVER_LOW_BATTERY');
+    assert.equal(adapter.getState().lastTelemetry.batteryPct, 14, 'a cancelled renewal must not undo newer telemetry');
     await tick(5000);
     assert.deepEqual(calls, [0.2, 0.2, 0.2, 'stop']);
   }
@@ -381,7 +404,7 @@ test('server-only PubSub hints pull and flush immediately; reconnect, refresh, f
     }
   }
   const adapter = createRoverDeviceAdapter({
-    deviceId: 'car', hubUrl: 'https://hub.example', hostToken: crypto.randomUUID(), WebSocketImpl: Socket,
+    deviceId: 'car', hubUrl: 'https://hub.example', hostToken: crypto.randomUUID(), WebSocketImpl: Socket, nowMs: Date.now,
     roverClient: { baseUrl: 'http://localhost', fetchTelemetry: async () => { telemetry++; return { batteryPct: 50 }; },
       setLed: async () => ({ io4: 1, io5: 1 }), stop: async () => {} },
     fetchImpl: async (url, init) => {

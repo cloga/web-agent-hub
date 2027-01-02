@@ -156,6 +156,7 @@ test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls
   fwd.click();
   assert.equal(sent[0].action, 'drive');
   assert.equal(sent[0].payload.velocity, 0.25);
+  assert.equal(sent[0].payload.durationMs, 1000);
   assert.equal(sent[0].payload.watchdogTimeoutMs, 500);
   assert.equal(sent[0].payload.minBatteryPct, 15);
 
@@ -187,7 +188,7 @@ test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls
   holdModeBtn.click();
   fwd.dispatch('pointerdown', { pointerId: 1, preventDefault() {} });
   assert.equal(sent[0].action, 'drive');
-  assert.equal(sent[0].payload.durationMs, 1200);
+  assert.equal(sent[0].payload.durationMs, 500, 'only the browser may renew a hold');
   fwd.dispatch('pointerup', { pointerId: 1 });
   assert.equal(sent[1].action, 'stop');
   assert.equal(sent[1].opts?.bypassBusy, true);
@@ -286,8 +287,9 @@ test('multi-rover keyboard refuses ambiguity, transfers a hold safely and target
 test('continuous hold renews before the real 500ms rover watchdog and pointerup cancels renewals', async t => {
   const { mount, advance } = roverFixture(t);
   const events = [];
+  let lastPulse;
   const adapter = createRoverDeviceAdapter({
-    hubUrl: 'https://hub.example', hostToken: 'test-only', logger: {},
+    hubUrl: 'https://hub.example', hostToken: 'test-only', logger: {}, nowMs: Date.now,
     roverClient: {
       fetchTelemetry: async () => ({ batteryPct: 70 }),
       drive: async () => events.push('drive'), stop: async () => events.push('stop'),
@@ -297,6 +299,7 @@ test('continuous hold renews before the real 500ms rover watchdog and pointerup 
   const { hold, forward } = mount('A', {
     sendCommand: async (_, action, payload) => {
       const commandId = `cmd_${events.length + 1}`;
+      if (action === 'drive') lastPulse = payload;
       const result = await adapter.executeCommand({ action, payload });
       if (action === 'drive') await new Promise(resolve => setTimeout(resolve, 300));
       return { ...result, commandId };
@@ -312,11 +315,13 @@ test('continuous hold renews before the real 500ms rover watchdog and pointerup 
   const count = events.length;
   await advance(1000);
   assert.equal(events.length, count);
-  await adapter.executeCommand({ action: 'drive', payload: { velocity: 0.1, durationMs: 1200 } });
+  // Simulate loss of contact after a real hold pulse, with no release or further renewals.
+  await adapter.executeCommand({ action: 'drive', payload: lastPulse });
   await advance(450);
   assert.equal(events.at(-1), 'drive');
   await advance(50);
-  assert.equal(events.at(-1), 'stop', 'the unrenewed adapter must still time out at 500ms');
+  assert.equal(events.at(-1), 'stop', 'the unrenewed hold must still time out at 500ms');
+  assert.equal(events.length, count + 2);
 });
 
 test('slow hold POSTs never overlap or delay release, blur, hiding or Space; late responses cannot restart motion', async t => {

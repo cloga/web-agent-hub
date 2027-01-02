@@ -28,6 +28,7 @@ export function createRoverDeviceAdapter({
   WebSocketImpl = globalThis.WebSocket,
   fetchImpl = globalThis.fetch,
   roverClient = null,
+  nowMs = () => Math.floor(performance.now()),
   logger = console,
 } = {}) {
   const cleanHubUrl = String(hubUrl || '').trim().replace(/\/+$/, '');
@@ -48,6 +49,7 @@ export function createRoverDeviceAdapter({
   let lastError = '';
   let motionSeq = 0;
   let stopTimer = null;
+  let stopAt = 0;
   let renewTimer = null;
   let moving = false;
   let pendingResults = [];
@@ -79,14 +81,17 @@ export function createRoverDeviceAdapter({
     }
   }
 
-  async function refreshTelemetry() {
+  async function refreshTelemetry(forMotion) {
     try {
-      lastTelemetry = await client.fetchTelemetry();
-      telemetryAt = Date.now();
+      const fresh = await client.fetchTelemetry();
+      if (forMotion !== undefined && forMotion !== motionSeq) return null;
+      lastTelemetry = fresh;
+      telemetryAt = nowMs();
       roverReachable = true;
       lastError = '';
       return lastTelemetry;
     } catch (err) {
+      if (forMotion !== undefined && forMotion !== motionSeq) return null;
       roverReachable = false;
       lastTelemetry = null;
       lastError = chassisFailure(err).errorCode;
@@ -95,6 +100,7 @@ export function createRoverDeviceAdapter({
   }
 
   async function drive(payload, signal, commandId) {
+    const replacedExpiry = stopTimer ? stopAt : 0;
     const seq = invalidateMotion();
     const { velocity, angularVelocity = 0 } = payload;
     const durationMs = Math.round(clampNumber(payload.durationMs ?? 500, 50, MAX_DRIVE_DURATION_MS, 500));
@@ -103,17 +109,28 @@ export function createRoverDeviceAdapter({
     const cancelled = { ok: false, errorCode: 'ROVER_CANCELLED', error: 'Drive cancelled.' };
     let deadline;
 
+    function armStop(expiry, reason) {
+      clearTimeout(stopTimer);
+      stopAt = expiry;
+      const timer = setTimeout(() => {
+        if (seq === motionSeq && stopTimer === timer) return emergencyStop(reason);
+      }, expiry - nowMs());
+      stopTimer = timer;
+      return timer;
+    }
+
     async function slice(previousExpiry) {
       if (seq !== motionSeq) return cancelled;
-      if (roverReachable && Date.now() - telemetryAt >= 1000) {
-        // A replacement cannot leave the previous drive unguarded during I/O.
-        // On renewal the previous watchdog stays armed throughout the refresh.
-        if (!previousExpiry && moving) {
-          const stopped = await emergencyStop('replace_drive', seq);
-          if (!stopped.ok) return stopped;
-          if (seq !== motionSeq) return cancelled;
+      if (roverReachable && nowMs() - telemetryAt >= 1000) {
+        // Transfer only the unexpired part of the previous guard while a hold pulse refreshes telemetry.
+        if (!stopTimer && (moving || previousExpiry)) {
+          if (previousExpiry <= nowMs()) {
+            await emergencyStop('watchdog');
+            return cancelled;
+          }
+          armStop(previousExpiry, 'watchdog');
         }
-        await refreshTelemetry();
+        await refreshTelemetry(seq);
       }
       if (seq !== motionSeq) return cancelled;
       if (signal?.aborted) {
@@ -128,7 +145,7 @@ export function createRoverDeviceAdapter({
         return { ok: false, errorCode, error: '电量过低或遥测不可用，已拒绝驱动并请求急停。' };
       }
 
-      const now = Date.now();
+      const now = nowMs();
       if (previousExpiry && now >= previousExpiry) {
         await emergencyStop('watchdog');
         return cancelled;
@@ -136,14 +153,8 @@ export function createRoverDeviceAdapter({
       deadline ??= now + durationMs;
       const sliceMs = Math.min(deadline - now, watchdogTimeoutMs);
       const expiry = now + sliceMs;
-      clearTimeout(stopTimer);
       moving = velocity !== 0 || angularVelocity !== 0;
-      const timer = setTimeout(() => {
-        if (seq === motionSeq && stopTimer === timer) {
-          return emergencyStop(expiry === deadline ? 'duration_complete' : 'watchdog');
-        }
-      }, sliceMs);
-      stopTimer = timer;
+      const timer = armStop(expiry, expiry === deadline ? 'duration_complete' : 'watchdog');
       let driven;
       try {
         driven = await client.drive({ velocity, angularVelocity });
@@ -151,7 +162,7 @@ export function createRoverDeviceAdapter({
         if (seq === motionSeq) await emergencyStop('drive_error');
         return chassisFailure(err);
       }
-      if (seq !== motionSeq || stopTimer !== timer || Date.now() >= expiry) {
+      if (seq !== motionSeq || stopTimer !== timer || nowMs() >= expiry) {
         // Reassert a stop after a late write, without cancelling a newer drive.
         if (seq === motionSeq) await emergencyStop('late_drive_ack');
         else if (!stopTimer) await emergencyStop('late_drive_ack', seq);
@@ -164,12 +175,12 @@ export function createRoverDeviceAdapter({
         renewTimer = setTimeout(async () => {
           const result = await slice(expiry);
           if (!result.ok) logger.warn?.({ event: 'rover.drive.renew_failed', commandId, errorCode: result.errorCode });
-        }, Math.max(0, renewAt - Date.now()));
+        }, Math.max(0, renewAt - nowMs()));
       }
       return { ok: true, data: { ...driven, durationMs, effectiveDurationMs: durationMs, watchdogTimeoutMs } };
     }
 
-    return slice();
+    return slice(replacedExpiry);
   }
 
   async function perform(action, payload, signal, commandId) {
@@ -302,7 +313,7 @@ export function createRoverDeviceAdapter({
     beatController = new AbortController();
     const { signal } = beatController;
     try {
-      if (!roverReachable || Date.now() - telemetryAt >= 1000) await refreshTelemetry();
+      if (!roverReachable || nowMs() - telemetryAt >= 1000) await refreshTelemetry();
       if (signal.aborted) return null;
       const { batchCount, body } = buildHeartbeatPayload();
       const res = await fetchImpl(`${cleanHubUrl}/api/devices/heartbeat`, {
