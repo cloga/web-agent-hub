@@ -1,16 +1,17 @@
 import { createToolOutputSpill } from '../toolOutputSpill.mjs';
+import { createToolMetrics, observeSliceSchema } from '../contextFootprint.mjs';
 
 export function createTurnToolContext(sessionId, env = process.env) {
   const enabled = !/^(false|0|off|no)$/i.test(String(env.WEB_AGENT_HUB_TOOL_OUTPUT_SPILL ?? '').trim());
   return {
     spill: enabled ? createToolOutputSpill(sessionId) : null,
-    metrics: { toolSpills: 0, toolCharsSaved: 0, readCacheHits: 0, softBudgetNudges: 0 },
+    metrics: createToolMetrics(),
     imageHashes: new Set(),
   };
 }
 
-export function buildToolOutputSlice({ spill }) {
-  return {
+export function buildToolOutputSlice({ spill, metrics }) {
+  const spec = {
     name: 'read_tool_output_slice',
     description: 'Read this turn’s redacted tool output by UTF-16 offset or literal query. Continue at nextOffsetChars. No shell or file paths.',
     parameters: {
@@ -24,4 +25,6 @@ export function buildToolOutputSlice({ spill }) {
     },
     execute: (args) => spill.read(args),
   };
+  observeSliceSchema(metrics, spec);
+  return spec;
 }

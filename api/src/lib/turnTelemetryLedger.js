@@ -132,6 +132,21 @@ function sanitizeTokenUsage(raw) {
   };
 }
 
+function sanitizeContextFootprint(raw) {
+  const keys = ['fixedInstructions', 'toolSchemas', 'toolOutputs', 'historyMetadata', 'userInput'];
+  const count = n => Number.isSafeInteger(n) && n >= 0 && n <= 1e9;
+  if (!['off', 'voice_tool_compact'].includes(raw?.slimmingMode) || !count(raw.toolOutputRawChars)
+    || !keys.every(k => count(raw[k]?.chars) && count(raw[k].estimatedTokens))) return undefined;
+  const total = keys.reduce((n, k) => n + raw[k].chars, 0);
+  const out = {};
+  for (const key of keys) {
+    const { chars, estimatedTokens } = raw[key];
+    out[key] = { chars, estimatedTokens, sharePct: total ? Math.round(chars / total * 10000) / 100 : 0 };
+  }
+  return { ...out, toolOutputRawChars: raw.toolOutputRawChars,
+    toolOutputInlinedChars: out.toolOutputs.chars, slimmingMode: raw.slimmingMode };
+}
+
 function sanitizeFailureKinds(raw) {
   const out = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
@@ -194,6 +209,7 @@ function sanitizeTurnTelemetryRecord(input, now = Date.now()) {
   const subagentCount = nonNegInt(src.subagentCount, 1000) ?? 0;
   const approvalCount = nonNegInt(src.approvalCount, 1000) ?? 0;
   const escalationMeta = sanitizeEscalationMeta(src.escalationMeta);
+  const footprint = sanitizeContextFootprint(src.contextFootprint);
 
   return {
     traceId,
@@ -214,6 +230,7 @@ function sanitizeTurnTelemetryRecord(input, now = Date.now()) {
     errorKind: safeShortString(src.errorKind, 80),
     latencyBreakdown: sanitizeLatencyBreakdown(src.latencyBreakdown),
     tokenUsage: sanitizeTokenUsage(src.tokenUsage),
+    ...(footprint ? { contextFootprint: footprint } : {}),
     toolSummary: sanitizeToolSummary(src.toolSummary),
     journalBytes: nonNegInt(src.journalBytes, MAX_JOURNAL_BYTES),
     compactionCount: nonNegInt(src.compactionCount, 1000) ?? 0,
@@ -336,6 +353,7 @@ function buildTurnRecordFromMessage({
     agentMode: tel.agentMode || reasoningMeta.agentMode || session?.agentMode || '',
     finishReason,
     errorKind: tel.errorKind || body.errorKind || body.errorCode || (finishReason === 'timed_out' ? 'timeout' : failurePhase),
+    contextFootprint: tel.contextFootprint,
     latencyBreakdown: {
       queueWaitMs: latencySrc.queueWaitMs,
       prepareMs: latencySrc.prepareMs ?? latencySrc.sessionOpenMs,

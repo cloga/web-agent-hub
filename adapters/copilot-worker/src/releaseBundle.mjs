@@ -106,6 +106,8 @@ export const INCLUDE_FILES = [
   'adapters/shared/sleepInhibitor.mjs',
   'adapters/shared/stepTelemetry.mjs',
   'adapters/shared/toolGuards.mjs',
+  'adapters/shared/contextFootprint.mjs',
+  'adapters/shared/voiceToolOutput.mjs',
   'adapters/shared/tool-image-files.mjs',
   'adapters/shared/toolOutputSpill.mjs',
   'adapters/shared/tool-telemetry.mjs',
