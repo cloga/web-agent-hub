@@ -96,6 +96,9 @@ test('tips and recovery are synchronous and silent; only an idle legacy dizzy ti
     });
     assert.equal(gate.handle(device, 'fall_tipped', emotion), false);
     device.conn.readyState = 'open';
+    device.replyPlayback = true;
+    assert.equal(gate.handle(device, 'fall_tipped', emotion), false);
+    device.replyPlayback = false;
     busy = true;
     assert.equal(gate.handle(device, 'fall_tipped', emotion), false);
     assert.equal(stage.getState().kind, 'idle');

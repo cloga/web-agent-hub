@@ -415,8 +415,7 @@ export function createGatewayDeviceSession({
     speakToDevice: audioRuntime.speakToDevice, stage, logger,
     isBusy: (device, event) => devices.get(device.id) !== device || device.protocolVersion === null || isDraining()
       || (event === 'fall_tipped' && (hasActivePhotoPose(device) || hasPendingPhotoPose(device) || gameCompanion.isActive(device)))
-      || device.listening || device.activeTurnAbort || device.continuationWatch || device.asrSession || getPendingFoodChoice(device) || getPendingPlaceChoice(device) || getPendingBirthdayBlow(device)
-      || device._speakingNow || device.activeStreamSpeaker || device.replyPlayback || device.sleepTransition
+      || getPendingFoodChoice(device) || getPendingPlaceChoice(device) || getPendingBirthdayBlow(device)
       || audioFocus.getForeground()?.channel === AUDIO_CHANNELS.ALERT || networkAlert.getState().alertActive
       || musicPlayer.isActive() || tvMusicRouter.getStatus().active || werewolf.isActive() || homework.isActive(),
   });

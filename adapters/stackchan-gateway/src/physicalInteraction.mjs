@@ -28,7 +28,10 @@ export function startPhysicalFeedback(device, epoch, signal) {
 
 export function createPhysicalInteraction({ speakToDevice, isBusy, stage, now = Date.now, logger = console }) {
   const devices = new Map();
-  const idle = (device, event) => device.conn?.readyState === 'open' && !isBusy(device, event);
+  const idle = (device, event) => device.conn?.readyState === 'open'
+    && !device.listening && !device.activeTurnAbort && !device.continuationWatch && !device.asrSession
+    && !device._speakingNow && !device.activeStreamSpeaker && !device.replyPlayback && !device.sleepTransition
+    && !isBusy(device, event);
 
   function handle(device, event, emotion) {
     const feedback = FEEDBACK.get(event);
