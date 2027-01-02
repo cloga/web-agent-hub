@@ -26,6 +26,12 @@ The Rover V2 cockpit delegates dispatch/receipt correlation and its five recent 
 
 For host-issued `drive`, `set_led` and `set_oled`, each registry retry rechecks the session binding, required voice proof and reachability. The minimum battery check applies only to driving. Keyboard shortcuts target the only mounted non-embedded cockpit or the one selected by pointer or focus; switching cockpits stops the previous hold. Hold pulses renew every 250 ms with at most one drive request in flight. Release and emergency stop never wait for that request. If renewals cannot arrive in time, the adapter's 500 ms watchdog still stops motion.
 
+### Rover drive via `device_command`
+
+Use `payload.direction` (`forward`/`backward` at ±0.22 m/s, `left`/`right` at ±1 rad/s) or numeric `velocity` with optional `angularVelocity` (positive turns left). Explicit speeds override presets. The tool defaults to 1000 ms; omit `watchdogTimeoutMs` even for longer drives. It guards each local slice (50–500 ms, default 500), not the total duration. Voice/readonly limits remain ±0.25 m/s, ±1.2 rad/s and 50–1500 ms; ordinary desktop drives allow 50–5000 ms.
+
+For a sequence, use e.g. `{"action":"drive","payload":{"steps":[{"direction":"forward"},{"direction":"left","durationMs":500}]}}`. Supply 1–4 steps totalling at most 6000 ms, without top-level direction or speeds. Timing and battery fields outside `steps` provide defaults. The bridge validates the entire plan, sends only numeric commands to the same device, rechecks battery and authorization per step, and waits the receipt's planned duration (or requested duration) plus 100 ms between steps. Stop cancels pending steps. Check the individual command IDs; an initial ACK does not guarantee subsequent watchdog renewals or physical movement.
+
 ## Exceptions
 
 Only management/privacy-only actions or planned actions not implemented by hardware may omit Agent exposure. Record the exact pair, category and written `reason` in `AGENT_EXEMPTIONS` in `scripts/lib/device-capability-guardrails.mjs`. Review in the PR and remove when implemented or exposed. No wildcard, silent gap, Hub validation waiver or advertising planned commands.

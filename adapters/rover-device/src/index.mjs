@@ -46,7 +46,9 @@ export function createRoverDeviceAdapter({
   let telemetryAt = -Infinity;
   let roverReachable = false;
   let lastError = '';
+  let motionSeq = 0;
   let stopTimer = null;
+  let renewTimer = null;
   let moving = false;
   let pendingResults = [];
   let running = false;
@@ -57,18 +59,17 @@ export function createRoverDeviceAdapter({
   let inFlightBeat = false;
   let flushRequested = false;
 
-  function clearWatchdog() {
-    if (stopTimer) {
-      clearTimeout(stopTimer);
-      stopTimer = null;
-    }
+  function invalidateMotion() {
+    clearTimeout(renewTimer);
+    clearTimeout(stopTimer);
+    renewTimer = stopTimer = null;
+    return ++motionSeq;
   }
 
-  async function emergencyStop(reason = 'watchdog') {
-    clearWatchdog();
+  async function emergencyStop(reason, seq = invalidateMotion()) {
     try {
       await client.stop();
-      moving = false;
+      if (seq === motionSeq) moving = false;
       return { ok: true, reason };
     } catch (err) {
       const failure = chassisFailure(err);
@@ -93,7 +94,85 @@ export function createRoverDeviceAdapter({
     }
   }
 
-  async function perform(action, payload, signal) {
+  async function drive(payload, signal, commandId) {
+    const seq = invalidateMotion();
+    const { velocity, angularVelocity = 0 } = payload;
+    const durationMs = Math.round(clampNumber(payload.durationMs ?? 500, 50, MAX_DRIVE_DURATION_MS, 500));
+    const watchdogTimeoutMs = Math.round(clampNumber(payload.watchdogTimeoutMs ?? MAX_WATCHDOG_MS, 50, MAX_WATCHDOG_MS, MAX_WATCHDOG_MS));
+    const minBat = clampNumber(payload.minBatteryPct ?? DEFAULT_MIN_BATTERY_PCT, DEFAULT_MIN_BATTERY_PCT, 100, DEFAULT_MIN_BATTERY_PCT);
+    const cancelled = { ok: false, errorCode: 'ROVER_CANCELLED', error: 'Drive cancelled.' };
+    let deadline;
+
+    async function slice(previousExpiry) {
+      if (seq !== motionSeq) return cancelled;
+      if (roverReachable && Date.now() - telemetryAt >= 1000) {
+        // A replacement cannot leave the previous drive unguarded during I/O.
+        // On renewal the previous watchdog stays armed throughout the refresh.
+        if (!previousExpiry && moving) {
+          const stopped = await emergencyStop('replace_drive', seq);
+          if (!stopped.ok) return stopped;
+          if (seq !== motionSeq) return cancelled;
+        }
+        await refreshTelemetry();
+      }
+      if (seq !== motionSeq) return cancelled;
+      if (signal?.aborted) {
+        await emergencyStop('cancelled');
+        return cancelled;
+      }
+      const currentBat = lastTelemetry?.batteryPct;
+      if (!roverReachable || !Number.isFinite(currentBat) || currentBat > 100 || currentBat < minBat) {
+        const errorCode = roverReachable && Number.isFinite(currentBat) && currentBat <= 100
+          ? 'ROVER_LOW_BATTERY' : lastError || 'ROVER_UNREACHABLE';
+        await emergencyStop('low_battery');
+        return { ok: false, errorCode, error: '电量过低或遥测不可用，已拒绝驱动并请求急停。' };
+      }
+
+      const now = Date.now();
+      if (previousExpiry && now >= previousExpiry) {
+        await emergencyStop('watchdog');
+        return cancelled;
+      }
+      deadline ??= now + durationMs;
+      const sliceMs = Math.min(deadline - now, watchdogTimeoutMs);
+      const expiry = now + sliceMs;
+      clearTimeout(stopTimer);
+      moving = velocity !== 0 || angularVelocity !== 0;
+      const timer = setTimeout(() => {
+        if (seq === motionSeq && stopTimer === timer) {
+          return emergencyStop(expiry === deadline ? 'duration_complete' : 'watchdog');
+        }
+      }, sliceMs);
+      stopTimer = timer;
+      let driven;
+      try {
+        driven = await client.drive({ velocity, angularVelocity });
+      } catch (err) {
+        if (seq === motionSeq) await emergencyStop('drive_error');
+        return chassisFailure(err);
+      }
+      if (seq !== motionSeq || stopTimer !== timer || Date.now() >= expiry) {
+        // Reassert a stop after a late write, without cancelling a newer drive.
+        if (seq === motionSeq) await emergencyStop('late_drive_ack');
+        else if (!stopTimer) await emergencyStop('late_drive_ack', seq);
+        return { ok: false, errorCode: 'ROVER_LATE_ACK', error: 'Drive acknowledgement arrived after stop.' };
+      }
+      if (expiry < deadline) {
+        // Leave renewal headroom even for a 50 ms watchdog. ACK latency is
+        // part of this slice, never extra time added to its deadline.
+        const renewAt = expiry - Math.min(100, Math.floor(sliceMs / 2));
+        renewTimer = setTimeout(async () => {
+          const result = await slice(expiry);
+          if (!result.ok) logger.warn?.({ event: 'rover.drive.renew_failed', commandId, errorCode: result.errorCode });
+        }, Math.max(0, renewAt - Date.now()));
+      }
+      return { ok: true, data: { ...driven, durationMs, effectiveDurationMs: durationMs, watchdogTimeoutMs } };
+    }
+
+    return slice();
+  }
+
+  async function perform(action, payload, signal, commandId) {
     try {
       if (action === 'stop' || action === 'dock') {
         const res = await emergencyStop(action);
@@ -109,45 +188,7 @@ export function createRoverDeviceAdapter({
           await emergencyStop('invalid_drive');
           return { ok: false, errorCode: 'ROVER_INVALID_PAYLOAD', error: 'Invalid drive payload.' };
         }
-        const minBat = clampNumber(payload.minBatteryPct ?? DEFAULT_MIN_BATTERY_PCT, DEFAULT_MIN_BATTERY_PCT, 100, DEFAULT_MIN_BATTERY_PCT);
-        if (roverReachable && Date.now() - telemetryAt >= 1000) await refreshTelemetry();
-        if (signal?.aborted) return { ok: false, errorCode: 'ROVER_CANCELLED', error: '适配器已停止。' };
-        const currentBat = lastTelemetry?.batteryPct;
-        if (!roverReachable || !Number.isFinite(currentBat) || currentBat > 100 || currentBat < minBat) {
-          const errorCode = roverReachable && Number.isFinite(currentBat) && currentBat <= 100
-            ? 'ROVER_LOW_BATTERY' : lastError || 'ROVER_UNREACHABLE';
-          await emergencyStop('low_battery');
-          return {
-            ok: false, errorCode,
-            error: '电量过低或遥测不可用，已拒绝驱动并请求急停。',
-          };
-        }
-
-        const { velocity, angularVelocity = 0 } = payload;
-        const durationMs = Math.round(clampNumber(payload.durationMs ?? 500, 50, MAX_DRIVE_DURATION_MS, 500));
-        const watchdogTimeoutMs = Math.round(clampNumber(payload.watchdogTimeoutMs ?? MAX_WATCHDOG_MS, 50, MAX_WATCHDOG_MS, MAX_WATCHDOG_MS));
-
-        // Arm before sending: a stalled acknowledgement must not extend the motion window.
-        const stopAfterMs = Math.min(durationMs, watchdogTimeoutMs);
-        clearWatchdog();
-        moving = velocity !== 0 || angularVelocity !== 0;
-        const timer = setTimeout(() => emergencyStop('watchdog'), stopAfterMs);
-        stopTimer = timer;
-        const driven = await client.drive({ velocity, angularVelocity });
-        if (stopTimer !== timer) {
-          await emergencyStop('late_drive_ack');
-          return { ok: false, errorCode: 'ROVER_LATE_ACK', error: 'Drive acknowledgement arrived after stop.' };
-        }
-
-        return {
-          ok: true,
-          data: {
-            ...driven,
-            durationMs: stopAfterMs,
-            effectiveDurationMs: stopAfterMs,
-            watchdogTimeoutMs,
-          },
-        };
+        return drive(payload, signal, commandId);
       }
 
       if (action === 'set_led') {
@@ -209,7 +250,7 @@ export function createRoverDeviceAdapter({
     const commandId = typeof id === 'string' && /^cmd_[\w-]{1,100}$/.test(id) ? id : '';
     const action = SUPPORTED.includes(cmd?.action) || cmd?.action === 'bind_session' ? cmd.action : 'unknown';
     logger.info?.({ event: 'rover.command.received', commandId, action });
-    const result = await perform(action, cmd?.payload ?? {}, signal);
+    const result = await perform(action, cmd?.payload ?? {}, signal, commandId);
     const entry = { event: 'rover.command.completed', commandId, action, ok: result.ok,
       errorCode: result.errorCode, elapsedMs: Date.now() - started };
     for (const key of ['left', 'right', 'io4', 'io5', 'pwm']) {

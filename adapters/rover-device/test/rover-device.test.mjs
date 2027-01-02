@@ -167,6 +167,138 @@ test('rover watchdog runs even before the drive acknowledgement, never drives on
   assert.equal(late.errorCode, 'ROVER_LATE_ACK');
 });
 
+async function motionFixture(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+  const calls = [], warnings = [];
+  const client = {
+    fetchTelemetry: async () => ({ batteryPct: 60 }),
+    drive: async ({ velocity }) => { calls.push(velocity); },
+    stop: async () => { calls.push('stop'); },
+  };
+  const adapter = createRoverDeviceAdapter({
+    hubUrl: 'https://hub.example', hostToken: 'fixture', roverClient: client,
+    logger: { warn: entry => warnings.push(entry) },
+  });
+  await adapter.refreshTelemetry();
+  const drive = (durationMs = 1500, watchdogTimeoutMs = 500, velocity = 0.2) => adapter.executeCommand({
+    commandId: 'cmd_move', action: 'drive', payload: { velocity, durationMs, watchdogTimeoutMs },
+  });
+  const tick = async ms => { t.mock.timers.tick(ms); await new Promise(setImmediate); };
+  return { adapter, client, calls, warnings, drive, tick };
+}
+
+test('drive renews through the full bounded duration and stops exactly at the deadline', async t => {
+  const { adapter, calls, drive, tick } = await motionFixture(t);
+  for (const [requested, watchdog, total, slice, renew] of [
+    [1000, 500, 1000, 500, 400], [5100, 501, 5000, 500, 400], [120, 49, 120, 50, 25],
+  ]) {
+    calls.length = 0;
+    const result = await drive(requested, watchdog);
+    assert.deepEqual(result.data, { durationMs: total, effectiveDurationMs: total, watchdogTimeoutMs: slice });
+    let elapsed = 0;
+    while (total - elapsed > slice) {
+      const count = calls.length;
+      await tick(renew);
+      assert.equal(calls.length, count + 1);
+      assert.equal(calls.at(-1), 0.2);
+      elapsed += renew;
+    }
+    await tick(total - elapsed - 1);
+    assert.ok(adapter.getState().moving);
+    assert.ok(!calls.includes('stop'));
+    await tick(1);
+    assert.equal(calls.at(-1), 'stop');
+    assert.equal(adapter.getState().moving, false);
+    const count = calls.length;
+    await tick(6000);
+    assert.equal(calls.length, count);
+  }
+});
+
+test('stop, dock and shutdown preempt renewals; a replacement owns its own deadline', async t => {
+  const { adapter, calls, drive, tick } = await motionFixture(t);
+  for (const action of ['stop', 'dock', 'shutdown']) {
+    calls.length = 0;
+    await drive();
+    await tick(400);
+    if (action === 'shutdown') await adapter.stop();
+    else await adapter.executeCommand({ action });
+    await tick(5000);
+    assert.deepEqual(calls, [0.2, 0.2, 'stop']);
+  }
+  calls.length = 0;
+  await drive();
+  await tick(300);
+  await drive(600, 500, -0.1);
+  await tick(400);
+  await tick(200);
+  await tick(5000);
+  assert.deepEqual(calls, [0.2, -0.1, -0.1, 'stop']);
+});
+
+test('a failed or stalled renewal stops within its own slice and never restarts', async t => {
+  const { client, drive, tick, calls, warnings } = await motionFixture(t);
+  const normal = client.drive;
+  for (const late of [false, true]) {
+    calls.length = 0;
+    client.drive = normal;
+    await drive();
+    const ack = Promise.withResolvers();
+    client.drive = async () => {
+      calls.push('renew');
+      if (!late) throw new Error('private');
+      return ack.promise;
+    };
+    await tick(400);
+    if (late) {
+      await tick(499);
+      assert.deepEqual(calls, [0.2, 'renew']);
+      await tick(1);
+    }
+    assert.deepEqual(calls, [0.2, 'renew', 'stop']);
+    ack.resolve();
+    await tick(0);
+    assert.deepEqual(warnings.at(-1), { event: 'rover.drive.renew_failed', commandId: 'cmd_move',
+      errorCode: late ? 'ROVER_LATE_ACK' : 'ROVER_UNREACHABLE' });
+    await tick(5000);
+    assert.ok(calls.slice(2).every(c => c === 'stop'));
+  }
+});
+
+test('a superseded drive ACK cannot cancel or renew over a newer drive', async t => {
+  const { client, drive, tick, calls } = await motionFixture(t);
+  const ack = Promise.withResolvers();
+  const normal = client.drive;
+  client.drive = () => ack.promise;
+  const old = drive();
+  client.drive = normal;
+  await drive(600, 500, -0.1);
+  ack.resolve();
+  assert.equal((await old).errorCode, 'ROVER_LATE_ACK');
+  await tick(400);
+  await tick(200);
+  assert.deepEqual(calls, [-0.1, -0.1, 'stop']);
+});
+
+test('renewals recheck fresh battery and cannot outlive a stop during telemetry refresh', async t => {
+  const { adapter, client, drive, tick, calls, warnings } = await motionFixture(t);
+  for (const low of [true, false]) {
+    calls.length = 0;
+    client.fetchTelemetry = async () => ({ batteryPct: 60 });
+    await adapter.refreshTelemetry();
+    await drive(2000);
+    const refresh = Promise.withResolvers();
+    client.fetchTelemetry = () => refresh.promise;
+    for (let i = 0; i < 3; i++) await tick(400);
+    if (!low) await adapter.executeCommand({ action: 'stop' });
+    refresh.resolve({ batteryPct: low ? 14 : 60 });
+    await tick(0);
+    if (low) assert.equal(warnings.at(-1).errorCode, 'ROVER_LOW_BATTERY');
+    await tick(5000);
+    assert.deepEqual(calls, [0.2, 0.2, 0.2, 'stop']);
+  }
+});
+
 test('T:1 gives opposed wheel power at every turn preset, scales arcs and supports inverted and T:13 calibration', async () => {
   const sent = [];
   const client = (options = {}) => createWaveshareRoverClient({
