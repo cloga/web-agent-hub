@@ -7,6 +7,7 @@ import { createPlaybackPauseTracker, createSentencePreparationWindow, PREFETCH_A
 import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult, formatUnhandledMcpError } from './deviceMcpClient.mjs';
 import { fetchDeviceDoaStatus, applyDeviceDoaTracking } from './doaControl.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
+import { prepareSpeechItem } from './ttsAudioCache.mjs';
 import { createDeviceRebootHardware, DEVICE_REBOOT_TOOL } from './deviceReboot.mjs';
 import { cancelPhotoPose, notePhotoPosePlaybackStop, prepareQueuedPhotoPosePlayback } from './photoPose.mjs';
 import { startPhysicalFeedback } from './physicalInteraction.mjs';
@@ -476,6 +477,7 @@ export async function speakToDevice(
     signal = null,
     speechProvider = null,
     audioCodec = null,
+    ttsAudioCache = null, cacheable = false, lang = '',
     downlinkPacing = true,
     downlinkPrebufferFrames = 5,
     ttsStartSubtitleDelayMs = 80,
@@ -621,23 +623,21 @@ export async function speakToDevice(
     } else {
       const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
       const synthOpts = buildTtsSynthOpts({ style, voice, rate, speed, pitch, speechProvider });
+      if (lang) synthOpts.lang = lang;
+      const useCache = sentence => device.audioFormat === 'opus' && ttsAudioCache?.accepts(sentence, cacheable);
       const prepareItem = async (sentence) => {
         if (!canSynth || isAborted() || device.conn.readyState !== 'open') return { audio: null, preparedPackets: null, synthMs: null };
         const synthStart = Date.now();
         try {
-          const synth = await speechProvider.synthesize(sentence, synthOpts);
-          const synthMs = Math.max(0, Date.now() - synthStart);
-          if (isAborted() || device.conn.readyState !== 'open' || !synth?.audio?.length) {
-            return { audio: null, preparedPackets: null, synthMs };
-          }
-          const preparedPackets = await prepareDownlinkPackets(device, synth.audio, { codec: audioCodec, volume, logger });
-          return { audio: synth.audio, preparedPackets, synthMs };
+          if (useCache(sentence)) return await ttsAudioCache.prepare(sentence, { device, volume, synthOpts, signal, cacheable });
+          return await prepareSpeechItem(sentence, { device, volume, synthOpts, speechProvider, audioCodec, logger,
+            isAborted: () => isAborted() || device.conn.readyState !== 'open' });
         } catch (err) {
           return { audio: null, preparedPackets: null, synthMs: Math.max(0, Date.now() - synthStart), error: err };
         }
       };
 
-      const allowDirectStream = canSynth && canUseDirectStreamingTts({ device, speechProvider, audioCodec });
+      const allowDirectStream = canSynth && !useCache(items[0]) && canUseDirectStreamingTts({ device, speechProvider, audioCodec });
       const recordSpeakTtsFailure = (err) => {
         ttsErrors += 1;
         const ttsProvider = String(
@@ -734,7 +734,7 @@ export async function speakToDevice(
         sendTts('sentence_start', subtitle);
         if (prepared.error) {
           recordSpeakTtsFailure(prepared.error);
-        } else if (prepared.audio?.length > 0) {
+        } else if (prepared.preparedPackets?.length || prepared.audio?.length > 0) {
           const chunk = pauses.startChunk(queueAt);
           sentPackets += await sendDownlinkAudio(device, prepared.audio, {
             ...downlinkOpts,

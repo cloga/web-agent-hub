@@ -1,16 +1,11 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { createTtsAudioCache } from './ttsAudioCache.mjs';
+import { OFFLINE_ALERT_PHRASES } from './staticPhrases.mjs';
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
-import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+import { sendDownlinkAudio } from './audioCodec.mjs';
 import { resolveFirmwareEmotion } from './deviceSpeaker.mjs';
 import { cancelPhotoPose } from './photoPose.mjs';
 
-export const OFFLINE_ALERT_PHRASES = Object.freeze({
-  offline: '网络断开了，我连不上云端，请检查一下网络。',
-  recovered: '网络恢复了，我重新连上了。',
-});
+export { OFFLINE_ALERT_PHRASES };
 
 export const OFFLINE_ALERT_BUBBLES = Object.freeze({
   offline: '网络已断开，正在重连…',
@@ -59,14 +54,6 @@ export function isNetworkError(err, status = null) {
   return NETWORK_ERR_RE.test(msg);
 }
 
-function defaultCacheDir() {
-  return path.join(os.homedir(), '.web-agent-hub', 'stackchan-offline-cues');
-}
-
-function hashKey(key) {
-  return crypto.createHash('sha256').update(String(key)).digest('hex').slice(0, 16);
-}
-
 export function createNetworkAlertController({
   speechProvider = null,
   audioCodec = null,
@@ -75,7 +62,7 @@ export function createNetworkAlertController({
   getVolume = () => null,
   stage = null,
   getActiveSession = () => null,
-  cacheDir = defaultCacheDir(),
+  cacheDir,
   offlineThreshold = DEFAULT_OFFLINE_THRESHOLD,
   speakCooldownMs = DEFAULT_SPEAK_COOLDOWN_MS,
   turnSpeakCooldownMs = DEFAULT_TURN_SPEAK_COOLDOWN_MS,
@@ -84,15 +71,12 @@ export function createNetworkAlertController({
   enabled = true,
   now = () => Date.now(),
   logger = console,
+  ttsAudioCache = createTtsAudioCache({ speechProvider, audioCodec, cacheDir, logger }),
 } = {}) {
   const isEnabled = Boolean(enabled);
   const threshold = Math.max(1, Math.floor(Number(offlineThreshold) || DEFAULT_OFFLINE_THRESHOLD));
   const cooldownMs = Math.max(0, Number(speakCooldownMs) || 0);
   const turnCooldownMs = Math.max(0, Number(turnSpeakCooldownMs) || 0);
-  const resolvedCacheDir = typeof cacheDir === 'string' ? cacheDir.trim() : '';
-
-  const memoryCache = new Map(); // kind -> { key, packets }
-  const inFlightWarm = new Map();
 
   let online = true;
   let alertActive = false;
@@ -102,135 +86,11 @@ export function createNetworkAlertController({
   let lastOfflineSpeakAt = 0;
   let lastTurnSpeakAt = 0;
 
-  function getVoiceSignature(kind) {
-    const provider = String(
-      (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : '')
-      || (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '')
-      || speechProvider?.provider
-      || 'default',
-    ).trim() || 'default';
-    const voice = String(typeof speechProvider?.getVoice === 'function' ? speechProvider.getVoice() : '').trim();
-    const speed = typeof speechProvider?.getSpeed === 'function' ? String(speechProvider.getSpeed() ?? 1) : '1';
-    const pitch = typeof speechProvider?.getPitch === 'function' ? String(speechProvider.getPitch() ?? 0) : '0';
-    return `${provider}:${voice}:${speed}:${pitch}:${OFFLINE_ALERT_PHRASES[kind] || kind}`;
-  }
-
-  function diskPathFor(kind) {
-    if (!resolvedCacheDir) return '';
-    return path.join(resolvedCacheDir, `${kind}.json`);
-  }
-
-  function loadFromDisk(kind) {
-    const file = diskPathFor(kind);
-    if (!file) return null;
-    try {
-      if (!fs.existsSync(file)) return null;
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (!parsed || !Array.isArray(parsed.packets) || parsed.packets.length === 0) return null;
-      const packets = parsed.packets
-        .filter((b64) => typeof b64 === 'string' && b64.length > 0)
-        .map((b64) => Buffer.from(b64, 'base64'));
-      if (packets.length === 0) return null;
-      return { key: String(parsed.key || ''), packets };
-    } catch {
-      return null;
-    }
-  }
-
-  function saveToDisk(kind, key, packets) {
-    const file = diskPathFor(kind);
-    if (!file || !Array.isArray(packets) || packets.length === 0) return;
-    try {
-      fs.mkdirSync(resolvedCacheDir, { recursive: true });
-      const tmp = `${file}.tmp.${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify({
-        kind,
-        key,
-        keyHash: hashKey(key),
-        phrase: OFFLINE_ALERT_PHRASES[kind] || '',
-        cachedAt: new Date().toISOString(),
-        packets: packets.map((buf) => Buffer.from(buf).toString('base64')),
-      }), 'utf8');
-      fs.renameSync(tmp, file);
-    } catch (err) {
-      logger?.debug?.(`[stackchan-network-alert] disk cache write skipped (${kind}): ${err?.message || err}`);
-    }
-  }
-
-  // Hydrate disk-cached cues on startup so offline boot can still speak immediately.
-  if (resolvedCacheDir) {
-    for (const kind of ['offline', 'recovered']) {
-      const diskHit = loadFromDisk(kind);
-      if (diskHit) memoryCache.set(kind, diskHit);
-    }
-  }
-
-  function getCachedPackets(kind) {
-    const entry = memoryCache.get(kind);
-    if (entry && Array.isArray(entry.packets) && entry.packets.length > 0) {
-      return entry.packets;
-    }
-    const diskHit = loadFromDisk(kind);
-    if (diskHit) {
-      memoryCache.set(kind, diskHit);
-      return diskHit.packets;
-    }
-    return null;
-  }
-
-  function warmCue(kind, { device = null, volume = null } = {}) {
+  async function warmCue(kind, { device = null, volume = null } = {}) {
     const phrase = OFFLINE_ALERT_PHRASES[kind];
-    if (!isEnabled || !phrase || !speechProvider?.configured || typeof speechProvider.synthesize !== 'function') {
-      return Promise.resolve(null);
-    }
-    const key = getVoiceSignature(kind);
-    const existing = memoryCache.get(kind);
-    if (existing && existing.key === key && existing.packets.length > 0) {
-      return Promise.resolve(existing.packets);
-    }
-    if (inFlightWarm.has(kind)) return inFlightWarm.get(kind);
-
-    const prepDevice = device
-      ? {
-        audioFormat: device.audioFormat || 'opus',
-        audioSampleRate: device.audioSampleRate || 16000,
-        audioChannels: device.audioChannels || 1,
-        audioFrameDurationMs: device.audioFrameDurationMs || 60,
-        mcpSupported: device.mcpSupported,
-      }
-      : {
-        audioFormat: 'opus',
-        audioSampleRate: 16000,
-        audioChannels: 1,
-        audioFrameDurationMs: 60,
-        mcpSupported: true,
-      };
-
-    const task = (async () => {
-      try {
-        const synth = await speechProvider.synthesize(phrase);
-        if (!synth?.audio?.length) return null;
-        const packets = await prepareDownlinkPackets(prepDevice, synth.audio, {
-          codec: audioCodec,
-          volume: volume ?? getVolume?.(),
-          logger,
-        });
-        if (Array.isArray(packets) && packets.length > 0) {
-          memoryCache.set(kind, { key, packets });
-          saveToDisk(kind, key, packets);
-          return packets;
-        }
-        return null;
-      } catch (err) {
-        logger?.debug?.(`[stackchan-network-alert] cue warmup skipped (${kind}): ${err?.message || err}`);
-        return null;
-      } finally {
-        inFlightWarm.delete(kind);
-      }
-    })();
-
-    inFlightWarm.set(kind, task);
-    return task;
+    if (!isEnabled || !phrase) return null;
+    const [result] = await ttsAudioCache.prewarm([phrase], { device, volume: volume ?? getVolume() });
+    return result?.value ?? null;
   }
 
   function warmUp({ device = null, volume = null } = {}) {
@@ -277,8 +137,17 @@ export function createNetworkAlertController({
     cancelPhotoPose(device);
     applyVisuals();
 
+    // Offline must never wait for a cloud request. Recovery can refill a cold entry.
+    const opts = { device, volume: getVolume() };
+    const prevEpoch = device.audioEpoch;
+    let packets = null;
+    if (speakAudio && !device._speakingNow && !device.listening) {
+      packets = kind === 'recovered' && speechProvider?.configured
+        ? (await ttsAudioCache.prepare(OFFLINE_ALERT_PHRASES[kind], opts).catch(() => null))?.preparedPackets
+        : await ttsAudioCache.lookup(OFFLINE_ALERT_PHRASES[kind], opts);
+    }
+    if (device.conn?.readyState !== 'open' || device.audioEpoch !== prevEpoch || alertActive !== (kind === 'offline')) return { ok: false, spoke: false };
     const busy = Boolean(device._speakingNow || device.listening);
-    const packets = speakAudio ? getCachedPackets(kind) : null;
     if (!speakAudio || busy || !Array.isArray(packets) || packets.length === 0) {
       if (bubbleText && !busy) {
         try {
@@ -453,6 +322,7 @@ export function createNetworkAlertController({
   }
 
   function getState() {
+    const opts = { device: listOpenDevices()[0], volume: getVolume() };
     return {
       online,
       alertActive,
@@ -460,8 +330,8 @@ export function createNetworkAlertController({
       offlineSince,
       lastError,
       cachedCues: {
-        offline: Boolean(getCachedPackets('offline')),
-        recovered: Boolean(getCachedPackets('recovered')),
+        offline: ttsAudioCache.has(OFFLINE_ALERT_PHRASES.offline, opts),
+        recovered: ttsAudioCache.has(OFFLINE_ALERT_PHRASES.recovered, opts),
       },
     };
   }
@@ -478,6 +348,7 @@ export function createNetworkAlertController({
 
 export function createGatewayNetworkAlert({
   options = {},
+  ttsAudioCache,
   speechProvider,
   audioCodec,
   devices,
@@ -490,6 +361,7 @@ export function createGatewayNetworkAlert({
   logger,
 } = {}) {
   return options.networkAlertController || createNetworkAlertController({
+    ttsAudioCache,
     speechProvider,
     audioCodec,
     getDevices: () => devices.values(),

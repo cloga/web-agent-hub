@@ -55,6 +55,23 @@ Instead of provisioning Azure or Volcengine API keys on edge hosts, set `STACKCH
 - Select the upstream broker backend with `STACKCHAN_HUB_SPEECH_PROVIDER` (`auto`, `azure`, or `volcengine`).
 - Direct local Azure Speech (`STACKCHAN_SPEECH_PROVIDER=azure` with `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`) remains supported as an optional fallback.
 
+### Static TTS audio cache
+
+The gateway replays **final Opus packets**, not MP3/WAV input. A hit skips both synthesis and FFmpeg while retaining the usual device framing, pacing, subtitles and interruption checks. The [24 fixed phrases](src/staticPhrases.mjs) cover physical feedback, listen/standby, tool/thinking progress, network alerts and rover replies. Ordinary conversation keeps its live streaming path. Supplied audio is never cached. Only allowlisted text or a trusted internal `speakToDevice` call with `cacheable: true` can persist audio; HTTP callers cannot set that permission.
+
+Activation, a negotiated device profile and successful voice/prosody changes schedule background warming. A cold profile can therefore incur up to 24 billable syntheses. MCP devices share the unscaled profile across hardware volume changes. Other clients use separate entries per software volume, including mute. Switching A → B → A reuses A until eviction or expiry. A corrupt pack is dropped and refilled on demand. During an outage the gateway only reads local alerts (otherwise LED/bubble); it never waits for cloud TTS to announce the outage.
+
+| Environment | Default | Effect |
+| --- | --- | --- |
+| `STACKCHAN_TTS_CACHE` | `true` | **Rollback:** set `false`, `0` or `off` and restart the gateway. No reads, writes or warming; available online speech runs live. Existing packs are not deleted. |
+| `STACKCHAN_TTS_CACHE_DIR` | `~/.web-agent-hub/stackchan-tts-cache` | Dedicated private directory only (POSIX `0700`, packs `0600`). Empty disables disk. Unavailable private storage falls back to memory. |
+| `STACKCHAN_TTS_CACHE_MAX_MEM_ENTRIES` | `64` | LRU entry limit; also bounded to 4 MiB of framed audio. |
+| `STACKCHAN_TTS_CACHE_MAX_DISK_ENTRIES` / `STACKCHAN_TTS_CACHE_MAX_DISK_BYTES` | `256` / `33554432` | Both disk limits apply; zero disables disk. |
+| `STACKCHAN_TTS_CACHE_MAX_AGE_DAYS` | `30` | Age since creation, not last access; `0` disables expiry. |
+| `STACKCHAN_TTS_PREWARM` / `STACKCHAN_TTS_PREWARM_CONCURRENCY` | `true` / `2` | Disable speculative synthesis without losing read-through caching, or tune the shared worker limit (1–4). |
+
+`createTtsAudioCache()` exposes `getStats()` (counts only), `clear({ voice: '…' })` and `clear({ all: true })` on the cache instance. For an offline purge stop the gateway and clear the same directory with the cache enabled. Packs are private, **not encrypted**. They contain audible speech and hashed metadata, not transcripts or tokens. Legacy offline JSON files are neither read nor removed. See the [local benchmark](../../docs/research/2027-01-02-stackchan-tts-audio-cache.md).
+
 ## Dynamic Session Switching
 
 Switch the robot's target Hub session at any time without restarting the service:

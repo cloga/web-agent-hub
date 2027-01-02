@@ -554,7 +554,7 @@ test('thinkingCue unit: cache miss lightweight bubble + silent error handling, c
   sentJson.length = 0;
   sentBin.length = 0;
   const abortCtrl = new AbortController();
-  const turn2 = cue.startTurnCue({ device: dev, signal: abortCtrl.signal, isDeepOrTool: false });
+  const turn2 = cue.startTurnCue({ device: dev, volume: 70, signal: abortCtrl.signal, isDeepOrTool: false });
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(turn2.fired(), true);
   abortCtrl.abort(new Error('barge-in'));
@@ -567,11 +567,11 @@ test('thinkingCue unit: cache miss lightweight bubble + silent error handling, c
   assert.equal(sentJson.at(-1).state, 'stop', 'barge-in abort must always emit tts:stop');
   assert.ok(!sentJson.some((m) => m.state === 'sentence_end'), 'aborted cue skips sentence_end');
 
-  // 4. Bounded LRU cache max 12 entries
-  for (let i = 0; i < 15; i += 1) {
+  // 4. The shared LRU now defaults to 64 entries, including memory-only custom cues.
+  for (let i = 0; i < 67; i += 1) {
     await cue.warmPhrase(`短语-${i}`, { device: dev });
   }
-  assert.equal(cue.getCacheSize(), 12);
+  assert.equal(cue.getCacheSize(), 64);
 });
 
 test('gateway integration: fast reply skips cue, slow cache-hit cue drains before real TTS, ttfaMs tracks real Agent audio, and speed presets wire end-to-end', async (t) => {
