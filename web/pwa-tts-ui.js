@@ -7,12 +7,35 @@
     play: '播放语音',
     autoTitle: '自动朗读新回复',
     autoDesc: 'Azure TTS · 默认关闭',
-    privacy: '使用 Azure TTS 朗读正文，不朗读代码块和链接。',
+    privacy: '使用 Azure TTS 朗读正文与简短术语，跳过代码块和链接。',
     idle: '',
     preparing: '正在合成 Azure 语音…',
     playing: '正在朗读…',
     blocked: '请点击播放语音',
   });
+
+  function createTtsIcon(kind) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    for (const [k, v] of [['width', '14'], ['height', '14'], ['viewBox', '0 0 24 24'], ['fill', 'none'], ['aria-hidden', 'true'], ['class', 'pwa-tts-icon']]) {
+      svg.setAttribute(k, v);
+    }
+    if (kind === 'stop') {
+      const rect = document.createElementNS(ns, 'rect');
+      for (const [k, v] of [['x', '6'], ['y', '6'], ['width', '12'], ['height', '12'], ['rx', '2.2'], ['fill', 'currentColor']]) rect.setAttribute(k, v);
+      svg.appendChild(rect);
+    } else if (kind === 'play') {
+      const poly = document.createElementNS(ns, 'polygon');
+      for (const [k, v] of [['points', '7,5 19,12 7,19'], ['fill', 'currentColor']]) poly.setAttribute(k, v);
+      svg.appendChild(poly);
+    } else {
+      for (const [k, v] of [['stroke', 'currentColor'], ['stroke-width', '1.9'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) svg.setAttribute(k, v);
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', 'M11 5 6 9H3v6h3l5 4V5ZM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14');
+      svg.appendChild(path);
+    }
+    return svg;
+  }
 
   function create(options) {
     const {
@@ -24,6 +47,10 @@
 
     const notice = document.createElement('div');
     notice.className = 'pwa-tts-notice hidden';
+    const indicator = document.createElement('span');
+    indicator.className = 'pwa-tts-indicator';
+    indicator.setAttribute('aria-hidden', 'true');
+    indicator.appendChild(createTtsIcon('speaker'));
     const status = document.createElement('span');
     status.id = 'pwa-tts-status';
     status.setAttribute('role', 'status');
@@ -31,12 +58,21 @@
     const playBtn = document.createElement('button');
     playBtn.type = 'button';
     playBtn.id = 'pwa-tts-play';
-    playBtn.className = 'pwa-tts-button hidden';
+    playBtn.className = 'pwa-tts-button pwa-tts-play hidden';
+    const playLabel = document.createElement('span');
+    playLabel.textContent = LABELS.play;
+    playBtn.append(createTtsIcon('play'), playLabel);
     const stopBtn = document.createElement('button');
     stopBtn.type = 'button';
     stopBtn.id = 'pwa-tts-stop';
-    stopBtn.className = 'pwa-tts-button hidden';
-    notice.append(status, playBtn, stopBtn);
+    stopBtn.className = 'pwa-tts-button pwa-tts-stop hidden';
+    const stopLabel = document.createElement('span');
+    stopLabel.textContent = LABELS.stop;
+    stopBtn.append(createTtsIcon('stop'), stopLabel);
+    const actions = document.createElement('div');
+    actions.className = 'pwa-tts-actions';
+    actions.append(playBtn, stopBtn);
+    notice.append(indicator, status, actions);
     if (toolbar) toolbar.before(notice);
 
     let autoBtn = null;
@@ -101,18 +137,21 @@
       const s = controller.getState();
       const ctx = getContext();
       const phaseLabel = LABELS[s.phase] || '';
+      const isRealError = Boolean(s.error) && s.phase !== 'blocked';
       status.textContent = s.error || (s.phase !== 'idle' ? phaseLabel : '');
       notice.classList.toggle('hidden', !status.textContent);
-      notice.classList.toggle('is-error', Boolean(s.error));
+      notice.classList.toggle('is-error', isRealError);
+      notice.dataset.ttsPhase = isRealError ? 'error' : s.phase;
+      actions.classList.toggle('hidden', s.phase === 'idle');
       const composerHidden = Boolean(els.composerWrap?.classList?.contains('hidden'));
       if (s.error && s.error !== lastToastError && composerHidden) {
         onToast?.(s.error, 5000);
       }
       lastToastError = s.error;
 
-      playBtn.textContent = LABELS.play;
+      playLabel.textContent = LABELS.play;
       playBtn.classList.toggle('hidden', s.phase !== 'blocked');
-      stopBtn.textContent = LABELS.stop;
+      stopLabel.textContent = LABELS.stop;
       stopBtn.classList.toggle('hidden', s.phase === 'idle');
 
       if (autoBtn) {

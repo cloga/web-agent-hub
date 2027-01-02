@@ -75,7 +75,7 @@ function createFixture(overrides = {}) {
 
 const flush = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test('static CSP guardrails and CSS tokens hold for pure Azure TTS modules (#1609)', () => {
+test('static CSP guardrails, CSS tokens, and visible button contrast styles hold for pure Azure TTS modules (#1609 #1620)', () => {
   for (const file of ['./pwa-tts.js', './pwa-tts-ui.js']) {
     const src = fs.readFileSync(new URL(file, import.meta.url), 'utf8');
     assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|style=|getUserMedia|MediaRecorder|speechSynthesis/i.test(src), false, `${file} must have zero HTML sinks, inline styles, ASR, or browser speechSynthesis`);
@@ -87,18 +87,24 @@ test('static CSP guardrails and CSS tokens hold for pure Azure TTS modules (#160
   for (const token of usedTokens) {
     assert.ok(stylesCss.includes(`${token}:`), `CSS token ${token} must be defined in web/styles.css`);
   }
+  // Stop & play buttons must never regress to borderless same-surface text
+  assert.match(ttsCss, /\.pwa-tts-stop\s*\{[^}]*--danger[^}]*\}/s, 'stop button must use danger semantic styling');
+  assert.match(ttsCss, /\.pwa-tts-play\s*\{[^}]*--accent[^}]*\}/s, 'play button must use accent semantic styling');
+  assert.doesNotMatch(ttsCss, /\.pwa-tts-button\s*\{[^}]*border:\s*0\b[^}]*\}/s, 'speech buttons must keep visible borders');
 });
 
-test('extractSpeechText removes nested/unterminated code fences, multi-backtick inline code, images, and case-insensitive URLs (#1609)', () => {
+test('extractSpeechText preserves short inline English/UI terms while stripping fenced code, code expressions, paths, hashes, images, and URLs (#1609 #1620)', () => {
   for (const withMarkdownRender of [true, false]) {
     const HubPwaTts = loadPwaTtsModule({ withMarkdownRender });
     const markdown = [
-      '第一段 **加粗** 和 [查看文档](HTTPS://EXAMPLE.TEST/secret?token=1) 及 [维基](https://en.wikipedia.org/wiki/Foo_(bar))。',
+      '第一段 **加粗** 和 [查看 `showApp()` 文档](HTTPS://EXAMPLE.TEST/secret?token=1) 及 [维基](https://en.wikipedia.org/wiki/Foo_(bar))。',
+      '`StackChan` / `Camera` 两个固定分组显示 `0`，而按实际设备动态生成的 `Mobile Robot`（小车）分组直接不显示。',
+      '点 `Devices` 右侧的 `+`，在 `showApp()` 时立即 `DeviceControlUi.refresh()`，类型是 `mobile_robot`。',
       '请看https://example.com/doc。然后重启服务并验证结果。',
       '当 x < 10 且 y > 5 时，返回 true。',
       '第一条：latency < 200ms。',
       '第二条：请确认 timeout > 1000ms。',
-      '双反引号行内代码 ``privateCode(`nested`)`` 与单反引号 `secretFn()` 都不朗读。',
+      '双反引号调用 ``privateCode(`nested`)``、表达式 `const x = a && b;`、带参调用 `secretFn(arg1, arg2)`、路径 `C:\\Users\\lochen\\repo\\app.js`、POSIX `/home/lochen/app/index.mjs`、哈希 `a86550f2db66f109f37916cf0249629125ac3154` 和工单 `wo_1798836884204_7d517d12` 都不朗读。',
       '图片 ![架构图](https://img.example.test/a.png) 和裸链接 HTTPS://API.EXAMPLE.TEST/v1?x=1 以及 www.example.org/foo。',
       '> ~~~sh',
       '> echo quotedSecretToken',
@@ -121,14 +127,16 @@ test('extractSpeechText removes nested/unterminated code fences, multi-backtick 
     ].join('\n');
 
     const prose = HubPwaTts.extractSpeechText(markdown);
-    assert.match(prose, /第一段 加粗 和 查看文档 及 维基/);
+    assert.match(prose, /第一段 加粗 和 查看 showApp 文档 及 维基/);
+    assert.match(prose, /StackChan \/ Camera 两个固定分组显示 0，而按实际设备动态生成的 Mobile Robot（小车）分组直接不显示/);
+    assert.match(prose, /点 Devices 右侧的 \+，在 showApp 时立即 DeviceControlUi\.refresh，类型是 mobile robot/);
     assert.match(prose, /请看。然后重启服务并验证结果/);
     assert.match(prose, /当 x < 10 且 y > 5 时，返回 true/);
-    assert.match(prose, /第一条：latency < 200ms。 第二条：请确认 timeout > 1000ms/);
+    assert.match(prose, /第一条：latency < 200ms。第二条：请确认 timeout > 1000ms/);
     assert.match(prose, /引用内正文保留/);
     assert.match(prose, /中间正文保留/);
     assert.match(prose, /尾段正文保留/);
-    assert.doesNotMatch(prose, /privateCode|secretFn|nestedPrivateCode|tildeSecret|quotedSecretToken|unterminatedSecret|must not leak|HTTPS?:\/\/|example\.test|example\.org|example\.com|wikipedia\.org/i);
+    assert.doesNotMatch(prose, /privateCode|secretFn|const x|Users|lochen|a86550f2|1798836884204|nestedPrivateCode|tildeSecret|quotedSecretToken|unterminatedSecret|must not leak|HTTPS?:\/\/|example\.test|example\.org|example\.com|wikipedia\.org/i);
 
     assert.equal(HubPwaTts.extractSpeechText('```js\nonlyCode()\n```'), '');
   }

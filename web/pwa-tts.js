@@ -43,15 +43,32 @@
     return spans;
   }
 
-  function stripInlineCode(text) {
+  function formatInlineCodeForSpeech(inner) {
+    const text = String(inner || '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 48) return ' ';
+    if (/[\x60\\<>]/.test(text)) return ' ';
+    if (/(?:https?:\/\/|www\.)/i.test(text)) return ' ';
+    if (/[{}\[\];=]|=>|&&|\|\||!=|<=|>=/.test(text)) return ' ';
+    if (/^[a-z]:\//i.test(text) || /^\/(?:home|Users|var|etc|tmp|opt|usr)\//i.test(text)) return ' ';
+    if (/\b[a-f0-9]{16,}\b/i.test(text) || /(?:^|[_-])[0-9]{10,}(?:[_-]|$)/.test(text)) return ' ';
+    if (/\([^)]{1,}\)/.test(text)) return ' ';
+    const spoken = text
+      .replace(/\(\)\s*$/, '')
+      .replace(/_/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return spoken ? ` ${spoken} ` : ' ';
+  }
+
+  function formatInlineCodeSpans(text) {
     const getSpans = window.HubMarkdownRender?.inlineCodeSpans || fallbackInlineCodeSpans;
     const spans = getSpans(text);
     if (!spans.size) return text;
     const out = [];
     let cursor = 0;
-    for (const [opening, { end }] of spans) {
+    for (const [opening, { openEnd, close, end }] of spans) {
       if (opening > cursor) out.push(text.slice(cursor, opening));
-      out.push(' ');
+      out.push(formatInlineCodeForSpeech(text.slice(openEnd, close)));
       cursor = end;
     }
     if (cursor < text.length) out.push(text.slice(cursor));
@@ -76,7 +93,7 @@
             return closeParen !== -1 ? closeParen + 1 : -1;
           })();
           if (nextIdx !== -1) {
-            out += isImg ? ' ' : stripInlineCode(text.slice(labelStart, closeBracket));
+            out += isImg ? ' ' : formatInlineCodeSpans(text.slice(labelStart, closeBracket));
             i = nextIdx;
             continue;
           }
@@ -122,7 +139,7 @@
       proseLines.push(unquoted);
     }
 
-    let cleaned = stripInlineCode(proseLines.join('\n'));
+    let cleaned = formatInlineCodeSpans(proseLines.join('\n'));
     cleaned = stripMarkdownLinks(cleaned);
     cleaned = cleaned.replace(/<https?:\/\/[^>\s]+>/gi, ' ');
     cleaned = stripBareUrls(cleaned);
@@ -131,7 +148,8 @@
       .replace(/^[ \t]*(?:#{1,6}[ \t]+|(?:[-*+]|\d+[.)])[ \t]+)/gm, '')
       .replace(/[*_~|]/g, ' ')
       .replace(/\s+/g, ' ')
-      .replace(/\s+([。！？，；：、])/g, '$1')
+      .replace(/\s+([。！？，；：、）（】【])/g, '$1')
+      .replace(/([（【，。！？；：、])\s+/g, '$1')
       .trim();
     return cleaned;
   }
