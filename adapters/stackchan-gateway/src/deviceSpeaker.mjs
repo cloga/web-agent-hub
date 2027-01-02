@@ -4,6 +4,7 @@ import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from '
 import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
 import { createPlaybackPauseTracker, createSentencePreparationWindow, PREFETCH_AHEAD } from './playbackPause.mjs';
+import { recordPlaybackSentence, setReplyPlayback } from './playbackBargeIn.mjs';
 import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult, formatUnhandledMcpError } from './deviceMcpClient.mjs';
 import { fetchDeviceDoaStatus, applyDeviceDoaTracking } from './doaControl.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
@@ -500,6 +501,7 @@ export async function speakToDevice(
   if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
   const markPerformancePlayback = physicalFeedback ? null : prepareQueuedPhotoPosePlayback(device, signal);
   const sendTts = (state, text) => {
+    if (!physicalFeedback && state === 'sentence_start') recordPlaybackSentence(device, text);
     if (agentTrace && state === 'sentence_start') agentTrace.spoken += text;
     return !physicalFeedback && device.conn.sendJson(buildTtsState(state, text));
   };
@@ -528,7 +530,7 @@ export async function speakToDevice(
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
   const endPhysicalFeedback = physicalFeedback ? startPhysicalFeedback(device, myEpoch, signal) : null;
   // Send tts:start before touching LVGL so firmware can prepare its decoder.
-  if (!physicalFeedback) { device.onReplyPlayback?.(true); sendTts('start'); }
+  if (!physicalFeedback) { setReplyPlayback(device, true, hasPreAudio ? '' : items[0]); sendTts('start'); }
   const startDelay = createSubtitleDelay(ttsStartSubtitleDelayMs, signal);
   const startDelayPromise = startDelay.promise;
   try {
@@ -783,7 +785,7 @@ export async function speakToDevice(
     }
     endPhysicalFeedback?.(isAborted()); startDelay.cancel();
     signal?.removeEventListener?.('abort', onSignalAbort);
-    if (!physicalFeedback && device.audioEpoch === myEpoch) device.onReplyPlayback?.(false);
+    if (!physicalFeedback && device.audioEpoch === myEpoch) setReplyPlayback(device, false);
   }
   return {
     spokenSentences, sentPackets, ttsFirstMs, firstAudioAt, firstSubtitleAt, ttsErrors,

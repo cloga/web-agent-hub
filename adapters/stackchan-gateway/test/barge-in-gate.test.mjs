@@ -4,6 +4,8 @@ import test from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { createAudioFrontend } from '../src/audioFrontend.mjs';
+import { speakToDevice } from '../src/deviceSpeaker.mjs';
+import { createStreamingSpeaker } from '../src/streamingSpeaker.mjs';
 import { createListenModeController } from '../src/turnTrace.mjs';
 import { createPendingTurnRecovery } from '../src/pendingTurnRecovery.mjs';
 import { createRoverVoiceControl } from '../src/roverVoiceControl.mjs';
@@ -17,10 +19,11 @@ async function until(predicate, label) {
   assert.fail(label);
 }
 
-async function dialog(t, { rollover = false } = {}) {
+async function dialog(t, { rollover = false, thinking = false } = {}) {
   const traces = [], prompts = [], stops = [], messages = [], sessions = [];
   const rollovers = [];
   const tail = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
   const listenMode = createListenModeController();
   const audioFrontend = createAudioFrontend({ denoiseEnabled: false, sileroVadEnabled: false, highpassHz: 0 });
   const gateway = createStackChanGateway({
@@ -48,14 +51,17 @@ async function dialog(t, { rollover = false } = {}) {
     hubClient: {
       sendTurn(_sid, { prompt }) { prompts.push(prompt); return { turnId: `t${prompts.length}` }; },
       rolloverSession: async (sid) => { rollovers.push(sid); return { ok: true, sessionId: 'next' }; },
-      waitForTurnReply: async (_sid, id) => ({ status: 'completed', rolloverRecommendation: { recommended: rollover }, content: id === 't1'
-        ? 'Synthetic segment ALPHA。Synthetic segment BETA。' : '[SILENT]' }),
+      async waitForTurnReply(_sid, id) {
+        if (thinking && id === 't1') await waiting.promise;
+        return { status: 'completed', rolloverRecommendation: { recommended: rollover }, content: id === 't1'
+          ? 'Synthetic segment ALPHA。Synthetic segment BETA。' : '[SILENT]' };
+      },
       stopTurn: async (_sid, options) => stops.push(options),
     },
   });
   const { port } = await gateway.start();
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
-  const release = () => tail.resolve({ audio: Buffer.from('ID3\x03test') });
+  const release = () => { waiting.resolve(); tail.resolve({ audio: Buffer.from('ID3\x03test') }); };
   t.after(async () => { release(); ws.close(); await gateway.stop(); });
   await once(ws, 'open');
   ws.addEventListener('message', ({ data }) => { if (typeof data === 'string') messages.push(JSON.parse(data)); });
@@ -63,7 +69,8 @@ async function dialog(t, { rollover = false } = {}) {
   send({ type: 'hello', version: 1, features: { stackchan_barge_in: true }, audio_params: { format: 'pcm', frame_duration: 60 } });
   send({ type: 'listen', state: 'start', mode: 'auto' });
   send({ type: 'listen', state: 'stop', text: 'PRIMARY_REQUEST' });
-  await until(() => messages.some((m) => m.state === 'sentence_start'), 'first segment');
+  if (thinking) await until(() => prompts.length === 1, 'dispatched');
+  else await until(() => messages.some((m) => m.state === 'sentence_start'), 'first segment');
   const id = gateway.getStatus().connectedDevices[0].deviceId;
   const frames = (value) => { for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920, value)); };
   async function onset(text, metrics = {}) {
@@ -77,6 +84,52 @@ async function dialog(t, { rollover = false } = {}) {
   return { traces, prompts, stops, messages, send, release, onset, rollovers, end: () => frames(0),
     mode: () => listenMode.getState(id).mode, interrupted: () => messages.some((m) => m.interrupt) };
 }
+
+test('non-merge thinking probes ignore background speech and rearm before the merge deadline', async (t) => {
+  const f = await dialog(t, { thinking: true });
+  for (let i = 0; i < 2; i++) {
+    const session = await f.onset('BACKGROUND');
+    assert.deepEqual(f.stops, []);
+    session.onPartial('BACKGROUND');
+    f.end();
+    await until(() => f.traces.length > i, 'thinking probe settled');
+    assert.equal(f.traces[i].decision, 'barge_in_ignored');
+  }
+  f.release();
+  await until(() => f.traces.some((r) => r.decision === 'replied'), 'original turn completes');
+  assert.deepEqual(f.stops, []);
+  assert.deepEqual(f.prompts, ['PRIMARY_REQUEST']);
+});
+
+test('an addressed thinking interruption preempts on the partial, not on raw VAD', async (t) => {
+  const f = await dialog(t, { thinking: true });
+  const text = 'StackChan NEXT_REQUEST';
+  const session = await f.onset(text);
+  assert.deepEqual(f.stops, []);
+  session.onPartial(text);
+  await until(() => f.stops.length === 1, 'verified thinking interruption');
+  assert.ok(!session.finished && !session.aborted);
+  f.end();
+  f.release();
+  await until(() => f.traces.some((r) => r.decision === 'silent'), 'verified request handled');
+  assert.equal(f.traces.find((r) => r.turnId === 't1').decisionReason, 'thinking_barge_in');
+  assert.deepEqual(f.prompts, ['PRIMARY_REQUEST', text]);
+});
+
+test('background wake mentions and everyday questions cannot preempt on partial or final ASR', async (t) => {
+  const f = await dialog(t);
+  for (const [i, text] of ['VIDEO_机器人', '为什么_TEST', '帮我看看_TEST_洗碗'].entries()) {
+    const session = await f.onset(text);
+    session.onPartial(text);
+    f.end();
+    await until(() => f.traces.length > i || f.interrupted(), 'background probe settled');
+    assert.equal(f.interrupted(), false);
+    assert.equal(f.traces[i].decision, 'barge_in_ignored');
+    assert.equal(f.mode(), 'ambient');
+  }
+  assert.deepEqual(f.stops, []);
+  assert.deepEqual(f.prompts, ['PRIMARY_REQUEST']);
+});
 
 test('ambient speech and residual commands never stop a dialog or open the active window', async (t) => {
   const f = await dialog(t);
@@ -131,6 +184,98 @@ test('an ASR result after natural completion is handed off once without an inter
   assert.deepEqual(f.stops, []);
   assert.equal(f.interrupted(), false);
 });
+
+function playbackContext() {
+  const musicActive = () => false;
+  return { device: {}, musicActive, parseCommand: createTurnCommandParser({ musicActive }) };
+}
+
+test('only addressed names, assistant actions and explicit topic changes request the floor', () => {
+  const context = playbackContext();
+  const classify = (transcript, partial = false) => classifyInterruption({ transcript }, { ...context, partial });
+  for (const token of ['机器人', '助手', '小助手', '语音助手', '出来吧', '醒醒', '继续聊', '可以说话了', '正常模式', '小智', 'StackChan']) {
+    for (const partial of [true, false]) assert.equal(classify(`VIDEO_${token}_TEST`, partial), 'ambient', token);
+  }
+  for (const token of ['为什么', '怎么做', '怎么写', '是什么意思', '几点了', '现在几点', '新闻', '推荐一下', '今天天气', '日程', '闹钟']) {
+    assert.equal(classify(`${token}_TEST`), 'ambient', token);
+    assert.equal(classify(`小智，${token}_TEST`, true), 'accept', token);
+  }
+  for (const text of ['爸爸帮我查_TEST', '帮我看看_TEST_洗碗', '解释一下_TEST_买单', '告诉我_TEST_听得到吗', '小度，帮我查_TEST']) {
+    assert.equal(classify(text), 'ambient', text);
+  }
+  for (const text of ['嘿，小芝！', '请小机器人，TEST', '小助手 TEST', '语音助手，TEST', 'TEST，栈酱！', 'TEST, Stack Chan']) {
+    assert.equal(classify(text, true), 'accept', text);
+  }
+  for (const text of ['请你帮我查_TEST', '麻烦你帮我总结_TEST', '你能_TEST', '新的问题_TEST', 'NEW TOPIC']) {
+    assert.equal(classify(text), 'accept', text);
+    assert.equal(classify(text, true), 'ambient', text);
+  }
+});
+
+test('tag playback requires single-speaker evidence for unaddressed actions and controls', () => {
+  const speakerProfiles = { identify() {}, getInfo: () => ({ profileCount: 1, gatePolicy: 'tag' }) };
+  const context = { ...playbackContext(), speakerProfiles };
+  const known = { matched: true, reason: 'matched' };
+  const unknown = { matched: false, shouldDrop: false, reason: 'below_threshold' };
+  for (const transcript of ['帮我查_TEST', 'NEW REQUEST', '跳过', '下一个', '下一位', '暂停', '大声点', '小声点', '继续说', '接着说']) {
+    for (const speakerMatch of [null, unknown, { ...known, sticky: true }, { ...known, multiSpeaker: true }]) {
+      assert.notEqual(classifyInterruption({ transcript, speakerMatch }, context), 'accept', transcript);
+    }
+    assert.equal(classifyInterruption({ transcript, speakerMatch: known }, context), 'accept', transcript);
+  }
+  const wake = { transcript: 'StackChan TEST', speakerMatch: unknown };
+  assert.equal(classifyInterruption(wake, context), 'accept');
+  assert.notEqual(classifyInterruption({ transcript: wake.transcript }, { ...context, partial: true }), 'accept');
+  assert.notEqual(classifyInterruption({ ...wake, sttResult: { speakerCount: 2 } }, context), 'accept');
+  speakerProfiles.getInfo = () => ({ profileCount: 1, gatePolicy: 'enrolled_only' });
+  assert.notEqual(classifyInterruption(wake, context), 'accept');
+  speakerProfiles.getInfo = () => ({ profileCount: 1, gatePolicy: 'off' });
+  assert.equal(classifyInterruption({ transcript: 'NEW REQUEST' }, context), 'accept');
+});
+
+test('overlap and residual audio veto playback interruptions but not safety or privacy stops', () => {
+  const context = playbackContext();
+  for (const transcript of ['NEW QUESTION', '暂停', '小声点', '继续说']) {
+    assert.notEqual(classifyInterruption({ transcript }, { ...context, partial: true }), 'accept');
+    for (const evidence of [{ sttResult: { speakerCount: 2 } }, { speakerMatch: { multiSpeaker: true } },
+      { sttResult: { backgroundNoise: true } }, { sttResult: { mixedSpeakers: true } },
+      { audioMetrics: { rawRmsDb: -34 } }, { audioMetrics: { denoisedRmsDb: -36 } }]) {
+      assert.notEqual(classifyInterruption({ transcript, ...evidence }, context), 'accept', transcript);
+    }
+    assert.equal(classifyInterruption({ transcript, audioMetrics: { rawRmsDb: -33, denoisedRmsDb: -35 } }, context), 'accept');
+  }
+  for (const [command, action] of [['rover', 'stop'], ['vision_watch', 'pause'], ['vision_watch', 'stop'], ['game_companion', 'stop']]) {
+    const parseCommand = () => ({ matched: true, command, action });
+    assert.equal(classifyInterruption({ transcript: 'SAFETY', speakerMatch: { shouldDrop: true, multiSpeaker: true },
+      audioMetrics: { rawRmsDb: -42 } }, { ...context, parseCommand, partial: true }), 'accept');
+  }
+});
+
+for (const streaming of [false, true]) {
+  test(`${streaming ? 'streaming' : 'buffered'} speech protects the draining sentence, not future or old speech`, async () => {
+    const context = playbackContext();
+    const { device } = context;
+    const snapshots = [];
+    device.activePlaybackText = 'STALE';
+    device.conn = { readyState: 'open', sendBinary() {}, sendJson(msg) {
+      if (msg.state === 'sentence_start') snapshots.push(device.activePlaybackText);
+    } };
+    const text = ['ALPHA', 'BETA', 'GAMMA', 'DELTA'].map((id) => `NEW REQUEST ${id} synthetic segment。`).join('');
+    const options = { downlinkPacing: false, ttsStartSubtitleDelayMs: 0,
+      speechProvider: { configured: true, synthesize: async () => ({ audio: Buffer.from('ID3\x03test') }) } };
+    if (streaming) {
+      const speaker = createStreamingSpeaker({ device, ...options });
+      speaker.pushDelta({ delta: text });
+      await speaker.finish(text);
+    } else await speakToDevice(device, text, options);
+    assert.equal(snapshots.length, 4);
+    assert.doesNotMatch(snapshots[0], /STALE|BETA/);
+    assert.match(snapshots[1], /ALPHA.*BETA/s);
+    assert.doesNotMatch(snapshots[3], /ALPHA/);
+    assert.equal(device.activePlaybackText, '');
+    assert.equal(classifyInterruption({ transcript: 'NEW REQUEST ALPHA' }, { ...context, playbackText: snapshots[1] }), 'tts_echo');
+  });
+}
 
 test('TTS echo matches normalized substrings and near copies, not independent speech or authorized controls', () => {
   const musicActive = () => false;

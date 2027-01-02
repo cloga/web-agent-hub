@@ -98,10 +98,14 @@ export function classifyAmbientUtterance(transcript, {
   return { action: 'PASS', reason: 'ambient_pass', category: 'pass' };
 }
 
-// An ambient PASS alone is not a positive request for the floor.
+// Unlike idle conversation, taking the floor requires an addressed action or a handoff.
+const PLAYBACK_ACTION_RE = /^(?:帮我(?:查|算|翻译|写|看看|搜一下|找一下|打开|关闭|调|设|定|记|放|播|分析|总结|解释)|查一下|搜一下|算一下|翻译一下|解释一下|告诉我|跟我说|给我讲|提醒我|[设定]个?闹钟|你(?:能|可以|帮我|给我|知道|知不知道|说说|讲讲|查一下|查下|看看))/u;
+
 export function isDirectedInterruption(text) {
-  const request = text.replace(/^(?:请你?|麻烦你?)/u, '');
-  return DIRECT_ASSISTANT_INTENT_RE.exec(request)?.index === 0
+  const request = text.trim().replace(/^(?:请你?|麻烦你?)\s*/u, '');
+  if (FAMILY_VOCATIVE_RE.test(request) || FAMILY_DOMESTIC_RE.test(request) || PHONE_CALL_RE.test(request)
+      || RESTAURANT_COMMERCE_RE.test(request) || OTHER_ASSISTANT_WAKE_RE.test(request)) return false;
+  return PLAYBACK_ACTION_RE.test(request)
     || /^(?:(?:这是|换一?个)?新的?(?:一个)?(?:问题|话题|请求|指令|一句话[。！？!?]?$)|new (?:topic|request|question)\b)/iu.test(request);
 }
 

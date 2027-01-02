@@ -11,6 +11,7 @@ import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio, DEFAULT
 import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalTts, createBidirectionalTtsDownlinkSession } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
 import { createPlaybackPauseTracker, mergePlaybackPauseMetrics, PREFETCH_AHEAD, startSentencePreparation } from './playbackPause.mjs';
+import { recordPlaybackSentence, setReplyPlayback } from './playbackBargeIn.mjs';
 import { buildAgentTimingMetrics, waitForVoiceTurnReply } from './streamingTurnWait.mjs';
 import { cancelPhotoPose, hasActivePhotoPose } from './photoPose.mjs';
 import { analyzeStumpedReply, holdStumpedReply, speakStumpedReply, stumpedEmotion, stripStumpedMarkers, STUMPED_LINE } from './stumpedReaction.mjs';
@@ -37,7 +38,7 @@ export function createStreamingSpeaker({
   let streamTruncated = false, detailHintQueued = false, holdStumped = false;
   const enqueuedChunkTexts = [];
   const startSentence = (text) => {
-    device.activePlaybackText = text;
+    recordPlaybackSentence(device, text);
     if (agentTrace) agentTrace.spoken += text;
     if (!canSynth) agentTrace?.spokenChunks?.push(text);
     device.conn.sendJson(buildTtsState('sentence_start', text));
@@ -212,7 +213,7 @@ export function createStreamingSpeaker({
     startedTts = true;
     if (ttsStartAt === null) ttsStartAt = Date.now();
     // Send tts:start FIRST so firmware schedules SetDeviceState(Speaking) + ResetDecoder() before LVGL lock work.
-    device.onReplyPlayback?.(true);
+    setReplyPlayback(device, true);
     device.conn.sendJson(buildTtsState('start'));
     const spokenEmotion = holdStumped ? stumpedEmotion(device) : (emotion && emotion !== 'neutral' ? emotion : 'happy');
     device.conn.sendJson(buildEmotionMessage(spokenEmotion));
@@ -224,7 +225,7 @@ export function createStreamingSpeaker({
     if (!startedTts || stoppedTts) return;
     stoppedTts = true;
     if (!isStaleEpoch() && device?.conn?.readyState === 'open') {
-      device.onReplyPlayback?.(false);
+      setReplyPlayback(device, false);
       if (holdStumped && !effectiveSignal.aborted) holdStumpedReply(device, signal, hardwareCtrl, audioEpoch);
       device.conn.sendJson(buildTtsState('stop'));
     }
