@@ -63,20 +63,21 @@ function validateInputFormat(raw) {
   return value;
 }
 
-export function redactRtspUrl(rawUrl) {
+export function redactRtspUrl(rawUrl, markCredentials = false) {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'rtsp:' && parsed.protocol !== 'rtsps:') return '[redacted-url]';
     const port = parsed.port ? `:${parsed.port}` : '';
     const query = parsed.search ? '?[redacted]' : '';
-    return `${parsed.protocol}//${parsed.hostname}${port}${parsed.pathname}${query}`;
+    const marker = markCredentials && (parsed.username || parsed.password) ? '[REDACTED]@' : '';
+    return `${parsed.protocol}//${marker}${parsed.hostname}${port}${parsed.pathname}${query}`;
   } catch {
     return '[redacted-rtsp-url]';
   }
 }
 
-export function redactRtspText(text) {
-  return String(text ?? '').replace(/\brtsps?:\/\/[^\s<>]+/gi, (match) => redactRtspUrl(match));
+export function redactRtspText(text, markCredentials = false) {
+  return String(text ?? '').replace(/\brtsps?:\/\/[^\s<>]+/gi, (match) => redactRtspUrl(match, markCredentials));
 }
 
 function parseRtspSource(rawSource) {
@@ -105,7 +106,7 @@ function parseRtspSource(rawSource) {
   if (parsed.hash || value.includes('#')) {
     throw new Error('Invalid RTSP URL: fragments are not allowed.');
   }
-  return value;
+  return parsed;
 }
 
 export function buildFfmpegCaptureArgs({
@@ -125,7 +126,8 @@ export function buildFfmpegCaptureArgs({
     throw new Error('Invalid source: must not start with "-".');
   }
   const isNetworkSource = rawSource.includes('://');
-  const cleanSource = isNetworkSource ? parseRtspSource(rawSource) : validateCommonString(rawSource, 'source');
+  const rtspUrl = isNetworkSource ? parseRtspSource(rawSource) : null;
+  const cleanSource = isNetworkSource ? rawSource : validateCommonString(rawSource, 'source');
   const cleanResolution = validateResolution(resolution);
   const cleanTransport = validateRtspTransport(rtspTransport);
   const cleanInputFormat = validateInputFormat(inputFormat);
@@ -144,10 +146,13 @@ export function buildFfmpegCaptureArgs({
     '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '2', 'pipe:1',
   ];
 
-  if (isNetworkSource) {
+  if (rtspUrl) {
+    // Hub Camera supplies SPS/PPS in SDP and requests an IDR on PLAY; skip FFmpeg's multi-frame probe.
+    const quickSnapshot = streamFps === undefined && rtspUrl.pathname === '/hub-camera/live';
     return [
       '-hide_banner', '-loglevel', 'error',
       '-rtsp_transport', cleanTransport,
+      ...(quickSnapshot ? ['-probesize', '32', '-analyzeduration', '1', '-threads', '1'] : []),
       '-i', cleanSource,
       ...outputArgs,
     ];
@@ -200,51 +205,32 @@ export function buildFfmpegCaptureArgs({
   throw new Error(`Unsupported platform "${platform}" for local camera capture.`);
 }
 
-function runExecFile(execFileImpl, bin, args, options) {
+async function runExecFile(execFileImpl, bin, args, options) {
   const rtspArgs = Array.isArray(args)
     ? args.filter((arg) => typeof arg === 'string' && /^rtsps?:\/\//i.test(arg))
     : [];
   const scrub = (raw) => {
     let text = String(raw ?? '');
     for (const arg of rtspArgs) {
-      if (text.includes(arg)) text = text.replaceAll(arg, redactRtspUrl(arg));
+      if (text.includes(arg)) text = text.replaceAll(arg, redactRtspUrl(arg, true));
     }
-    return redactRtspText(text);
+    return redactRtspText(text, true);
   };
-  const formatErr = (err, stderr) => {
-    const detail = stderr ? scrub(Buffer.from(stderr).toString('utf8').trim()) : '';
-    const msg = scrub(err?.message || err);
-    return new Error(detail ? `ffmpeg failed: ${detail}` : `ffmpeg failed: ${msg}`);
-  };
-  if (typeof execFileImpl === 'function') {
-    if (execFileImpl.length >= 4) {
-      return new Promise((resolve, reject) => {
-        execFileImpl(bin, args, options, (err, stdout, stderr) => {
-          if (err) {
-            reject(formatErr(err, stderr));
-            return;
-          }
-          resolve(stdout);
-        });
+  try {
+    if (typeof execFileImpl === 'function' && execFileImpl.length < 4) {
+      const res = await execFileImpl(bin, args, options);
+      return Buffer.isBuffer(res) || res instanceof Uint8Array ? res : res?.stdout;
+    }
+    return await new Promise((resolve, reject) => {
+      (execFileImpl || execFile)(bin, args, options, (err, stdout, stderr) => {
+        if (err) reject(Object.assign(new Error(err.message || String(err)), { stderr }));
+        else resolve(stdout);
       });
-    }
-    return Promise.resolve()
-      .then(() => execFileImpl(bin, args, options))
-      .then(
-        (res) => (Buffer.isBuffer(res) || res instanceof Uint8Array ? res : res?.stdout),
-        (err) => { throw formatErr(err, err?.stderr); },
-      );
-  }
-
-  return new Promise((resolve, reject) => {
-    execFile(bin, args, options, (err, stdout, stderr) => {
-      if (err) {
-        reject(formatErr(err, stderr));
-        return;
-      }
-      resolve(stdout);
     });
-  });
+  } catch (err) {
+    const detail = err?.stderr ? Buffer.from(err.stderr).toString('utf8').trim() : '';
+    throw new Error(`ffmpeg failed: ${scrub(detail || err?.message || err)}`);
+  }
 }
 
 export async function captureSingleFrame({

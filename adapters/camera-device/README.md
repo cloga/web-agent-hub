@@ -49,6 +49,8 @@ bash adapters/camera-device/scripts/install-ubuntu-systemd.sh
 
 The installer is idempotent, auto-detects `HUB_URL` and `HUB_HOST_TOKEN` from `~/.web-agent-hub/` or an existing `copilot-worker` systemd unit (without printing tokens), writes `~/.web-agent-hub/camera-device.env` (`chmod 600`), and enables `camera-device.service`.
 
+For another source such as [Hub Camera for Android](../../docs/android-camera-app.md), pass `--instance phone --stream-port 18793`. This selects `camera-device-phone.env`, `camera-device-phone.service`, a separate stream token and a default device ID ending in `-phone`. Use a unique port for each simultaneous MJPEG listener; this is **not** the phone's RTSP port. Reuse the same slug on reinstall.
+
 It generates a dedicated stream token if missing or shared with the Hub, preserves `CAMERA_STREAM_*` on reinstall and leaves streaming off by default. For same-host casting, run this installer before the [StackChan gateway installer](../stackchan-gateway/README.md#ubuntu-systemd---user-deployment-foolproof-one-command-installer). Already running services need a restart when idle to load changed environment files.
 
 Override defaults as needed:

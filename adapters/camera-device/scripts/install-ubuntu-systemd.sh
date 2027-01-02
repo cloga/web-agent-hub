@@ -26,9 +26,17 @@ CLI_RESOLUTION=""
 CLI_DEVICE_ID=""
 CLI_DISPLAY_NAME=""
 CLI_SESSION_ID=""
+INSTANCE=""
+CLI_STREAM_PORT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --instance)
+      [[ "${2:-}" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || { echo 'Invalid instance slug' >&2; exit 1; }
+      INSTANCE="-$2"; shift 2 ;;
+    --stream-port)
+      [[ "${2:-}" =~ ^[1-9][0-9]{0,4}$ && "$2" -le 65535 ]] || { echo 'Invalid stream port' >&2; exit 1; }
+      CLI_STREAM_PORT="$2"; shift 2 ;;
     --hub-url) CLI_HUB_URL="${2:-}"; shift 2 ;;
     --host-token) CLI_HOST_TOKEN="${2:-}"; shift 2 ;;
     --source) CLI_SOURCE="${2:-}"; shift 2 ;;
@@ -37,7 +45,7 @@ while [[ $# -gt 0 ]]; do
     --display-name) CLI_DISPLAY_NAME="${2:-}"; shift 2 ;;
     --session-id) CLI_SESSION_ID="${2:-}"; shift 2 ;;
     -h|--help)
-      echo "Usage: $0 [--hub-url URL] [--host-token TOKEN] [--source /dev/video0] [--resolution 1280x720] [--device-id ID] [--display-name NAME] [--session-id ID]"
+      echo "Usage: $0 [--instance SLUG] [--stream-port PORT] [--hub-url URL] [--host-token TOKEN] [--source /dev/video0] [--resolution 1280x720] [--device-id ID] [--display-name NAME] [--session-id ID]"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -45,9 +53,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 CONFIG_DIR="${HOME}/.web-agent-hub"
-ENV_FILE="${CONFIG_DIR}/camera-device.env"
+NAME="camera-device${INSTANCE}"
+ENV_FILE="${CONFIG_DIR}/${NAME}.env"
 UNIT_DIR="${HOME}/.config/systemd/user"
-UNIT_FILE="${UNIT_DIR}/camera-device.service"
+UNIT_FILE="${UNIT_DIR}/${NAME}.service"
 
 mkdir -p "${CONFIG_DIR}" "${UNIT_DIR}"
 
@@ -93,7 +102,7 @@ fi
 
 HOST_SHORT="$(hostname -s 2>/dev/null || echo host)"
 CAMERA_DEVICE_ID="${CLI_DEVICE_ID:-$(read_env_key "${ENV_FILE}" CAMERA_DEVICE_ID)}"
-CAMERA_DEVICE_ID="${CAMERA_DEVICE_ID:-camera-${HOST_SHORT}}"
+CAMERA_DEVICE_ID="${CAMERA_DEVICE_ID:-camera-${HOST_SHORT}${INSTANCE}}"
 CAMERA_DISPLAY_NAME="${CLI_DISPLAY_NAME:-$(read_env_key "${ENV_FILE}" CAMERA_DISPLAY_NAME)}"
 CAMERA_DISPLAY_NAME="${CAMERA_DISPLAY_NAME:-USB Camera}"
 CAMERA_SOURCE="${CLI_SOURCE:-$(read_env_key "${ENV_FILE}" CAMERA_SOURCE)}"
@@ -105,7 +114,7 @@ CAMERA_POLL_INTERVAL_MS="$(read_env_key "${ENV_FILE}" CAMERA_POLL_INTERVAL_MS)"
 CAMERA_POLL_INTERVAL_MS="${CAMERA_POLL_INTERVAL_MS:-5000}"
 CAMERA_STREAM_ENABLED="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_ENABLED)"
 CAMERA_STREAM_HOST="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_HOST)"
-CAMERA_STREAM_PORT="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_PORT)"
+CAMERA_STREAM_PORT="${CLI_STREAM_PORT:-$(read_env_key "${ENV_FILE}" CAMERA_STREAM_PORT)}"
 CAMERA_STREAM_FPS="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_FPS)"
 CAMERA_STREAM_RESOLUTION="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_RESOLUTION)"
 CAMERA_STREAM_TOKEN="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_TOKEN)"
@@ -167,15 +176,15 @@ echo "Wrote systemd user unit: ${UNIT_FILE}"
 
 systemctl --user daemon-reload
 if [[ -n "${HUB_URL}" && -n "${HUB_HOST_TOKEN}" ]]; then
-  systemctl --user enable --now camera-device.service
-  systemctl --user is-active camera-device.service
+  systemctl --user enable --now "${NAME}.service"
+  systemctl --user is-active "${NAME}.service"
 else
   echo "Service installed but not started yet. Re-run with --hub-url and --host-token, then run:"
-  echo "  systemctl --user enable --now camera-device.service"
+  echo "  systemctl --user enable --now ${NAME}.service"
 fi
 
 echo ""
 echo "Tips:"
 echo "  Ensure your user can access /dev/video*: sudo usermod -aG video \"${USER}\""
 echo "  Enable 24/7 user service after logout:   sudo loginctl enable-linger \"${USER}\""
-echo "  View logs:                               journalctl --user -u camera-device.service -f"
+echo "  View logs:                               journalctl --user -u ${NAME}.service -f"
