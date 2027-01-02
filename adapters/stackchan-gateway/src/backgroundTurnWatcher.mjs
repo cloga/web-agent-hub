@@ -2,7 +2,7 @@ import { parseAgentReplyDirective } from './turnTrace.mjs';
 import { stripStumpedMarkers } from './stumpedReaction.mjs';
 import { extractSpokenSentences } from './spokenFilter.mjs';
 
-export const BACKGROUND_HANDOFF_PHRASE = '查询时间较长，已转后台继续处理，查好后告诉你。';
+export const BACKGROUND_HANDOFF_PHRASE = '正在后台帮你查，查好后我会主动告诉你。';
 export const BACKGROUND_ANNOUNCE_PREFIX = '刚才查的事情有结果了：';
 export const DEFAULT_BG_POLL_INTERVAL_MS = 3000;
 export const DEFAULT_BG_MAX_WAIT_MS = 10 * 60 * 1000;
@@ -56,16 +56,18 @@ export function isDeviceIdleForAnnouncement(device, listenMode = null) {
   return true;
 }
 
-export function buildBackgroundAnnouncement(rawContent, { maxChars = 160 } = {}) {
-  rawContent = stripStumpedMarkers(rawContent);
-  const directive = parseAgentReplyDirective(rawContent);
+const CALLBACK_CARD_HEADER = /^\*\*(?:✅|⚠️) (?:Chief 交接(?:已完成|执行失败)|后台深度研究(?:已完成|未完成))\*\*[^\n]*(?:\n- \*\*(?:事项|主题)\*\*[：:][^\n]*)?/u;
+
+export function buildBackgroundAnnouncement(rawContent, { maxChars = 160, callback = false } = {}) {
+  const text = stripStumpedMarkers(rawContent).trim();
+  const answer = text.replace(CALLBACK_CARD_HEADER, '').trim();
+  const directive = parseAgentReplyDirective(answer);
   if (directive.silent) return '';
-  const body = String(directive.spokenText || rawContent || '').trim();
-  if (!body) return '';
-  const extracted = extractSpokenSentences(body, { maxSentences: 3, maxChars });
+  if (!directive.spokenText) return '';
+  const extracted = extractSpokenSentences(directive.spokenText, { maxSentences: 3, maxChars });
   const spoken = String(extracted?.text || '').trim();
   if (!spoken) return '';
-  return `${BACKGROUND_ANNOUNCE_PREFIX}${spoken}`;
+  return callback || answer !== text ? spoken : `${BACKGROUND_ANNOUNCE_PREFIX}${spoken}`;
 }
 
 function isAnnounceableCallback(msg) {
@@ -278,9 +280,7 @@ export function createBackgroundTurnWatcher({
             continue;
           }
           if (!key || announced.has(key) || items.has(key)) continue;
-          // Keep the card heading and request summary out of the spoken answer budget.
-          const body = String(msg.content || '').replace(/^\*\*✅ [^\n]+\n- [^\n]*\n\n/u, '');
-          const announcement = buildBackgroundAnnouncement(body);
+          const announcement = buildBackgroundAnnouncement(msg.content, { callback: true });
           if (!announcement) {
             announced.add(key);
             continue;

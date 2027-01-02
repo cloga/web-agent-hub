@@ -4,7 +4,7 @@ const APPROVAL_PREVIEW_CHARS = 360;
 import { buildDeviceSensoryTools } from './device-tools.mjs';
 import { buildQuickSummaryTool } from './quick-summary.mjs';
 import { observeDirectSchemas } from '../contextFootprint.mjs';
-import { buildBackgroundResearchTool } from './voice-background-research.mjs';
+import { buildBackgroundResearchTool, VOICE_BACKGROUND_MESSAGE } from './voice-background-research.mjs';
 import { buildHumanDecisionTools } from './decision-tools.mjs';
 import { buildAskHostReadonlyTool } from './host-readonly-ask.mjs';
 import { buildReadHostActionResultTool, buildRunHostActionTool } from './host-action.mjs';
@@ -14,6 +14,18 @@ const DEFAULT_WAIT_TIMEOUT_SECONDS = 60;
 const MAX_WAIT_TIMEOUT_SECONDS = 90;
 const DEFAULT_POLL_INTERVAL_MS = 2000;
 const TERMINAL_HANDOFF_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+
+function voiceHandoffMessage(data = {}, scope, pending = false) {
+  const privateResult = data.privacyGated || data.highPrivacy;
+  if (pending) {
+    return '只说“需要你在网页端确认一下。”立即结束本轮。' + (privateResult ? '仅在网页查看结果，不公放。' : '');
+  }
+  if (privateResult) return '提示用户在网页端查看结果，不公放。';
+  if (scope === 'readonly' && data.turnId) return VOICE_BACKGROUND_MESSAGE;
+  if (data.alreadySubmitted) return '只说“之前已提交，正在处理。”不重复提交。';
+  if (data.authMode === 'voiceprint_owner_low_risk_auto') return '简短说明已通过声纹验证，已转交处理，开发仍需审查。';
+  return '简短说明当前状态，立即结束本轮，不念编号、不再调用工具。';
+}
 
 function sleepAbortable(ms, signal) {
   if (ms <= 0) return Promise.resolve();
@@ -168,7 +180,7 @@ export function buildHandoffToChiefTool(bridge, {
           ok: false,
           approved: false,
           code: 'NO_TOOLS_BLOCKED',
-          message: '当前会话处于无工具模式，无法调用转交 Chief 工具。',
+          message: isVoiceTurn ? '请简短说明当前无法转交。' : '当前会话处于无工具模式，无法调用转交 Chief 工具。',
         };
       }
 
@@ -256,8 +268,10 @@ export function buildHandoffToChiefTool(bridge, {
           runId: res.data?.runId || '', approvalId: res.data?.approvalId || '', decisionId: res.data?.decisionId || '',
           ...(res.data?.fallbackReason ? { fallbackReason: res.data.fallbackReason } : {}),
           chiefSessionId, turnId: handoffTurnId, scope: normalizedScope, summary: resultSummary,
-          message: explanation || res.data?.message || (pending ? '已提交转交 Chief 审批单，请在网页「待你拍板」批准。'
-            : `该转交 Chief 请求已处理（status=${status}）。`),
+          message: isVoiceTurn
+            ? voiceHandoffMessage(res.data, normalizedScope, pending)
+            : explanation || res.data?.message || (pending ? '已提交转交 Chief 审批单，请在网页「待你拍板」批准。'
+              : `该转交 Chief 请求已处理（status=${status}）。`),
         };
       }
       const pendingApproval = res.data?.pendingApproval === true || res.data?.status === 'pending_approval';
@@ -292,14 +306,14 @@ export function buildHandoffToChiefTool(bridge, {
           chiefSessionId,
           scope: res.data?.scope || normalizedScope,
           summary: resultSummary,
-          message: explanation || (privacyGated
+          message: isVoiceTurn ? voiceHandoffMessage(res.data, normalizedScope, true) : explanation || (privacyGated
             ? '涉及隐私，请去网页「待你拍板」批准后在网页查看，不要公放。'
             : '请只说一句“这次需要确认，请去网页「待你拍板」点一下批准。”然后结束本轮，不等待、不重试。'),
         };
       }
 
       if (res.data?.status === 'rejected') {
-        return { ok: true, approved: false, status: 'rejected', message: '用户已拒绝转交 Chief，请停止重试。' };
+        return { ok: true, approved: false, status: 'rejected', message: isVoiceTurn ? '用户未同意，停止重试。' : '用户已拒绝转交 Chief，请停止重试。' };
       }
 
       if (shouldWait && handoffTurnId) {
@@ -333,9 +347,11 @@ export function buildHandoffToChiefTool(bridge, {
             ...extractA2aPayloadFields(polled),
             messageId: polled.messageId || null,
             timedOut: false,
-            message: (explanation || '') + (polled.status === 'completed'
-              ? `已收到 Chief 回复：${resultSummary}`
-              : `Chief 执行结束（status=${polled.status}）：${resultSummary}`),
+            message: isVoiceTurn
+              ? (polled.status === 'completed' ? '只用简短口语说结论，不念编号。' : '简短说明查询未完成，不念编号。')
+              : (explanation || '') + (polled.status === 'completed'
+                ? `已收到 Chief 回复：${resultSummary}`
+                : `Chief 执行结束（status=${polled.status}）：${resultSummary}`),
           };
         }
         return {
@@ -353,7 +369,8 @@ export function buildHandoffToChiefTool(bridge, {
           doNotPollInSameTurn: true,
           ...(polled?.aborted ? { aborted: true } : {}),
           ...(polled?.ok === false && !polled?.aborted ? { readbackError: polled.error } : {}),
-          message: `${explanation || ''}Chief 仍在后台处理该只读查询（turnId=${handoffTurnId}）；请先向用户简要说明后台仍在处理并立即结束本轮，待用户后续追问时再调 read_chief_handoff_result(waitSeconds=0) 查看，切勿在同一轮内继续轮询等待。`,
+          message: isVoiceTurn ? voiceHandoffMessage(res.data, normalizedScope)
+            : `${explanation || ''}Chief 仍在后台处理该只读查询（turnId=${handoffTurnId}）；请先向用户简要说明后台仍在处理并立即结束本轮，待用户后续追问时再调 read_chief_handoff_result(waitSeconds=0) 查看，切勿在同一轮内继续轮询等待。`,
         };
       }
 
@@ -370,7 +387,7 @@ export function buildHandoffToChiefTool(bridge, {
           waitForReply: false,
           asyncCallback: true,
           doNotPollInSameTurn: true,
-          message: `${explanation || ''}已零阻塞转交后台 Chief 异步查询（turnId=${handoffTurnId || 'pending'}）：${resultSummary}。完成后会自动推回本会话；请立即用 1~2 句自然口语告知用户已转后台查并结束本轮，切勿调用 read_chief_handoff_result 等待，以免阻塞后续语音。`,
+          message: voiceHandoffMessage(res.data, normalizedScope),
         };
       }
 
@@ -452,7 +469,7 @@ export function buildReadChiefHandoffResultTool(bridge, {
           waitClampedToZero: true,
           doNotPollInSameTurn: true,
           ...(hasAsyncCallback ? { asyncCallback: true } : {}),
-          message: hasAsyncCallback
+          message: isVoiceTurn ? voiceHandoffMessage(result, sameTurn ? result.scope : null, result.status === 'pending_approval') : hasAsyncCallback
             ? `该后台任务（turnId=${cleanTurnId}，status=${result.status || 'running'}）仍在 Chief 队列/执行中，完成后会自动推回本会话；请立即先向用户简短说明并结束本轮，切勿继续轮询，以免堵塞后续对话。`
             : `该后台任务（turnId=${cleanTurnId}，status=${result.status || 'running'}）仍在 Chief 队列/执行中；请立即先向用户简短说明并结束本轮，待用户后续追问时再调 read_chief_handoff_result(waitSeconds=0) 查看，切勿在同一轮内继续轮询等待。`,
         };
@@ -490,7 +507,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
       memberId: member?.memberId, workspaceDir, signal, onTool, onToolAttachments,
     }));
     tools.push(...buildHumanDecisionTools(bridge, { sessionId, turnId, onTool }));
-    tools.push(buildBackgroundResearchTool(bridge, { sessionId, signal, onTool }));
+    tools.push(buildBackgroundResearchTool(bridge, { sessionId, isVoiceTurn, signal, onTool }));
   }
   tools.push(buildReadSessionReferenceTool(bridge, { sessionId, onTool }));
   tools.push(buildQuickSummaryTool(bridge, { sessionId, turnId, signal, onTool }));

@@ -1085,8 +1085,9 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
   assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_COMPACT_PREFIX, 'utf8') < 360);
   for (const compact of [false, true]) {
     const prompt = buildVoiceTurnPrompt('test', { compact, readonlyFrontDesk: true });
-    assert.match(prompt, /直接答，不调工具.*只读查询同一步并行.*≤3次.*不盲目重试/);
-    assert.match(prompt, /仅跨机.*Chief 台账.*Chief 一次/);
+    assert.match(prompt, /闲聊.*免工具.*禁串行.*并行≤3次/);
+    assert.match(prompt, /不盲目重试/);
+    assert.match(prompt, /仅跨机.*Chief 台账.*一次handoff_to_chief/);
     assert.match(prompt, /已启用 Skill/);
   }
   assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_PREFIX, 'utf8') > 600);

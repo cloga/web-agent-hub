@@ -338,6 +338,20 @@ test('buildBackgroundAnnouncement respects [SILENT], strips markdown/code blocks
   assert.ok(text.length <= 220);
 });
 
+test('callback speech drops only the internal card header before parsing directives and speech limits', () => {
+  for (const header of [
+    '**✅ Chief 交接已完成** · `turnId=private-id`\n- **事项**：节点排查',
+    '**✅ 后台深度研究已完成** · `model / high`\r\n- **主题**：网络延迟',
+    '**⚠️ Chief 交接执行失败** · `t_short`\n- **事项**：设备状态',
+    '**⚠️ 后台深度研究未完成**\n- **主题**：重连',
+  ]) {
+    assert.equal(buildBackgroundAnnouncement(`${header}\n\n路由器**断电**了。`), '路由器断电了。');
+    assert.equal(buildBackgroundAnnouncement(`${header}\n\n[SILENT] 勿播报`), '');
+    assert.equal(buildBackgroundAnnouncement(header), '');
+  }
+  assert.match(buildBackgroundAnnouncement('**✅ 检查完成**\n- 电视在线。\n\n网关在线。'), /电视在线/);
+});
+
 test('createBackgroundTurnWatcher defers announcement while device is busy and speaks once idle', async () => {
   let completed = false;
   const spoken = [];
@@ -676,8 +690,7 @@ test('watchBackgroundResearch polls cb_vbr_* callbacks, ignores stale/streaming,
   state = { mode: 'ambient' };
   await watcher.tick();
   assert.equal(spoken.length, 1);
-  assert.ok(spoken[0].text.startsWith(BACKGROUND_ANNOUNCE_PREFIX));
-  assert.ok(spoken[0].text.includes('连接池超时'));
+  assert.equal(spoken[0].text, '深度代码排查完成，根因在连接池超时。');
   assert.deepEqual(replied, ['sc-vbr-1']);
   assert.deepEqual(resumed, ['sc-vbr-1']);
   assert.equal(stageUpdates.length, 1);
@@ -729,7 +742,7 @@ test('only fresh, explicitly non-private readonly Chief cards announce once alon
   device._speakingNow = false;
   await watcher.tick();
   await watcher.tick();
-  assert.deepEqual(spoken, [`${BACKGROUND_ANNOUNCE_PREFIX}两个节点均在线。`, `${BACKGROUND_ANNOUNCE_PREFIX}本机查询完成。`]);
+  assert.deepEqual(spoken, ['两个节点均在线。', '本机查询完成。']);
 });
 
 test('inline Chief readback retires a callback queued during the foreground turn', async (t) => {
