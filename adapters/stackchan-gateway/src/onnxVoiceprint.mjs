@@ -126,10 +126,11 @@ export function createOnnxVoiceprintExtractor({
 
   const dim = Number(extractor.dim) || 192;
 
-  function extract(pcm16Buffer, { sampleRate = 16000 } = {}) {
+  function extract(pcm16Buffer, { sampleRate = 16000, minRms = DEFAULT_ONNX_MIN_RMS } = {}) {
     const t0 = Date.now();
     const { samples, rms, sampleCount } = pcm16ToFloat32(pcm16Buffer);
-    if (sampleCount < MIN_ONNX_SAMPLES || rms < DEFAULT_ONNX_MIN_RMS) {
+    const rmsFloor = Number.isFinite(Number(minRms)) && Number(minRms) > 0 ? Number(minRms) : DEFAULT_ONNX_MIN_RMS;
+    if (sampleCount < MIN_ONNX_SAMPLES || rms < rmsFloor) {
       return {
         ok: false,
         embedding: null,

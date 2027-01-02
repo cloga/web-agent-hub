@@ -175,8 +175,9 @@ export function cosineSimilarity(vecA, vecB) {
   return Math.max(-1, Math.min(1, dot / (Math.sqrt(normA) * Math.sqrt(normB))));
 }
 
-export function extractSpectralVoiceprint(pcm16Buffer, { sampleRate = 16000 } = {}) {
+export function extractSpectralVoiceprint(pcm16Buffer, { sampleRate = 16000, minRms = DEFAULT_VOICEPRINT_MIN_RMS } = {}) {
   const safeRate = Math.max(8000, Math.floor(Number(sampleRate) || 16000));
+  const rmsFloor = Number.isFinite(Number(minRms)) && Number(minRms) > 0 ? Number(minRms) : DEFAULT_VOICEPRINT_MIN_RMS;
   const raw = stripWavHeader(pcm16Buffer);
   const totalSamples = Math.floor(raw.length / 2);
   const frameSize = Math.max(32, Math.round(safeRate * 0.025));
@@ -208,7 +209,7 @@ export function extractSpectralVoiceprint(pcm16Buffer, { sampleRate = 16000 } = 
     const frameRms = Math.sqrt(sumSq / frameSize);
     allRmsSum += frameRms;
     evaluatedFrames += 1;
-    if (frameRms < DEFAULT_VOICEPRINT_MIN_RMS) continue;
+    if (frameRms < rmsFloor) continue;
 
     voicedFrames += 1;
     voicedRmsSum += frameRms;
@@ -308,8 +309,8 @@ export function createSpeakerProfileStore({
 
   const extract = (pcm16Buffer, sampleRate) => (
     typeof externalExtractor === 'function'
-      ? externalExtractor(pcm16Buffer, { sampleRate })
-      : extractSpectralVoiceprint(pcm16Buffer, { sampleRate })
+      ? externalExtractor(pcm16Buffer, { sampleRate, minRms: safeMinRms })
+      : extractSpectralVoiceprint(pcm16Buffer, { sampleRate, minRms: safeMinRms })
   );
 
   return {

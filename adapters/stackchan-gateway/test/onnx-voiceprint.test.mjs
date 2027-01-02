@@ -191,6 +191,32 @@ test('gatewayAudioRuntime and speakerProfile reject empty or non-positive minRms
     for (const bad of ['', '  ', 0, -5, NaN]) {
       assert.equal(createSpeakerProfileStore({ minRms: bad }).getInfo().minRms, DEFAULT_VOICEPRINT_MIN_RMS);
     }
+
+    // Lowered STACKCHAN_VOICEPRINT_MIN_RMS overrides must reach both ONNX and spectral extractors
+    const onnxLow = createGatewayAudioRuntime({
+      ...baseDeps,
+      options: { voiceprintModelPath: tmpModel, voiceprintLoader: () => fakeSherpa },
+      env: { ...baseEnv, STACKCHAN_VOICEPRINT_MIN_RMS: '50' },
+    });
+    assert.equal((await onnxLow.speakerProfiles.enroll('Owner', sample)).ok, true);
+    const quietOnnx = await onnxLow.speakerProfiles.identify(makeTonePcm16(220, 0.5, 16000, 90)); // RMS ~64
+    assert.equal(quietOnnx.matched, true);
+    assert.equal(quietOnnx.reason, 'matched');
+    const tooQuietOnnx = await onnxLow.speakerProfiles.identify(makeTonePcm16(220, 0.5, 16000, 50)); // RMS ~35
+    assert.equal(tooQuietOnnx.matched, false);
+    assert.equal(tooQuietOnnx.reason, 'low_rms');
+
+    const spectralLow = createGatewayAudioRuntime({
+      ...baseDeps,
+      env: { ...baseEnv, STACKCHAN_ONNX_VOICEPRINT: 'false', STACKCHAN_VOICEPRINT_MIN_RMS: '80' },
+    });
+    assert.equal((await spectralLow.speakerProfiles.enroll('Owner', sample)).ok, true);
+    const quietSpectral = await spectralLow.speakerProfiles.identify(makeTonePcm16(220, 0.5, 16000, 140)); // RMS ~99
+    assert.equal(quietSpectral.matched, true);
+    assert.equal(quietSpectral.reason, 'matched');
+    const tooQuietSpectral = await spectralLow.speakerProfiles.identify(makeTonePcm16(220, 0.5, 16000, 80)); // RMS ~57
+    assert.equal(tooQuietSpectral.matched, false);
+    assert.equal(tooQuietSpectral.reason, 'low_rms');
   } finally {
     fs.unlinkSync(tmpModel);
   }
