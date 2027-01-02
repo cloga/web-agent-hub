@@ -333,6 +333,19 @@ export function createBackgroundTurnWatcher({
     announced.clear();
   }
 
+  function hasPending() {
+    for (const item of [...items.values()]) {
+      if (pending(item)) return true;
+    }
+    const now = nowImpl();
+    for (const watch of [...researchWatches.values()]) {
+      if (now - watch.createdAt < waitCapMs) return true;
+      researchWatches.delete(watch.key);
+    }
+    stopTimerIfEmpty();
+    return false;
+  }
+
   function getStatus() {
     return {
       pendingCount: items.size,
@@ -342,5 +355,5 @@ export function createBackgroundTurnWatcher({
     };
   }
 
-  return { track, watchBackgroundResearch, tick, stop, getStatus };
+  return { track, watchBackgroundResearch, tick, stop, hasPending, getStatus };
 }

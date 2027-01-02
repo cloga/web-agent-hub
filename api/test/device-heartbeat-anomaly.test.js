@@ -447,6 +447,26 @@ test('StackChan heartbeat sanitizers preserve updateStatus.rollingUpdate and har
   const persisted = await getDevice(store, 'stackchan-dell-7400', { now: t25h + 1000 });
   assert.equal(persisted.diagnostics?.hardwareHealth?.reconnects24h, 0);
   assert.equal(persisted.diagnostics?.hardwareHealth?.lastDisconnectDurationMs, null);
+
+  // Verify idle_migrate policy and migrating state pass through Hub rollingUpdate sanitizer (#1640)
+  const hbMigrating = await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    now: t25h + 2000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      updateStatus: {
+        state: 'updated',
+        rollingUpdate: {
+          cutovers: 3,
+          retirement: { state: 'migrating', port: 45173, policy: 'idle_migrate', connectedDevices: 1 },
+          devices: [],
+        },
+      },
+    },
+  });
+  assert.equal(hbMigrating.device.updateStatus?.rollingUpdate?.retirement?.state, 'migrating');
+  assert.equal(hbMigrating.device.updateStatus?.rollingUpdate?.retirement?.policy, 'idle_migrate');
 });
 
 test('non-StackChan edge devices (camera, mobile_robot) emit and resolve updateStatus anomalies with kind-scoped source/signalKey', async () => {

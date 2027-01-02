@@ -485,6 +485,11 @@ test('computeGatewayActivity detects active turns, listening, photos, OTA, homew
   assert.equal(activeConversation.busy, true);
   assert.deepEqual(activeConversation.reasons, ['active_conversation']);
 
+  const bgTurn = computeGatewayActivity({ devices: [{ id: 'blue' }], backgroundTurnActive: true });
+  assert.equal(bgTurn.busy, true);
+  assert.equal(bgTurn.backgroundTurnActive, true);
+  assert.deepEqual(bgTurn.reasons, ['background_turn']);
+
   const { loadConfigFromEnv } = await import('../src/index.mjs');
   const cfg = loadConfigFromEnv({
     STACKCHAN_HOST: '127.0.0.1',

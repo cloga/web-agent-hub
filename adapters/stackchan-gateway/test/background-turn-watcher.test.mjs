@@ -763,3 +763,30 @@ test('gatewayAsrTurn calls watchBackgroundResearch when start_background_researc
   assert.equal(spoken.length, 1);
 });
 
+test('backgroundTurnWatcher.hasPending tracks active background turns and research watches and prunes expired entries (#1640)', (t) => {
+  let now = 1_000_000;
+  const watcher = createBackgroundTurnWatcher({
+    hubClient: { listMessages: async () => [] },
+    maxWaitMs: 5_000,
+    pollIntervalMs: 60_000,
+    nowImpl: () => now,
+    logger: {},
+  });
+  t.after(watcher.stop);
+  assert.equal(watcher.hasPending(), false);
+  assert.equal(watcher.track({ deviceId: 'sc-1', sessionId: 's_1', turnId: 't_1' }), true);
+  assert.equal(watcher.hasPending(), true);
+  now += 4_999;
+  assert.equal(watcher.hasPending(), true);
+  now += 1;
+  assert.equal(watcher.hasPending(), false);
+  assert.equal(watcher.getStatus().pendingCount, 0);
+
+  assert.equal(watcher.watchBackgroundResearch({ deviceId: 'sc-1', sessionId: 's_1', sinceMs: now }), true);
+  assert.equal(watcher.hasPending(), true);
+  now += 4_999;
+  assert.equal(watcher.hasPending(), true);
+  now += 1;
+  assert.equal(watcher.hasPending(), false);
+});
+

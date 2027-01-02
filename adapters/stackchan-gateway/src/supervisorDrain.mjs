@@ -129,14 +129,24 @@ export const FORWARDABLE_CONTROL_PATHS = new Set([
   '/control/camera/stream',
   ...DEVICE_STATE_CONTROL_PATHS,
 ]);
-const ALLOWED_RETIRE_POLICIES = new Set(['preserve', 'restart']);
+const ALLOWED_RETIRE_POLICIES = new Set(['preserve', 'idle_migrate', 'restart']);
+const DEFAULT_RETIRE_IDLE_MIGRATE_MS = 30_000;
+const MAX_RETIRE_IDLE_MIGRATE_MS = 24 * 60 * 60_000;
 
-export function normalizeRetirePolicy(raw = 'preserve') {
-  const clean = String(raw ?? 'preserve').trim().toLowerCase() || 'preserve';
+export function normalizeRetirePolicy(raw = 'idle_migrate') {
+  const clean = String(raw ?? 'idle_migrate').trim().toLowerCase() || 'idle_migrate';
   if (!ALLOWED_RETIRE_POLICIES.has(clean)) {
-    throw new Error('retirePolicy must be preserve or restart');
+    throw new Error('retirePolicy must be preserve, idle_migrate, or restart');
   }
   return clean;
+}
+
+export function resolveRetireIdleMigrateMs(raw, fallback = DEFAULT_RETIRE_IDLE_MIGRATE_MS) {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && !raw.trim())) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 100
+    ? Math.min(MAX_RETIRE_IDLE_MIGRATE_MS, Math.floor(parsed))
+    : fallback;
 }
 
 export function buildRollingUpdatePayload(edgeProxy, retirement) {
@@ -418,6 +428,8 @@ export function createGatewayRetirement({
   policy,
   pollIntervalMs,
   busyGraceMs = 30_000,
+  idleMigrateMs = DEFAULT_RETIRE_IDLE_MIGRATE_MS,
+  canMigrate = () => true,
   queryActivity,
   getConnectedCount,
   stopProc,
@@ -429,6 +441,7 @@ export function createGatewayRetirement({
   let childMeta = null;
   let deadlineMs = 0;
   let hardDeadlineMs = 0;
+  let idleSinceMs = 0;
   let timer = null;
   let state = null;
   let stopPromise = null;
@@ -451,6 +464,7 @@ export function createGatewayRetirement({
     childMeta = null;
     deadlineMs = 0;
     hardDeadlineMs = 0;
+    idleSinceMs = 0;
     if (timer) { clearTimeout(timer); timer = null; }
     state = { ...state, state: nextState, finishedAt: new Date().toISOString(), connectedDevices: 0 };
     onChange?.();
@@ -493,9 +507,11 @@ export function createGatewayRetirement({
       safeTimeoutMs,
       Number.isFinite(parsedGrace) && parsedGrace >= 100 ? parsedGrace : 30_000,
     );
+    const safeIdleMigrateMs = resolveRetireIdleMigrateMs(idleMigrateMs);
     const now = Date.now();
     deadlineMs = now + safeTimeoutMs;
     hardDeadlineMs = deadlineMs + safeBusyGraceMs;
+    idleSinceMs = 0;
     const initialConnected = Math.max(0, Number(getConnectedCount(childPort)) || 0);
     state = {
       state: 'draining',
@@ -534,8 +550,23 @@ export function createGatewayRetirement({
       const idleAndEmpty = connectedDevices === 0 && !activity.busy && (activity.supported || expired);
       const forcedRestart = expired && policy === 'restart' && (!activity.busy || nowMs >= hardDeadlineMs);
 
-      if (activity.exited || idleAndEmpty || forcedRestart) {
-        await executeStop(proc, forcedRestart && connectedDevices > 0 ? 'restarting' : 'retiring');
+      if (activity.supported && !activity.busy) {
+        if (!idleSinceMs) idleSinceMs = nowMs;
+      } else {
+        idleSinceMs = 0;
+      }
+      const canIdleMigrate = !activity.exited
+        && policy === 'idle_migrate'
+        && connectedDevices > 0
+        && idleSinceMs > 0
+        && (nowMs - idleSinceMs) >= safeIdleMigrateMs
+        && Boolean(canMigrate());
+
+      if (activity.exited || idleAndEmpty || forcedRestart || canIdleMigrate) {
+        const stateLabel = activity.exited || idleAndEmpty
+          ? 'retiring'
+          : (canIdleMigrate ? 'migrating' : (forcedRestart && connectedDevices > 0 ? 'restarting' : 'retiring'));
+        await executeStop(proc, stateLabel);
         return;
       }
 
@@ -563,6 +594,7 @@ export function createGatewayRetirement({
     childMeta = null;
     deadlineMs = 0;
     hardDeadlineMs = 0;
+    idleSinceMs = 0;
     state = state ? { ...state, state: 'reclaimed', finishedAt: new Date().toISOString() } : null;
     onChange?.();
     return { proc, port, ...meta };
@@ -589,7 +621,7 @@ export function createGatewayRetirement({
         Math.max(0, Number(activity.connectedDevices) || 0),
       );
       if (activity.exited) break;
-      if (policy === 'preserve' && (!activity.supported || activity.busy)) return false;
+      if ((policy === 'preserve' || policy === 'idle_migrate') && (!activity.supported || activity.busy)) return false;
       if (!activity.busy || Date.now() >= graceEnd) break;
       await new Promise((resolve) => {
         const t = setTimeout(resolve, Math.max(20, Number(pollIntervalMs) || 200));
@@ -597,7 +629,10 @@ export function createGatewayRetirement({
       });
     }
     if (child === proc) {
-      await executeStop(proc, state.connectedDevices > 0 ? 'restarting' : 'retiring');
+      const stopLabel = state.connectedDevices > 0
+        ? (policy === 'idle_migrate' ? 'migrating' : 'restarting')
+        : 'retiring';
+      await executeStop(proc, stopLabel);
     }
     return !child;
   }
@@ -612,6 +647,7 @@ export function createGatewayRetirement({
     childMeta = null;
     deadlineMs = 0;
     hardDeadlineMs = 0;
+    idleSinceMs = 0;
     if (pendingStop) {
       await pendingStop;
       return;

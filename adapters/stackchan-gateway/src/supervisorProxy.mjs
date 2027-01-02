@@ -89,6 +89,7 @@ export function computeGatewayActivity({
   visionWatchActive = false,
   gameCompanionActive = false,
   screenActive = false,
+  backgroundTurnActive = false,
   nowMs = Date.now(),
 } = {}) {
   let activeTurns = 0;
@@ -133,6 +134,7 @@ export function computeGatewayActivity({
   if (visionWatchActive) reasons.push('vision_watch');
   if (gameCompanionActive) reasons.push('game_companion');
   if (screenActive) reasons.push('screen_push');
+  if (backgroundTurnActive) reasons.push('background_turn');
   return {
     busy: reasons.length > 0,
     reasons,
@@ -145,6 +147,7 @@ export function computeGatewayActivity({
     musicActive: music,
     visionWatchActive: Boolean(visionWatchActive),
     gameCompanionActive: Boolean(gameCompanionActive),
+    backgroundTurnActive: Boolean(backgroundTurnActive),
     connectedDevices,
   };
 }
