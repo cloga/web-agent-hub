@@ -18,6 +18,8 @@ import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
 import { createControlSpeakCoordinator, selectPrimarySpeakTarget } from './controlSpeak.mjs';
 import { createThinkingCueController } from './thinkingCue.mjs';
 import { createGatewayNetworkAlert } from './networkAlert.mjs';
+import { createTtsAudioCache } from './ttsAudioCache.mjs';
+import { STATIC_PHRASES, OFFLINE_ALERT_PHRASES } from './staticPhrases.mjs';
 import { cancelPhotoPose } from './photoPose.mjs';
 
 export function createGatewayAudioRuntime({
@@ -243,8 +245,10 @@ export function createGatewayAudioRuntime({
       logger.info?.(`[stackchan-gateway] restored persisted speech config: asr=${getAsrProvider() || '-'} tts=${getTtsProvider() || '-'} voice=${getSpeechVoice() || '(default)'} speed=${getSpeechSpeed() ?? 1} pitch=${getSpeechPitch() ?? 0}`);
     }
   }
+  const voiceSettings = () => JSON.stringify([getTtsProvider(), getSpeechVoice(), getSpeechSpeed(), getSpeechPitch()]);
   const setSpeechProvider = (provider, opts = {}) => {
     if (typeof speechProvider?.setProvider !== 'function') return { ok: false, error: 'Current speech provider does not support runtime switching.' };
+    const before = voiceSettings();
     const res = speechProvider.setProvider(provider, opts);
     if (res?.ok && typeof sessionRouter.setSpeechConfig === 'function') {
       try {
@@ -260,6 +264,7 @@ export function createGatewayAudioRuntime({
         logger.warn?.(`[stackchan-gateway] failed to persist speech config: ${err?.message || err}`);
       }
     }
+    if (res?.ok && before !== voiceSettings()) warmDevicePhrases(firstOpenDevice());
     return res;
   };
   const getSpeedPreset = () => (typeof sessionRouter.getComputeBinding === 'function' ? (sessionRouter.getComputeBinding()?.speedPreset || '') : '');
@@ -276,7 +281,11 @@ export function createGatewayAudioRuntime({
   const toolCueEnabled = options.toolCue !== undefined
     ? Boolean(options.toolCue)
     : ['1', 'true', 'on', 'yes'].includes(String(env.STACKCHAN_TOOL_CUE ?? 'false').trim().toLowerCase());
+  const ttsAudioCache = options.ttsAudioCache || createTtsAudioCache({
+    speechProvider, audioCodec, env, logger, cacheDir: options.ttsCacheDir ?? options.offlineCueCacheDir,
+  });
   const thinkingCue = options.thinkingCueController || createThinkingCueController({
+    ttsAudioCache,
     speechProvider,
     audioCodec,
     downlinkPacing,
@@ -289,12 +298,30 @@ export function createGatewayAudioRuntime({
     logger,
   });
   const firstOpenDevice = () => Array.from(devices.values()).find((d) => d?.conn?.readyState === 'open') || null;
-  const warmThinkingCues = (opts = {}) => thinkingCue.warmUp({ device: opts.device ?? firstOpenDevice(), volume: opts.volume ?? getVolume() });
+  async function warmThinkingCues(opts = {}) {
+    if (!ttsAudioCache.warming) return [];
+    await speechProvider?.pendingTtsCapabilities?.();
+    return thinkingCue.warmUp({ device: opts.device ?? firstOpenDevice(), volume: opts.volume ?? getVolume() });
+  }
 
   const networkAlert = createGatewayNetworkAlert({
-    options, speechProvider, audioCodec, devices, setLed, getVolume, stage, sessionRouter, downlinkPacing, downlinkPrebufferFrames, logger,
+    options, ttsAudioCache, speechProvider, audioCodec, devices, setLed, getVolume, stage, sessionRouter, downlinkPacing, downlinkPrebufferFrames, logger,
   });
-  const warmOfflineAlertCues = (opts = {}) => networkAlert.warmUp({ device: opts.device ?? firstOpenDevice(), volume: opts.volume ?? getVolume() });
+  // The existing service-activation hook runs only after rolling standby ends. Give alerts first priority.
+  let activated = false;
+  const otherPhrases = STATIC_PHRASES.filter(text => !Object.values(OFFLINE_ALERT_PHRASES).includes(text));
+  function warmDevicePhrases(device) {
+    if (!activated || !ttsAudioCache.warming || networkAlert.getState().alertActive) return;
+    void warmOfflineAlertCues({ device }).catch(() => logger?.debug?.('[stackchan-tts-cache] warmup skipped'));
+  }
+  async function warmOfflineAlertCues(opts = {}) {
+    activated = true;
+    if (!ttsAudioCache.warming) return [];
+    await speechProvider?.pendingTtsCapabilities?.();
+    const profile = { device: opts.device ?? firstOpenDevice(), volume: opts.volume ?? getVolume() };
+    const [alerts] = await Promise.all([networkAlert.warmUp(profile), ttsAudioCache.prewarm(otherPhrases, profile)]);
+    return alerts;
+  }
 
   function speakToDevice(device, text, opts = {}) {
     if (device._speakingNow) telemetry.overlaps += 1;
@@ -312,7 +339,7 @@ export function createGatewayAudioRuntime({
       if (interruption) opts.signal.addEventListener('abort', onInterrupt, { once: true });
       try {
         const delivery = deliverSpeechToDevice(device, text, {
-          ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames,
+          ...opts, volume: getVolume(), speechProvider, audioCodec, ttsAudioCache, downlinkPacing, downlinkPrebufferFrames,
           hardwareCtrl: getHardwareCtrl(), lastDiagnostics, logger,
         });
         const res = await (interruption ? Promise.race([delivery, interruption.promise]) : delivery);
@@ -352,7 +379,8 @@ export function createGatewayAudioRuntime({
         stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: args.emotion || 'neutral', session: sessionRouter.getActiveSession() });
       }
       const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, {
-        ...args, signal: effectiveSignal, physicalFeedback: false,
+        // Only trusted internal speakToDevice callers may opt non-catalog text into persistence.
+        ...args, signal: effectiveSignal, physicalFeedback: false, cacheable: false,
       })));
       return {
         ok: true,
@@ -380,8 +408,8 @@ export function createGatewayAudioRuntime({
     uplink,
     getSpeechProvider, getAsrProvider, getTtsProvider, getSpeechVoice, getSpeechSpeed, getSpeechPitch, setSpeechProvider, getAsrCircuit,
     getSpeedPreset, setSpeedPreset,
-    thinkingCue, warmThinkingCues,
-    networkAlert, warmOfflineAlertCues,
+    thinkingCue, warmThinkingCues, ttsAudioCache,
+    networkAlert, warmOfflineAlertCues, warmDevicePhrases,
     speakToDevice, speakDirect, speak,
   };
 }

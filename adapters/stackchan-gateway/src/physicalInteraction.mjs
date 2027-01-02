@@ -8,6 +8,7 @@ const FEEDBACK = new Map([
   ['hard_shake', { cooldown: 6000, emotion: 'fall_cry', text: '呜呜，晃得我好难受，轻一点嘛！',
     dizzyText: '哎呀呀，晃得我头好晕，轻一点哦！' }],
 ]);
+export const PHYSICAL_PHRASES = Object.freeze([...FEEDBACK.values()].flatMap(({ text, dizzyText }) => dizzyText ? [text, dizzyText] : [text]));
 
 export function startPhysicalFeedback(device, epoch, signal) {
   device.conn.sendJson({ ...buildTtsState('start'), physical_feedback: true });

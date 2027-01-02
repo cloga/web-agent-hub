@@ -151,6 +151,9 @@ export function createAzureSpeechProvider({
 
   return {
     configured,
+    getTtsProvider: () => 'azure',
+    getVoice: () => ttsVoice,
+    getTtsLanguage: () => sttLanguage,
     getSpeed: () => activeSpeed,
     getPitch: () => activePitch,
     setSpeed(v) { const n = normalizeSpeechSpeed(v); if (n === null) return { ok: false, error: 'speed must be between 0.5 and 2.0.' }; activeSpeed = n; return { ok: true, speed: activeSpeed }; },
@@ -717,7 +720,12 @@ export function createHubSpeechProvider({
     return Boolean(capabilitiesCache && nowImpl() < capabilitiesCache.expiresAt);
   }
 
-  async function getCapabilities({ force = false } = {}) {
+  let pendingCapabilities;
+  function getCapabilities(options) {
+    pendingCapabilities = loadCapabilities(options);
+    return pendingCapabilities;
+  }
+  async function loadCapabilities({ force = false } = {}) {
     if (!configured) return null;
     if (!force && capabilitiesCache && nowImpl() < capabilitiesCache.expiresAt) {
       return applyAsrCircuitToCapabilities(capabilitiesCache.data);
@@ -750,6 +758,10 @@ export function createHubSpeechProvider({
 
   return {
     configured, tokenManager, usageTracker, getProvider, getAsrProvider, getTtsProvider, getLastAsrProvider, getLastTtsProvider,
+    // TTS uses the raw capabilities, not the ASR circuit breaker's temporary routing.
+    getTtsCapabilities: () => capabilitiesCache?.data || null,
+    pendingTtsCapabilities: () => pendingCapabilities,
+    getTtsLanguage: () => sttLanguage,
     setProvider, getVoice, setVoice, getSpeed, setSpeed, getPitch, setPitch,
     transcribe, synthesize, synthesizeStream, canOpenBidirectionalTtsStream, openBidirectionalTtsStream,
     issueToken, getCapabilities, getCachedCapabilities, isCapabilitiesCacheFresh, resolveAsrProvider,

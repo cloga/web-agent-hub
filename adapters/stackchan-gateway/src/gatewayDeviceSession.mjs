@@ -528,6 +528,7 @@ export function createGatewayDeviceSession({
       if (firstHello && helloSent !== false && devices.get(device.id) === device) {
         deviceHealth.recordHello?.({ deviceId: device.id });
         pendingTurnRecovery?.onHello(device);
+        audioRuntime.warmDevicePhrases(device);
       }
       if (device.mcpSupported) {
         hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl, { lanUrl, externalPort }));

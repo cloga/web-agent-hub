@@ -1,26 +1,14 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
-import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+import { sendDownlinkAudio } from './audioCodec.mjs';
+import { createTtsAudioCache } from './ttsAudioCache.mjs';
+import { THINKING_CUE_PHRASES, TOOL_CUE_PHRASES, SLOW_PROGRESS_CUE_PHRASE } from './staticPhrases.mjs';
 import { resolveFirmwareEmotion } from './deviceSpeaker.mjs';
 import { cancelPhotoPose } from './photoPose.mjs';
 
 export const DEFAULT_THINKING_CUE_DELAY_MS = 750;
 export const DEFAULT_SLOW_PROGRESS_CUE_MS = 30_000;
 export const DEFAULT_AUTO_LISTEN_SUPPRESS_MS = 120;
-const MAX_CACHE_ENTRIES = 12;
-
-export const SLOW_PROGRESS_CUE_PHRASE = '还在帮你查，稍等一下。';
-
-export const THINKING_CUE_PHRASES = Object.freeze({
-  normal: Object.freeze(['嗯，我想想。', '让我想一想。']),
-  tool: Object.freeze(['好，我查一下。', '稍等，我想想。']),
-});
-
-export const TOOL_CUE_PHRASES = Object.freeze({
-  web: '好，我帮你上网查一下。',
-  photo: '好，我拍张照看看。',
-  device: '我查一下设备状态。',
-  generic: '稍等，我查一下。',
-});
+export { SLOW_PROGRESS_CUE_PHRASE, THINKING_CUE_PHRASES, TOOL_CUE_PHRASES };
 
 export const SILENT_TOOL_CUE_RE = /(?:handoff_to_chief|request_human_decision)/;
 
@@ -91,6 +79,7 @@ export function createThinkingCueController({
   autoListenSuppressMs = DEFAULT_AUTO_LISTEN_SUPPRESS_MS,
   phrases = THINKING_CUE_PHRASES,
   logger = console,
+  ttsAudioCache = createTtsAudioCache({ speechProvider, audioCodec, logger, cacheDir: '' }),
 } = {}) {
   const isEnabled = Boolean(enabled);
   const isToolCueEnabled = Boolean(toolCueEnabled);
@@ -104,108 +93,15 @@ export function createThinkingCueController({
   const normalPhrases = normalizePhraseList(phrases?.normal, THINKING_CUE_PHRASES.normal);
   const toolPhrases = normalizePhraseList(phrases?.tool, THINKING_CUE_PHRASES.tool);
 
-  const cache = new Map();
-  const inFlightMap = new Map();
   let normalCursor = 0;
   let toolCursor = 0;
 
-  function getTtsProviderKey() {
-    return String(
-      (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : '')
-      || (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '')
-      || speechProvider?.provider
-      || 'default',
-    ).trim() || 'default';
-  }
-
-  function getVoiceKey() {
-    return String(
-      typeof speechProvider?.getVoice === 'function' ? speechProvider.getVoice() : '',
-    ).trim();
-  }
-
-  function getSpeedKey() {
-    return typeof speechProvider?.getSpeed === 'function' ? String(speechProvider.getSpeed() ?? 1) : '1';
-  }
-
-  function getPitchKey() {
-    return typeof speechProvider?.getPitch === 'function' ? String(speechProvider.getPitch() ?? 0) : '0';
-  }
-
-  function makeCacheKey(phrase) {
-    return `${getTtsProviderKey()}:${getVoiceKey()}:${getSpeedKey()}:${getPitchKey()}:${phrase}`;
-  }
-
-  function setCacheEntry(key, packets) {
-    if (cache.has(key)) cache.delete(key);
-    cache.set(key, packets);
-    while (cache.size > MAX_CACHE_ENTRIES) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey === undefined) break;
-      cache.delete(oldestKey);
-    }
-  }
-
-  function getCacheSize() {
-    return cache.size;
-  }
-
-  function warmPhrase(phrase, { device = null, volume = null } = {}) {
+  async function warmPhrase(phrase, { device = null, volume = null } = {}) {
     const clean = String(phrase || '').trim();
     const allowWarm = (isEnabled && effectiveDelayMs > 0) || isToolCueEnabled || waitMs > 0 || effectiveSlowCueMs > 0;
-    if (!clean || !allowWarm || !speechProvider?.configured || typeof speechProvider.synthesize !== 'function') {
-      return Promise.resolve(null);
-    }
-    const key = makeCacheKey(clean);
-    if (cache.has(key)) {
-      const hit = cache.get(key);
-      setCacheEntry(key, hit);
-      return Promise.resolve(hit);
-    }
-    if (inFlightMap.has(key)) {
-      return inFlightMap.get(key);
-    }
-
-    const prepDevice = device
-      ? {
-        audioFormat: device.audioFormat || 'opus',
-        audioSampleRate: device.audioSampleRate || 16000,
-        audioChannels: device.audioChannels || 1,
-        audioFrameDurationMs: device.audioFrameDurationMs || 60,
-        mcpSupported: device.mcpSupported,
-      }
-      : {
-        audioFormat: 'opus',
-        audioSampleRate: 16000,
-        audioChannels: 1,
-        audioFrameDurationMs: 60,
-        mcpSupported: true,
-      };
-
-    const task = (async () => {
-      try {
-        const synth = await speechProvider.synthesize(clean);
-        if (!synth?.audio?.length) return null;
-        const packets = await prepareDownlinkPackets(prepDevice, synth.audio, {
-          codec: audioCodec,
-          volume,
-          logger,
-        });
-        if (Array.isArray(packets) && packets.length > 0) {
-          setCacheEntry(key, packets);
-          return packets;
-        }
-        return null;
-      } catch (err) {
-        logger?.debug?.(`[stackchan-gateway] thinking cue warmup skipped (${clean}): ${err?.message || err}`);
-        return null;
-      } finally {
-        inFlightMap.delete(key);
-      }
-    })();
-
-    inFlightMap.set(key, task);
-    return task;
+    if (!clean || !allowWarm || !ttsAudioCache.enabled || !speechProvider?.configured) return null;
+    try { return (await ttsAudioCache.prepare(clean, { device, volume })).preparedPackets; }
+    catch { return null; }
   }
 
   function warmUp({ device = null, volume = null } = {}) {
@@ -218,9 +114,7 @@ export function createThinkingCueController({
     if (isToolCueEnabled || waitMs) {
       targets.push(...Object.values(TOOL_CUE_PHRASES));
     }
-    const unique = Array.from(new Set(targets));
-    if (unique.length === 0) return Promise.resolve([]);
-    return Promise.allSettled(unique.map((phrase) => warmPhrase(phrase, { device, volume })));
+    return ttsAudioCache.prewarm(targets, { device, volume });
   }
 
   function startTurnCue({
@@ -280,18 +174,15 @@ export function createThinkingCueController({
     };
 
     const playPhrase = (phrase, { allowOnDemandSynth = false, bubbleText = '' } = {}) => {
-      const key = makeCacheKey(phrase);
       playingPromise = (async () => {
         try {
           if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
             return;
           }
-          let packets = cache.get(key);
-          if ((!Array.isArray(packets) || packets.length === 0) && allowOnDemandSynth) {
-            // A cancelled transition must not hold up the real reply on a cold synthesis.
-            packets = await Promise.race([warmPhrase(phrase, { device, volume }),
-              new Promise((resolve) => cueAbort.signal.addEventListener('abort', () => resolve(null), { once: true }))]);
-          }
+          const onDemand = allowOnDemandSynth || !ttsAudioCache.enabled;
+          const packets = onDemand
+            ? (await ttsAudioCache.prepare(phrase, { device, volume, signal: cueAbort.signal }).catch(() => null))?.preparedPackets
+            : await ttsAudioCache.lookup(phrase, { device, volume });
           if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
             return;
           }
@@ -332,7 +223,7 @@ export function createThinkingCueController({
             device.conn.sendJson(buildTtsState('start'));
             device.conn.sendJson(buildTtsState('sentence_start', bubbleText));
             device.conn.sendJson(buildTtsState('stop'));
-            if (!allowOnDemandSynth) {
+            if (!onDemand) {
               void warmPhrase(phrase, { device, volume });
             }
           }
@@ -458,7 +349,7 @@ export function createThinkingCueController({
   return {
     toolWaitCueMs: waitMs,
     slowProgressCueMs: effectiveSlowCueMs,
-    getCacheSize,
+    getCacheSize: () => ttsAudioCache.getStats().memEntries,
     warmPhrase,
     warmUp,
     startTurnCue,
