@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeDenoiseMetrics } from './asrTelemetry.mjs';
 import { resolveTelemetryPresetKey } from './speedPresets.mjs';
+import { normalizeReasoningEffortForModel, reportedReasoningEffort } from './reasoningFallback.mjs';
 import { normalizePlaybackPause, PAUSE_SERIES, summarizePlaybackPause } from './playbackPause.mjs';
 import { mergeToolRows, voiceToolMetrics } from './toolTiming.mjs';
 
@@ -489,6 +490,9 @@ export function recordGatewayE2eTurn(store, {
     80,
   );
   const tools = voiceToolMetrics(msg, turnMetrics ?? {});
+  const effort = reportedReasoningEffort(msg?.turnTelemetry || {}, rm || {})
+    || normalizeReasoningEffortForModel(model, safeEscalation(escalationMeta)?.toEffort
+      || msg?.turnTelemetry?.requestedEffort || rm?.requestedEffort || reasoningEffort || computeBinding?.reasoningEffort).effort;
   const resolvedAgentTtftMs = turnMetrics?.agentTtftMs
     ?? toFiniteNonNeg(rm?.ttftMs)
     ?? toFiniteNonNeg(msg?.turnTelemetry?.ttftMs);
@@ -514,7 +518,7 @@ export function recordGatewayE2eTurn(store, {
     escalationMeta,
     model,
     speedPreset: resolveTelemetryPresetKey(speedPreset || computeBinding),
-    reasoningEffort: reasoningEffort || computeBinding?.reasoningEffort || '',
+    reasoningEffort: effort,
     executionMode: executionMode || 'readonly',
     agentTtftMs: resolvedAgentTtftMs,
     agentTotalMs: turnMetrics?.agentTotalMs ?? null,

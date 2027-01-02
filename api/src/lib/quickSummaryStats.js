@@ -3,6 +3,7 @@
 const { buildTelemetrySummary, normalizeFinishReason } = require('./turnTelemetryLedger');
 const { summarizeLatencySeries } = require('./deviceE2eTelemetry');
 const { sanitizeEscalationModelId } = require('./adaptiveModelEscalation');
+const { resolveTelemetryReasoningEffort } = require('./superMasterReasoning');
 
 const ratio = (n, total) => total ? Math.round(n / total * 10000) / 10000 : null;
 
@@ -50,8 +51,7 @@ function routingStats(turns, windowHours) {
     });
   return {
     windowHours, turns: turns.length, escalation: { ...escalation, switches },
-    reasoning: topCounts(turns.map(t => ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-      .includes(t.reasoningEffort) ? t.reasoningEffort : 'unknown')),
+    reasoning: topCounts(turns.map(t => resolveTelemetryReasoningEffort(t) || 'unknown'), 9),
     fallback: {
       effort: turns.filter(t => t.effortFallback).length,
       agentMode: turns.filter(t => t.agentModeFallback).length,

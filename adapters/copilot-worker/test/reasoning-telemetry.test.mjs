@@ -666,7 +666,7 @@ test('runner (SDK): locks ttftMs on first tool call or reasoning delta before sl
   assert.ok(res.telemetry.ttftMs < 90, `expected ttftMs locked at tool start before 120ms wait, got ${res.telemetry.ttftMs}ms`);
 });
 
-test('runner (SDK): forwards reasoningEffort="none", preserves it in relay meta, and falls back to default when model rejects "none"', async () => {
+test('runner (SDK): pre-flights known minimums and retries rejected none with low on unknown models', async () => {
   const { buildRelayReasoningMeta } = await import('../../shared/bridge/relayHistory.mjs');
   const createCalls = [];
   const effortSwitches = [];
@@ -679,6 +679,7 @@ test('runner (SDK): forwards reasoningEffort="none", preserves it in relay meta,
       async ping() {}
       async createSession(opts) {
         createCalls.push({ ...opts });
+        if (opts.model === 'reject-open' && opts.reasoningEffort === 'none') throw new Error('Unsupported reasoning effort');
         currentEffort = opts.reasoningEffort || '';
         let listener = null;
         return {
@@ -697,7 +698,7 @@ test('runner (SDK): forwards reasoningEffort="none", preserves it in relay meta,
             if (currentEffort === 'none') {
               listener?.({
                 type: 'session.error',
-                data: { message: "Execution failed: Reasoning effort 'none' is not supported for model 'claude-opus-4.7'." },
+                data: { message: "Execution failed: Reasoning effort 'none' is not supported." },
               });
               return;
             }
@@ -714,11 +715,11 @@ test('runner (SDK): forwards reasoningEffort="none", preserves it in relay meta,
     sdkLoader: async () => fakeSdk,
     logger: { log() {}, warn() {}, error() {} },
   });
-  const res = await runner.runTurn({
-    sessionId: `sess-none-${Date.now()}`,
+  const run = (model) => runner.runTurn({
+    sessionId: `sess-none-${model}-${Date.now()}`,
     turnId: 'turn-none-1',
     prompt: 'check none',
-    model: 'claude-opus-4.7',
+    model,
     reasoningEffort: 'none',
     executionMode: 'readonly',
     member: { memberId: 'owner-1', role: 'owner' },
@@ -726,14 +727,27 @@ test('runner (SDK): forwards reasoningEffort="none", preserves it in relay meta,
     onTool: () => {},
   });
 
-  assert.equal(createCalls.length, 1);
-  assert.equal(createCalls[0].reasoningEffort, 'none');
-  assert.equal(sendCount, 2);
-  assert.deepEqual(effortSwitches, ['']);
+  const mapped = await run('gemini-4-neon');
+  assert.equal(createCalls[0].reasoningEffort, 'low');
+  assert.equal(sendCount, 1);
+  assert.deepEqual(effortSwitches, []);
+  assert.equal(mapped.telemetry.requestedEffort, 'none');
+  assert.equal(mapped.telemetry.configuredEffort, 'low');
+  assert.equal(mapped.telemetry.effortFallback, false);
+
+  const res = await run('unknown-model');
+  assert.equal(createCalls[1].reasoningEffort, 'none');
+  assert.equal(sendCount, 3);
+  assert.deepEqual(effortSwitches, ['low']);
   assert.equal(res.text, 'fallback-ok');
   assert.equal(res.telemetry.requestedEffort, 'none');
-  assert.equal(res.telemetry.configuredEffort, undefined);
+  assert.equal(res.telemetry.configuredEffort, 'low');
   assert.equal(res.telemetry.effortFallback, true);
+
+  const opened = await run('reject-open');
+  assert.deepEqual(createCalls.slice(2).map(call => call.reasoningEffort), ['none', 'low']);
+  assert.equal(opened.telemetry.configuredEffort, 'low');
+  assert.equal(opened.telemetry.effortFallback, true);
 
   const relayMeta = buildRelayReasoningMeta({
     sessionId: 's_none',

@@ -1,8 +1,9 @@
-// DSH-specific reasoningEffort downgrade & zero-side-effect single-retry helpers.
+// DSH-specific reasoningEffort downgrade and bounded zero-side-effect retries.
 
 import {
   isUnsupportedReasoningEffortError,
   nextFallbackReasoningEffort,
+  normalizeReasoningEffortForModel,
   stripReasoningEffort,
 } from '../../shared/reasoningFallback.mjs';
 
@@ -17,7 +18,7 @@ export function selectDshModelWithEffortFallback({
     return { effectiveReasoningEffort: '', effortFallback: false };
   }
 
-  let candidate = selection.reasoningEffort || '';
+  let { effort: candidate } = normalizeReasoningEffortForModel(selection.model, selection.reasoningEffort);
   let effortFallback = false;
   for (let step = 0; step < 4; step += 1) {
     const attemptSelection = candidate
@@ -87,32 +88,37 @@ export async function openDshAgentWithEffortFallback({
   effectiveSelection,
   logger = null,
 } = {}) {
-  try {
-    return {
-      handle: await runOpen(commonOptions),
-      effectiveReasoningEffort: effectiveSelection?.reasoningEffort || '',
-      effortFallback: false,
-    };
-  } catch (err) {
-    if (!effectiveSelection?.reasoningEffort || !isUnsupportedReasoningEffortError(err)) throw err;
-    logger?.warn?.(`[web-agent-hub] DSH agent open rejected reasoningEffort=${effectiveSelection.reasoningEffort}; retrying without reasoningEffort.`);
-    return {
-      handle: await runOpen({ ...commonOptions, agentOptions: stripReasoningEffort(effectiveSelection) }),
-      effectiveReasoningEffort: '',
-      effortFallback: true,
-    };
+  const selection = effectiveSelection || commonOptions?.agentOptions;
+  let { effort } = normalizeReasoningEffortForModel(selection?.model, selection?.reasoningEffort);
+  let effortFallback = false;
+  while (true) {
+    const agentOptions = effort ? { ...selection, reasoningEffort: effort } : stripReasoningEffort(selection);
+    try {
+      const handle = await runOpen(selection ? { ...commonOptions, agentOptions } : commonOptions);
+      return { handle, effectiveReasoningEffort: effort, effortFallback };
+    } catch (err) {
+      if (!effort || !isUnsupportedReasoningEffortError(err)) throw err;
+      const next = nextFallbackReasoningEffort(effort);
+      logger?.warn?.(`[web-agent-hub] DSH agent open rejected reasoningEffort=${effort}; retrying with ${next || 'default'}.`);
+      effort = next;
+      effortFallback = true;
+    }
   }
 }
 
-export function clearDshAgentReasoningEffort(agent, fallbackSelection = null) {
+function setDshRetryEffort(agent, fallbackSelection, nextEffort) {
   if (!agent?.model || typeof agent.model.select !== 'function') return false;
   const current = typeof agent.model.current === 'function'
     ? agent.model.current()
     : (agent.model.selection || fallbackSelection);
   const base = (current && current.provider && current.model) ? current : fallbackSelection;
   if (!base || !base.provider || !base.model) return false;
-  agent.model.select(stripReasoningEffort(base));
+  agent.model.select(nextEffort ? { ...base, reasoningEffort: nextEffort } : stripReasoningEffort(base));
   return true;
+}
+
+export function clearDshAgentReasoningEffort(agent, fallbackSelection = null) {
+  return setDshRetryEffort(agent, fallbackSelection, '');
 }
 
 export async function runDshTurnWithEffortFallback({
@@ -126,30 +132,35 @@ export async function runDshTurnWithEffortFallback({
 }) {
   let effectiveReasoningEffort = initialEffort || '';
   let effortFallback = Boolean(initialFallback);
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  while (true) {
     try {
       const result = await runOnce();
       return { result, effectiveReasoningEffort, effortFallback };
     } catch (err) {
       const zeroSideEffect = !err?.partialText && !err?.sawToolCall;
       if (
-        attempt === 0
-        && !signal?.aborted
+        !signal?.aborted
         && effectiveReasoningEffort
         && zeroSideEffect
         && isUnsupportedReasoningEffortError(err)
       ) {
-        let cleared = false;
+        let next = effectiveReasoningEffort === 'none' ? nextFallbackReasoningEffort(effectiveReasoningEffort) : '';
+        let changed = false;
         try {
-          cleared = clearDshAgentReasoningEffort(agent, fallbackSelection);
+          changed = setDshRetryEffort(agent, fallbackSelection, next);
         } catch (clearErr) {
-          logger?.warn?.('[web-agent-hub] Failed to clear reasoningEffort before DSH retry:', clearErr && clearErr.message ? clearErr.message : clearErr);
+          if (next && !signal?.aborted && isUnsupportedReasoningEffortError(clearErr)) {
+            next = '';
+            changed = clearDshAgentReasoningEffort(agent, fallbackSelection);
+          } else {
+            logger?.warn?.('[web-agent-hub] Failed to change reasoningEffort before DSH retry:', clearErr?.message || clearErr);
+          }
         }
-        if (cleared && !signal?.aborted) {
+        if (changed && !signal?.aborted) {
           logger?.warn?.(
-            `[web-agent-hub] DSH turn rejected reasoningEffort=${effectiveReasoningEffort}; cleared reasoningEffort and retrying turn once cleanly.`,
+            `[web-agent-hub] DSH turn rejected reasoningEffort=${effectiveReasoningEffort}; ${next ? `set ${next}` : 'cleared reasoningEffort'} and retrying turn once cleanly.`,
           );
-          effectiveReasoningEffort = '';
+          effectiveReasoningEffort = next;
           effortFallback = true;
           continue;
         }
@@ -157,5 +168,4 @@ export async function runDshTurnWithEffortFallback({
       throw err;
     }
   }
-  throw new Error('DSH turn retry exhausted.');
 }

@@ -1,3 +1,11 @@
+import { nextFallbackReasoningEffort, stripReasoningEffort } from '../../shared/reasoningFallback.mjs';
+
+function retryOptions(options, onEffortFallback) {
+  const next = options.reasoningEffort === 'none' ? nextFallbackReasoningEffort('none') : '';
+  onEffortFallback?.(next);
+  return next ? { ...options, reasoningEffort: next } : stripReasoningEffort(options);
+}
+
 export function normalizeContextTier(raw) {
   const normalized = String(raw || '').trim().toLowerCase();
   return normalized === 'default' || normalized === 'long_context' ? normalized : '';
@@ -66,10 +74,8 @@ export async function switchWarmModelWithFallbacks({
         continue;
       }
       if (switchOpts.reasoningEffort && isReasoningEffortUnsupportedError(switchErr, isAuthError)) {
-        onEffortFallback?.();
-        logger.warn(`[copilot-worker] Warm session setModel(${targetModel}) rejected reasoningEffort=${switchOpts.reasoningEffort}, retrying without reasoningEffort:`, switchMsg);
-        const { reasoningEffort: _droppedEffort, ...nextOpts } = switchOpts;
-        switchOpts = nextOpts;
+        logger.warn(`[copilot-worker] Warm session setModel(${targetModel}) rejected reasoningEffort=${switchOpts.reasoningEffort}, retrying:`, switchMsg);
+        switchOpts = retryOptions(switchOpts, onEffortFallback);
         continue;
       }
       throw switchErr;
@@ -126,10 +132,8 @@ export async function openSdkSessionWithOptionFallbacks({
         continue;
       }
       if (currentOpts.reasoningEffort && isReasoningEffortUnsupportedError(err, isAuthError)) {
-        onEffortFallback?.();
-        logger.warn(`[copilot-worker] SDK ${label} rejected reasoningEffort=${currentOpts.reasoningEffort}, retrying without reasoningEffort:`, errMsg);
-        const { reasoningEffort: _droppedEffort, ...nextOpts } = currentOpts;
-        currentOpts = nextOpts;
+        logger.warn(`[copilot-worker] SDK ${label} rejected reasoningEffort=${currentOpts.reasoningEffort}, retrying:`, errMsg);
+        currentOpts = retryOptions(currentOpts, onEffortFallback);
         continue;
       }
       throw err;

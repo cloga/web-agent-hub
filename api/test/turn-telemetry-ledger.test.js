@@ -108,6 +108,30 @@ function createMockAzureStore() {
   return store;
 }
 
+test('model routing uses applied effort across message, cloud and beacon paths without reviving rejected requests', async () => {
+  const { buildMessageReasoningMeta } = require('../src/lib/superMasterReasoning');
+  const { routingStats } = require('../src/lib/quickSummaryStats');
+  const { buildTurnTelemetryPayload } = await import('../../adapters/shared/bridge/telemetry.mjs');
+  const applied = { configuredEffort: 'low', requestedEffort: 'none' };
+  const rejected = { requestedEffort: 'high', effortFallback: true };
+  const meta = buildMessageReasoningMeta({ turnTelemetry: applied });
+  assert.equal(meta.effectiveEffort, 'low');
+  assert.equal(buildMessageReasoningMeta({ turnTelemetry: rejected }).effectiveEffort, 'auto');
+  const record = (turnTelemetry, reasoningMeta) => buildTurnRecordFromMessage({
+    session: { sessionId: 's_effort', reasoningEffort: 'high' },
+    body: { turnId: 't_effort', turnTelemetry }, message: { reasoningMeta },
+  });
+  const beacon = (turnTelemetry) => buildTurnTelemetryPayload({ turnTelemetry, reasoningEffort: 'none' });
+  const turns = [record(applied), record({}, meta), record({}, applied), beacon(applied),
+    record(rejected), beacon(rejected), record({ requestedEffort: 'medium' }), record({}),
+    { configuredEffort: 'minimal' }, { reasoningEffort: 'invalid' }];
+  assert.deepEqual(routingStats(turns, 24).reasoning,
+    { low: 4, auto: 2, medium: 1, high: 1, minimal: 1, unknown: 1 });
+  assert.equal(routingStats(turns, 24).fallback.effort, 2);
+  assert.equal(record({ ...applied, effortFallback: true }).reasoningEffort, 'low');
+  assert.equal(record({ ...applied, effectiveEffort: 'medium' }).reasoningEffort, 'medium');
+});
+
 test('sanitizeTurnTelemetryRecord strips prompts/replies/toolArgs/unknown fields and redacts secrets', () => {
   const clean = sanitizeTurnTelemetryRecord({
     traceId: 'tr_abc123',

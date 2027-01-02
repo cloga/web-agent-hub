@@ -6,12 +6,14 @@ import {
   isUnsupportedReasoningEffortError,
   isSendReasoningEffortUnsupportedError,
   nextFallbackReasoningEffort,
+  normalizeReasoningEffortForModel,
 } from '../../shared/reasoningFallback.mjs';
 
 export {
   isUnsupportedReasoningEffortError,
   isSendReasoningEffortUnsupportedError,
   nextFallbackReasoningEffort,
+  normalizeReasoningEffortForModel,
 };
 
 export async function applySessionReasoningEffortDowngrade({
@@ -55,7 +57,7 @@ export async function applySessionReasoningEffortDowngrade({
       );
       if (signal?.aborted) return { ok: false, nextEffort: '' };
       logger?.warn?.(
-        `[copilot-worker] sendAndWait rejected reasoningEffort=${currentEffort} for model=${model || 'default'}; downgraded to ${candidate || 'default'} and retrying cleanly.`,
+        `[copilot-worker] SDK rejected reasoningEffort=${currentEffort} for model=${model || 'default'}; switched to ${candidate || 'default'}.`,
       );
       return { ok: true, nextEffort: candidate };
     } catch (err) {

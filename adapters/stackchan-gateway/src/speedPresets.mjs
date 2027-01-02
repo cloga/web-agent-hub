@@ -1,3 +1,5 @@
+import { normalizeReasoningEffortForModel } from './reasoningFallback.mjs';
+
 export const ALLOWED_SPEED_PRESETS = Object.freeze(['', 'fast', 'balanced', 'deep']);
 
 export const SPEED_PRESETS = Object.freeze({
@@ -139,11 +141,11 @@ export function resolveTurnExecutionOptions({
   const automatic = preview && !brief && !manual
     && /架构|根因|权限边界|推导|分布式|死锁|architecture|root cause|trade.offs/i.test(transcript);
   const deepEscalated = manual || automatic;
-  const baseEffort = locked ? boundEffort : SPEED_PRESETS[presetId]?.reasoningEffort || '';
   // A selected deep preset is a persistent binding, not a predicted upgrade.
   const baseline = presetId === 'deep' ? resolveDeepModel(boundModel, explicitDeep) : { model: boundModel, upgraded: false };
+  const { effort: baseEffort } = normalizeReasoningEffortForModel(baseline.model,
+    locked ? boundEffort : SPEED_PRESETS[presetId]?.reasoningEffort);
   const effectivePreset = brief ? 'fast' : deepEscalated ? 'deep' : presetId;
-  const reasoningEffort = brief ? 'none' : maximum ? 'max' : deepEscalated ? 'high' : baseEffort;
 
   const promptHint = effectivePreset && SPEED_PRESETS[effectivePreset]
     ? SPEED_PRESETS[effectivePreset].promptHint
@@ -151,6 +153,8 @@ export function resolveTurnExecutionOptions({
   const modelRouting = deepEscalated
     ? resolveDeepModel(boundModel, maximum ? explicitMax || MAX_MODEL_UPGRADE_MAP[boundModel] : explicitDeep)
     : baseline;
+  const { effort: reasoningEffort } = normalizeReasoningEffortForModel(modelRouting.model || boundModel,
+    brief ? 'none' : maximum ? 'max' : deepEscalated ? 'high' : baseEffort);
 
   return {
     executionMode: basePolicy,

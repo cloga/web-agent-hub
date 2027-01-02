@@ -653,7 +653,7 @@
       const metaBadges = [
         lt.speedPreset ? `预设 ${formatPresetLabel(lt.speedPreset)}` : '',
         lt.executionMode ? `模式 ${lt.executionMode}` : '',
-        lt.reasoningEffort ? `思考 ${lt.reasoningEffort}` : '',
+        playback.formatReasoningEffort(lt),
         lt.model || '',
         lt.streamed === true ? '流式播报' : (lt.streamed === false ? '整句回退' : ''),
         playback.label(lt.pauseDiagnosis),

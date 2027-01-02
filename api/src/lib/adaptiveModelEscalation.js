@@ -3,6 +3,7 @@
 const {
   matchHostModel, MODEL_TIER_PREFERENCES, readSessionConfiguredModel, resolveHostDefaultModel, sanitizeModelId,
 } = require('./modelPolicy');
+const { normalizeReasoningEffortForModel } = require('./superMasterReasoning');
 
 const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
 const MODES = ['base', 'automatic', 'manual_upgrade', 'manual_downgrade', 'disabled', 'ineligible', 'mid_turn_agent'];
@@ -240,10 +241,11 @@ function resolveTurnModelEscalation(input = {}) {
   const fromEffort = EFFORTS.includes(fixed) ? fixed : EFFORTS.includes(baseline) ? baseline : '';
   const result = (mode, next = model, effort = fromEffort, decision = {}) => {
     const triggered = ['automatic', 'manual_upgrade'].includes(mode) && (next !== model || effort !== fromEffort);
+    const { effort: toEffort } = normalizeReasoningEffortForModel(next || fromModel, effort);
     return {
-      model: next, reasoningEffort: effort,
+      model: next, reasoningEffort: toEffort,
       escalationMeta: sanitizeEscalationMeta({
-        ...decision, triggered, mode, fromModel, toModel: next || fromModel, fromEffort, toEffort: effort,
+        ...decision, triggered, mode, fromModel, toModel: next || fromModel, fromEffort, toEffort,
         costTier: triggered ? decision.tier : 'base',
       }),
     };
@@ -274,7 +276,8 @@ function routeAdmittedTurn({ body, member, session, host, options = {}, supporte
   const input = body?.adaptiveInput;
   if (!input) return {};
   if (!supported) {
-    const effort = body.reasoningEffort || input.baseEffort;
+    const model = body.model || input.baseModel || resolveHostDefaultModel(host);
+    const { effort } = normalizeReasoningEffortForModel(model, body.reasoningEffort || input.baseEffort);
     return input.voice ? {
       ...(input.baseModel && !body.model ? { model: input.baseModel, useHostDefaultModel: false } : {}),
       ...(EFFORTS.includes(effort) ? { reasoningEffort: effort } : {}),

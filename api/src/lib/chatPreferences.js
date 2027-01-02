@@ -2,7 +2,7 @@
 
 const { isPlainObject } = require('./pageContext');
 const { resolveSessionModel } = require('./modelPolicy');
-const { CONCRETE_REASONING_EFFORTS } = require('./superMasterReasoning');
+const { CONCRETE_REASONING_EFFORTS, normalizeReasoningEffortForModel } = require('./superMasterReasoning');
 
 const DIRECT_CHAT_CONCRETE_EFFORTS = Object.freeze(['none', ...CONCRETE_REASONING_EFFORTS]);
 const DIRECT_CHAT_REASONING_EFFORTS = Object.freeze([...DIRECT_CHAT_CONCRETE_EFFORTS, 'auto', 'model-default']);
@@ -67,8 +67,11 @@ function withSuperMasterEffectiveModel(session, host) {
   return { ...session, effectiveModel, modelFallbackNotice: reason || '' };
 }
 
-function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoningEffort } = {}) {
+function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoningEffort, model = '' } = {}) {
   const adapter = String(hostAdapterType || session?.agentType || '').trim().toLowerCase();
+  const resolved = (selectedMode, isOneTurnOverride) => ({
+    ok: true, reasoningEffort: normalizeReasoningEffortForModel(model, selectedMode).effort, isOneTurnOverride, selectedMode,
+  });
   const rawOverride = bodyReasoningEffort !== undefined && bodyReasoningEffort !== null
     ? String(bodyReasoningEffort).trim().toLowerCase()
     : '';
@@ -90,13 +93,13 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
           error: '当前宿主机运行时暂不支持调整单聊推理深度。',
         };
       }
-      return { ok: true, reasoningEffort: rawOverride, isOneTurnOverride: true, selectedMode: rawOverride };
+      return resolved(rawOverride, true);
     }
     return { ok: true, reasoningEffort: '', isOneTurnOverride: true, selectedMode: 'auto' };
   }
   const pref = session?.chatPreferences?.reasoning?.value;
   if (DIRECT_CHAT_REASONING_ADAPTERS.has(adapter) && pref && pref.mode === 'pinned' && DIRECT_CHAT_CONCRETE_EFFORTS.includes(pref.effort)) {
-    return { ok: true, reasoningEffort: pref.effort, isOneTurnOverride: false, selectedMode: pref.effort };
+    return resolved(pref.effort, false);
   }
   return {
     ok: true,

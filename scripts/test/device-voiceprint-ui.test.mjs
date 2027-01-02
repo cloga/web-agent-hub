@@ -126,6 +126,7 @@ test('device telemetry renders generation and playback separately, with no diagn
   }
   const lastTurn = {
     ok: true, totalMs: 2450, pauseDiagnosis: 'gen_wait_tool', preTtsWaitMs: 870, ttsSentenceFirstMaxMs: 200,
+    reasoningEffort: 'low', speedPreset: 'fast',
     ttsMaxInterSentenceGapMs: 12, ttsUnderruns: 0, ttsPrefetchCount: 2, ttsPrefetchHits: 1, streamSuppressedByTool: true,
     streamToolSuppressCount: 3,
   };
@@ -142,6 +143,8 @@ test('device telemetry renders generation and playback separately, with no diagn
     assert.ok(root.find((node) => node.textContent.includes(text)), text);
   }
   const rows = root.findAll((node) => node.className === 'dt-row-metrics');
+  assert.ok(root.find((node) => /预设 快速.*思考 low/.test(node.textContent)));
+  assert.match(rows[0].textContent, /思考 low/);
   assert.match(rows[1].textContent, /播放中卡顿.*播前 870ms.*句间静音 12ms.*欠载 2 次/);
   assert.doesNotMatch(rows[2].textContent, /播前|欠载|播报流畅/);
 });

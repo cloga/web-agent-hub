@@ -13,6 +13,41 @@ const host = {
   models: ['gemini-4-carbon', 'gemini-4-neon', 'gpt-6.2-sol', 'gpt-6.3-astra'],
 };
 const route = (prompt, options) => resolveTurnModelEscalation({ member, host, prompt, ...options });
+
+test('API and adapters agree on model minimums and prefer explicit capability lists', async () => {
+  const api = require('../src/lib/superMasterReasoning');
+  const shared = await import('../../adapters/shared/reasoningFallback.mjs');
+  for (const { modelMinReasoningEffort, normalizeReasoningEffortForModel: normalize } of [api, shared]) {
+    for (const model of ['github-copilot/GEMINI-4-NEON', 'gemini-4-carbon', 'gemini-3-pro', 'gemini-2.5-pro',
+      'claude-opus-4.7', 'claude-sonnet-4', 'gpt-6.2-sol', 'gpt-5', 'o1', 'o3-mini', 'o4-mini']) {
+      assert.deepEqual(normalize(model, ' NONE '), { effort: 'low', mapped: true, minEffort: 'low' });
+    }
+    for (const model of ['deepseek-flash', 'doubao-seed-2', 'mai-code-2', 'other', 'gpt-50']) {
+      assert.equal(modelMinReasoningEffort(model), 'none');
+    }
+    const model = 'github-copilot/gemini-4-neon';
+    const options = { supportedEfforts: [' HIGH ', 'minimal', 'LOW'] };
+    assert.equal(normalize(model, 'none', options).effort, 'minimal');
+    assert.equal(normalize(model, 'medium', options).effort, 'low');
+    assert.equal(normalize(model, 'max', options).effort, 'high');
+    assert.equal(normalize(model, 'minimal', { supportedEfforts: ['medium', 'low'] }).effort, 'low');
+    assert.deepEqual(normalize(model, 'none', { supportedEfforts: ['high', 'NONE'] }),
+      { effort: 'none', mapped: false, minEffort: 'none' });
+    for (const value of ['', 'auto']) assert.equal(normalize(model, value, options).effort, '');
+  }
+});
+
+test('direct chat applies the model minimum to overrides and pins without changing the selection', () => {
+  const { resolveDirectChatReasoning } = require('../src/lib/chatPreferences');
+  const session = { agentType: 'dsh', chatPreferences: { reasoning: { value: { mode: 'pinned', effort: 'none' } } } };
+  for (const bodyReasoningEffort of [undefined, 'none']) {
+    const result = resolveDirectChatReasoning({ session, bodyReasoningEffort, model: 'github-copilot/gemini-4-neon' });
+    assert.equal(result.reasoningEffort, 'low');
+    assert.equal(result.selectedMode, 'none');
+    assert.equal(resolveDirectChatReasoning({ session, bodyReasoningEffort, model: 'deepseek-flash' }).reasoningEffort, 'none');
+  }
+});
+
 test('retain direct terms after wrappers, quotes, contractions and inline document references', () => {
   const prompts = [
     "What's the root cause if the service isn't starting?", "What's the system's architecture?",
@@ -47,7 +82,9 @@ test('voice baseline outranks session pins, while explicit per-turn values lock 
   for (const result of [run(pinned), run({ adaptiveModelEscalation: 'off' }), run({}, {}, { mode: 'off' }),
     run({}, {}, { unsafeAudio: true }), run({}, {}, { locked: true })]) {
     assert.equal(result.model, binding.model);
-    assert.equal(result.reasoningEffort, 'none');
+    assert.equal(result.reasoningEffort, 'low');
+    assert.equal(result.escalationMeta.toEffort, 'low');
+    assert.equal(result.escalationMeta.fromEffort, 'none');
     assert.equal(result.escalationMeta.triggered, false);
   }
   assert.equal(run({}, { model: 'custom' }).model, 'custom');
@@ -128,7 +165,7 @@ test('manual commands, explicit locks, opt-outs and a single bounded decision', 
   }
   for (const reasoningEffort of ['none', 'low', 'medium', 'high', 'xhigh', 'max']) {
     const r = route('最强模式', { reasoningEffort });
-    assert.equal(r.reasoningEffort, reasoningEffort);
+    assert.equal(r.reasoningEffort, reasoningEffort === 'none' ? 'low' : reasoningEffort);
     assert.equal(r.escalationMeta.mode, 'manual_downgrade');
   }
   for (const opts of [{ model: 'mai-code-2' }, { adaptiveModelEscalation: 'off' },

@@ -6,6 +6,7 @@ const { JOURNAL_WARNING_BYTES } = require('./phaseRolloverPolicy');
 const { sanitizeId } = require('./protocol');
 const { safeToolIdentifier } = require('./toolTelemetry');
 const { sanitizeEscalationMeta } = require('./adaptiveModelEscalation');
+const { resolveTelemetryReasoningEffort } = require('./superMasterReasoning');
 const { MAX_MODEL_ID_LENGTH } = require('./modelPolicy');
 
 const TURN_RETENTION_MS = 30 * 86400000;
@@ -222,7 +223,7 @@ function sanitizeTurnTelemetryRecord(input, now = Date.now()) {
     modelRequested: telemetryModel(src.modelRequested),
     modelObserved: telemetryModel(src.modelObserved),
     ...(escalationMeta ? { escalationMeta } : {}),
-    reasoningEffort: safeShortString(src.reasoningEffort, 32),
+    reasoningEffort: resolveTelemetryReasoningEffort(src),
     ...(src.effortFallback === true ? { effortFallback: true } : {}),
     ...(src.agentModeFallback === true ? { agentModeFallback: true } : {}),
     agentMode: safeShortString(src.agentMode, 32),
@@ -347,7 +348,7 @@ function buildTurnRecordFromMessage({
     modelRequested: body.requestedModel || msg.requestedModel || session?.model || '',
     modelObserved: body.effectiveModel || msg.effectiveModel || '',
     escalationMeta: escalationMeta || msg.escalationMeta || tel.escalationMeta,
-    reasoningEffort: tel.reasoningEffort || reasoningMeta.effectiveEffort || session?.reasoningEffort || '',
+    reasoningEffort: resolveTelemetryReasoningEffort(tel, reasoningMeta, session?.reasoningEffort),
     effortFallback: tel.effortFallback ?? reasoningMeta.effortFallback,
     agentModeFallback: tel.agentModeFallback ?? reasoningMeta.agentModeFallback,
     agentMode: tel.agentMode || reasoningMeta.agentMode || session?.agentMode || '',
