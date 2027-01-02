@@ -77,6 +77,7 @@ async function fixture(t, token = randomUUID()) {
     return { ok: true, displayed: !args.clear, cleared: !!args.clear, durationSec: args.durationSec };
   } };
   const options = { cameraSources, stage, screenImage, showImage: screenImage.showImage, homeAssistant, lanUrl,
+    dlnaWakeEnabled: true, dlnaWakePackages: ['demo.renderer'],
     verifyDelayMs: 0, spawnImpl(bin, args, opts) {
       const proc = Object.assign(child(), { args, dir: opts.cwd, bin });
       children.push(proc);
@@ -389,6 +390,42 @@ function read(serve, url, remoteAddress = lan(2), headers = {}, method = 'GET') 
   serve({ method, url, socket: { remoteAddress }, headers: { host: new URL(lanUrl).host, ...headers } }, res);
   return res;
 }
+
+test('DLNA wake defers camera access until rediscovery and respects clear and changed privacy', async t => {
+  const { push, homeAssistant, cameraSources, calls, children } = await fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { listDevices, callService } = homeAssistant;
+  let asleep = true, launches = 0;
+  homeAssistant.listDevices = async () => asleep
+    ? { ok: true, devices: [{ entityId: 'media_player.adb', state: 'idle', isAdb: true }] }
+    : listDevices();
+  homeAssistant.callService = async (domain, service, data) => {
+    if (service !== 'adb_command') return callService.call(homeAssistant, domain, service, data);
+    launches++;
+    const receipt = data.command.match(/wah-tv:[a-f0-9-]+:/)?.[0];
+    return { ok: true, data: { service_response: { [data.entity_id]: { adb_response: `${receipt}0` } } } };
+  };
+  for (const action of ['clear', 'privacy', 'display']) {
+    asleep = true;
+    cameraSources[0].privacyMode = false;
+    const pending = push(tv);
+    await new Promise(setImmediate);
+    assert.equal(children.length, 0);
+    assert.equal(calls.length, 0);
+    if (action === 'clear') assert.equal((await push({ target: 'tv', clear: true })).cleared, true);
+    if (action === 'privacy') cameraSources[0].privacyMode = true;
+    asleep = false;
+    t.mock.timers.tick(900);
+    const result = await pending;
+    if (action === 'clear') assert.equal(result.ok, false);
+    if (action === 'privacy') assert.equal(result.code, 'CAMERA_PRIVACY_BLOCKED');
+    if (action === 'display') assert.equal(result.playbackVerified, true);
+  }
+  assert.equal(launches, 3);
+  assert.equal(children.length, 1);
+  assert.equal((await push({ target: 'tv', clear: true })).cleared, true);
+  assert.deepEqual(calls.map(c => c.service), ['play_media', 'media_stop']);
+});
 
 test('TV single HLS pipeline, restricted routes, playback proof, replacement, transport and manual takeover', async (t) => {
   const { push, calls, children, homeAssistant, token, serve, input, cameraSources } = await fixture(t);

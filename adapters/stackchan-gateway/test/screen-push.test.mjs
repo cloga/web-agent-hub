@@ -5,6 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import http from 'node:http';
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { createHomeAssistantClient } from '../src/homeAssistant.mjs';
+import { createTvScreenCast } from '../src/tvScreenCast.mjs';
 import { createStageHub } from '../src/stageHub.mjs';
 import { createSupervisorEdgeProxy } from '../src/supervisorProxy.mjs';
 import { buildRollingUpdatePayload } from '../src/supervisorDrain.mjs';
@@ -61,11 +63,185 @@ test('explicit routes only; unsupported hardware, offline Stage, unavailable DLN
   assert.equal((await push({ target: 'tv', ...image })).code, 'TV_OFFLINE');
   devices[0].state = 'off';
   assert.equal((await push({ target: 'tv', ...image })).code, 'TV_OFFLINE');
-  Object.assign(devices[0], { state: 'idle', isAdb: true });
+  Object.assign(devices[0], { state: 'idle', isAdb: true, protected: true });
   assert.equal((await push({ target: 'tv', ...image })).code, 'TV_DLNA_UNAVAILABLE');
   devices[0].isAdb = false;
   assert.equal((await push({ target: 'tv', ...image, playerEntityId: renderer() })).ok, false);
   assert.deepEqual(calls, []);
+});
+
+const sleeping = { entityId: 'media_player.demo_dian_shi', state: 'unavailable' };
+const adb = { entityId: 'media_player.android_tv_demo', state: 'paused', isAdb: true };
+const preview = { target: 'tv', ...image };
+const flush = () => new Promise(setImmediate);
+
+function adbReply(data, status = 0) {
+  const receipt = /wah-tv:[a-f0-9-]+:/.exec(data.command)?.[0];
+  return { service_response: { [data.entity_id]: { adb_response: `${receipt}${status}` } } };
+}
+
+test('DLNA discovery distinguishes localized, capable and pinned offline players from missing renderers', async t => {
+  const { push, devices, calls } = fixture(t);
+  for (const item of [sleeping, { entityId: renderer(), state: 'off', name: '电视' },
+    { entityId: renderer(), state: 'unknown', supportsPlayMedia: true }]) {
+    devices[0] = item;
+    const result = await push(preview);
+    assert.equal(projectConnectorCommandResult('screen_push', result).code, 'TV_OFFLINE');
+    assert.equal((await push({ ...preview, playerEntityId: renderer() })).code, 'TV_DLNA_UNAVAILABLE');
+  }
+  devices[0] = { entityId: renderer(), state: 'off' };
+  assert.equal((await push({ ...preview, playerEntityId: devices[0].entityId })).code, 'TV_OFFLINE');
+  devices.push({ ...adb, state: 'off' }, { ...sleeping, entityId: 'media_player.xiaomi_mitv_demo', supportsPlayMedia: true });
+  assert.equal((await push(preview)).code, 'TV_DLNA_UNAVAILABLE');
+  assert.deepEqual(calls, []);
+});
+
+test('DLNA wake refreshes HA through its states cache and plays only the requested renderer after acknowledgement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const calls = [], logs = [];
+  let reads = 0;
+  const homeAssistant = createHomeAssistantClient({ baseUrl: lanUrl, token: 'fixture', denyKeywords: '',
+    async fetchImpl(url, init) {
+      if (url.endsWith('/api/states')) {
+        reads++;
+        return Response.json([
+          { entity_id: adb.entityId, state: adb.state, attributes: { adb_response: '' } },
+          { entity_id: 'media_player.other_dlna', state: 'idle' },
+          { entity_id: sleeping.entityId, state: reads < 3 ? 'unavailable' : 'idle', attributes: { supported_features: 512 } },
+        ]);
+      }
+      const data = JSON.parse(init.body);
+      calls.push({ url, data });
+      return Response.json(data.command ? adbReply(data, calls.length === 1 ? 1 : 0) : []);
+    } });
+  const cast = createTvScreenCast({ homeAssistant, lanUrl, fetchAttachment: attachment, normalize: async () => png,
+    logger: { info: (...args) => logs.push(args) }, dlnaWakeEnabled: true,
+    dlnaWakePackages: ['bad.app;exit', 'demo.one', 'bad app', 'demo.two', 'demo.three'] });
+  t.after(() => cast.close());
+  const pending = cast.cast({ ...preview, playerEntityId: sleeping.entityId });
+  await flush();
+  assert.deepEqual(calls.map(c => c.data.entity_id), [adb.entityId, adb.entityId]);
+  for (const [i, pkg] of ['demo.one', 'demo.two'].entries()) {
+    assert.ok(calls[i].url.endsWith('/androidtv/adb_command?return_response'));
+    assert.ok(calls[i].data.command.startsWith(`monkey -p ${pkg} -c android.intent.category.LAUNCHER 1;`));
+  }
+  t.mock.timers.tick(900);
+  await flush();
+  assert.equal(reads, 2);
+  assert.equal(calls.length, 2);
+  t.mock.timers.tick(900);
+  await flush();
+  assert.equal(reads, 3);
+  assert.equal((await pending).displayed, true);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].data.entity_id, sleeping.entityId);
+  assert.deepEqual(logs, [['[screen_push] TV_DLNA_WOKEN_VIA_ADB']]);
+});
+
+test('DLNA wake skips clear, opt-out, unsafe packages, failed discovery and ambiguous or ineligible ADB', async t => {
+  const { homeAssistant, calls, devices } = fixture(t);
+  const run = async (options = {}, request = preview) => {
+    const cast = createTvScreenCast({ homeAssistant, lanUrl, dlnaWakeEnabled: true, ...options });
+    try { return (await cast.cast(request)).code; } finally { await cast.close(); }
+  };
+  devices.splice(0, 1, sleeping, adb);
+  assert.equal(await run({}, { target: 'tv', kind: 'clear' }), 'TV_OFFLINE');
+  assert.equal(await run({ dlnaWakeEnabled: false }), 'TV_OFFLINE');
+  assert.equal(await run({ lanUrl: '' }), 'TV_OFFLINE');
+  assert.equal(await run({ dlnaWakePackages: ['bad.app&more', 'bad.app\nmore', 'bad.1', 'bad', null] }), 'TV_OFFLINE');
+  for (const candidate of [{ protected: true }, { state: 'off' }, { state: 'unavailable' }, { isAdb: false }]) {
+    devices[1] = { ...adb, ...candidate };
+    assert.equal(await run(), 'TV_OFFLINE');
+  }
+  devices.splice(1, 1, adb, { ...adb, entityId: 'media_player.second' });
+  assert.equal(await run(), 'TV_OFFLINE');
+  assert.equal(await run({}, { ...preview, playerEntityId: adb.entityId }), 'TV_DLNA_UNAVAILABLE');
+  devices[2] = { ...devices[2], protected: true };
+  assert.equal(await run(), 'TV_OFFLINE');
+  homeAssistant.listDevices = async () => ({ ok: false, devices: [adb] });
+  assert.equal(await run(), 'TV_OFFLINE');
+  homeAssistant.listDevices = async () => { throw new Error('unreachable'); };
+  assert.equal(await run(), 'TV_OFFLINE');
+  homeAssistant.isEnabled = () => false;
+  assert.equal(await run(), 'TV_DLNA_UNAVAILABLE');
+  assert.deepEqual(calls, []);
+});
+
+test('DLNA wake caps launches at four and never treats a missing receipt as success', async t => {
+  const { homeAssistant, devices, calls } = fixture(t);
+  devices.splice(0, 1, adb);
+  homeAssistant.callService = async (_, service, data) => {
+    calls.push(service);
+    return { ok: true, data: calls.length === 4 ? {} : adbReply(data, 1) };
+  };
+  const cast = createTvScreenCast({ homeAssistant, lanUrl, dlnaWakeEnabled: true,
+    dlnaWakePackages: ['demo.a', 'demo.b', 'demo.c', 'demo.d', 'demo.e'] });
+  t.after(() => cast.close());
+  assert.equal((await cast.cast(preview)).code, 'TV_DLNA_UNAVAILABLE');
+  assert.deepEqual(calls, Array(4).fill('adb_command'));
+});
+
+test('DLNA wake bounds stalled launches and rediscovery, preserving offline versus absent receipts', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  for (const stall of ['launch', 'poll', 'none']) {
+    const devices = stall === 'poll' ? [adb] : [adb, sleeping];
+    let launches = 0, reads = 0;
+    const homeAssistant = {
+      isEnabled: () => true,
+      async listDevices() {
+        if (++reads > 1 && stall === 'poll') return new Promise(() => {});
+        return { ok: true, devices };
+      },
+      async callService(_, service, data) {
+        launches++;
+        if (stall === 'launch') return new Promise(() => {});
+        return { ok: true, data: adbReply(data) };
+      },
+    };
+    const cast = createTvScreenCast({ homeAssistant, lanUrl, dlnaWakeEnabled: true, dlnaWakePackages: ['demo.tv'] });
+    const pending = cast.cast(preview);
+    await flush();
+    for (let i = 0; i < 5; i++) { t.mock.timers.tick(900); await flush(); }
+    assert.equal((await pending).code, stall === 'poll' ? 'TV_DLNA_UNAVAILABLE' : 'TV_OFFLINE');
+    assert.equal(launches, 1);
+    assert.equal(reads, stall === 'launch' ? 1 : stall === 'poll' ? 2 : 5);
+    await cast.close();
+  }
+});
+
+test('DLNA wake ignores late rediscovery after replacement or close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  for (const replace of [false, true]) {
+    const late = Promise.withResolvers();
+    const calls = [];
+    let reads = 0;
+    const online = { ...sleeping, state: 'idle', supportsPlayMedia: true };
+    const homeAssistant = {
+      isEnabled: () => true,
+      async listDevices() {
+        if (++reads === 2) return late.promise;
+        return { ok: true, devices: reads === 1 ? [adb, sleeping] : [online] };
+      },
+      async callService(_, service, data) {
+        calls.push(service);
+        return { ok: true, data: service === 'adb_command' ? adbReply(data) : [] };
+      },
+    };
+    const cast = createTvScreenCast({ homeAssistant, lanUrl, dlnaWakeEnabled: true, dlnaWakePackages: ['demo.tv'],
+      fetchAttachment: attachment, normalize: async () => png });
+    const pending = cast.cast(preview);
+    await flush();
+    t.mock.timers.tick(900);
+    await flush();
+    assert.equal(reads, 2);
+    if (replace) assert.equal((await cast.cast(preview)).displayed, true);
+    else await cast.close();
+    late.resolve({ ok: true, devices: [online] });
+    assert.equal((await pending).ok, false);
+    await flush();
+    assert.deepEqual(calls, replace ? ['adb_command', 'play_media'] : ['adb_command']);
+    await cast.close();
+  }
 });
 
 test('image titles are optional metadata on every route and checked before shared TV publication', async (t) => {
@@ -139,7 +315,6 @@ test('Stage drops an undelivered preview when the last client disconnects during
 
 test('DLNA frame supports bounded LAN re-reads, replacement, timed and explicit stop, and failed playback cleanup', async (t) => {
   const { homeAssistant, calls } = fixture(t);
-  const { createTvScreenCast } = await import('../src/tvScreenCast.mjs');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const tv = createTvScreenCast({ homeAssistant, lanUrl, fetchAttachment: attachment, normalize: async () => png });
   t.after(() => tv.close());

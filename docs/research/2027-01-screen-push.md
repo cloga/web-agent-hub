@@ -1,8 +1,8 @@
 # Screen preview delivery
 
-- verified_at: 2027-01-01
+- verified_at: 2027-01-02
 - recheck_trigger: HA changes DLNA metadata/transport, the gateway ffmpeg build changes, the Stage media contract changes, or webpage metadata or fetch rules change.
-- related_assets: `screenTargets.mjs`, `tvScreenCast.mjs`, `screenRenderer.mjs`, `screenWebpage.mjs`, `screen-webpage.test.mjs`, `screen-push.test.mjs`, `device-screen-image.test.js`, `cameraSourceRegistry.mjs`, `cameraScreenCast.mjs`, `tvCameraStream.mjs`, `camera-screen-cast.test.mjs`
+- related_assets: `screenTargets.mjs`, `tvScreenCast.mjs`, `tvPlaybackShared.mjs`, `homeAssistant.mjs`, `screenRenderer.mjs`, `screenWebpage.mjs`, `screen-webpage.test.mjs`, `screen-push.test.mjs`, `device-screen-image.test.js`, `cameraSourceRegistry.mjs`, `cameraScreenCast.mjs`, `tvCameraStream.mjs`, `camera-screen-cast.test.mjs`
 
 ## References
 
@@ -23,9 +23,17 @@
 7. Extract bounded text, never execute the source, and check shared text before truncation. Preserve only the original public link on Stage and in chat. Keep clear and voice routing explicit.
 8. For cameras, intersect permitted heartbeat identities with gateway-local dial settings. Reject private sources before I/O. Relay only JPEG bytes, not credentials, through a temporary Stage path or one TV encoder. Revoke on disconnect or expiry and verify ownership before stopping media. Receipts add only an opaque source ID, actual mode and bounded playback state.
 
+## Sleeping DLNA renderers
+
+An online Android TV does not imply its renderer is running. When no online renderer matches, classify an offline pinned player or a non-ADB, non-MiOT player with TV/casting metadata or play-media capability as `TV_OFFLINE`. A failed HA listing also retains `TV_OFFLINE`, without a launch. Reserve `TV_DLNA_UNAVAILABLE` for disabled HA or no matching renderer. Never broaden the online playback selector.
+
+An explicit TV cast can try one recovery cycle, never on clear. Require a fresh, complete listing and one online, unprotected [HA ADB](https://www.home-assistant.io/integrations/androidtv/) entity with the ADB capability. `STACKCHAN_TV_DLNA_AUTO_WAKE=false` opts out; `STACKCHAN_TV_DLNA_WAKE_PACKAGES` replaces the default app list (comma-separated, at most four valid dotted package names). Use only the fixed launcher command and a per-command exit receipt. Advance only on confirmed rejection. After success, poll every 900 ms within the same 4.5-second budget. Bypass completed HA states cache entries: the default five-second TTL outlasts recovery. Replacement or shutdown cancels the wait. Recheck camera privacy before opening a feed.
+
+Tests use synthetic HA responses and controlled timers. In a separately authorized post-rollout probe, verify the gateway digest, correlate the same `commandId` across dispatch, logs and receipt, and observe a preview on a sleeping renderer. Check rediscovery within 4.5 seconds, visible playback and owned-media cleanup at clear or expiry. Repeat opted out and verify no launch. A launch receipt alone is not proof of display.
+
 ## Rejected / deferred
 
-Direct remote URLs expose credentials or delegate DNS and redirects to a renderer. Single-read frames can be consumed during metadata lookup. ADB, a browser renderer, paid image services and downloaded fonts are unnecessary. Real device compatibility requires an authorized post-rollout observation.
+Direct remote URLs expose credentials or delegate DNS and redirects to a renderer. Single-read frames can be consumed during metadata lookup. Do not use ADB for playback, power control or arbitrary commands. A browser renderer, paid image services and downloaded fonts are unnecessary.
 
 Keep RTSP ingestion in camera-device rather than accepting arbitrary RTSP or HTTP URLs in the tool or passing credentials in encoder arguments. Do not infer TV playback from a successful service call or stop a different source after a manual switch.
 

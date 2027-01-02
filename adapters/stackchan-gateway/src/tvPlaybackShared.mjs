@@ -63,6 +63,17 @@ function isMediaPlayerId(id) {
   return typeof id === 'string' && id.length <= MAX_TV_ENTITY_ID_LENGTH && MEDIA_PLAYER_ID_RE.test(id);
 }
 
+const hay = (d) => `${d.entityId} ${d.name || ''}`;
+const isMiot = (d) => MIOT_ENTITY_RE.test(d.entityId);
+export const isAdbTvEntity = (d) => d.isAdb || (!DLNA_ENTITY_RE.test(hay(d)) && ADB_ENTITY_RE.test(hay(d)));
+
+export function matchesOfflineRenderer(item, playerEntityId) {
+  if (!isMediaPlayerId(item?.entityId)) return false;
+  if (playerEntityId) return item.entityId === playerEntityId;
+  return !isMiot(item) && !isAdbTvEntity(item)
+    && (item.supportsPlayMedia === true || /dlna|dmr|cast|tv|dian_?shi|电视|投屏/i.test(hay(item)));
+}
+
 export function normalizeTvEntityOverrides({ playerEntityId = '', adbEntityId = '' }) {
   const targets = {};
   for (const [key, value] of Object.entries({ playerEntityId, adbEntityId })) {
@@ -78,11 +89,8 @@ export function normalizeTvEntityOverrides({ playerEntityId = '', adbEntityId = 
 export function discoverTvEntities(devices, { playerEntityId, adbEntityId }, { strictOverrides = false } = {}) {
   const list = Array.isArray(devices) ? devices : [];
   const usable = list.filter((d) => isMediaPlayerId(d?.entityId) && isUsableEntity(d));
-  const hay = (d) => `${d.entityId} ${d.name || ''}`;
-  const isMiot = (d) => MIOT_ENTITY_RE.test(d.entityId);
-  const isAdb = (d) => d.isAdb || (!DLNA_ENTITY_RE.test(hay(d)) && ADB_ENTITY_RE.test(hay(d)));
-  const casting = usable.filter((d) => !isMiot(d) && !isAdb(d) && d.entityId !== adbEntityId);
-  const adb = usable.filter((d) => !isMiot(d) && isAdb(d) && (!strictOverrides || d.entityId !== playerEntityId));
+  const casting = usable.filter((d) => !isMiot(d) && !isAdbTvEntity(d) && d.entityId !== adbEntityId);
+  const adb = usable.filter((d) => !isMiot(d) && isAdbTvEntity(d) && (!strictOverrides || d.entityId !== playerEntityId));
   const canCast = (d) => DLNA_ENTITY_RE.test(hay(d)) || d.supportsPlayMedia;
   const dlnaTarget = playerEntityId
     ? (!strictOverrides || casting.some((d) => d.entityId === playerEntityId && canCast(d)) ? playerEntityId : '')
