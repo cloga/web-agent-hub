@@ -64,6 +64,7 @@ test('git_readonly runs five bounded actions on a real worktree and redacts hist
 test('git_readonly rejects unknown fields, option injection, unsafe refs, paths and unbounded input before Git', async (t) => {
   const { workspaceDir } = fixture(t);
   const blame = { action: 'blame', path: file, startLine: 1, endLine: 1 };
+  const unc = ['', '', 'example.invalid', 'share'].join(path.win32.sep);
   let calls = 0;
   const execFileImpl = async () => { calls++; return { stdout: '' }; };
   for (const args of [
@@ -73,7 +74,7 @@ test('git_readonly rejects unknown fields, option injection, unsafe refs, paths 
     { action: 'show', ref: 'A..B' }, { ...blame, ref: 'A...B' },
     ...['--exec=x', '--upload-pack=x', 'A..-c', '..B', 'A..', 'a....b', 'a..b..c', 'HEAD:path',
       'HEAD@{1}', 'x y', 'x\n', 'x\0', 'a'.repeat(121), 1].map((ref) => ({ action: 'log', ref })),
-    ...['', '-p', '../../etc/passwd', '..\\file', '/root', '\\\\host\\file', 'C:relative', ':(top)file',
+    ...['', '-p', '../../etc/passwd', '..\\file', '/root', unc, 'C:relative', ':(top)file',
       'file\0', 'file\n', 1].map((path) => ({ action: 'log', path })),
     ...['x\n', '\x7f', 'x'.repeat(121), 1].map((grep) => ({ action: 'log', grep })),
     ...[0, 31, 1.5, '1'].map((limit) => ({ action: 'log', limit })),
