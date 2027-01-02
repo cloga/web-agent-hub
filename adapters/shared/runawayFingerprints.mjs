@@ -13,8 +13,8 @@ export function repeatedReadOrFailure(window) {
 const MAX_FINGERPRINT_CHARS = 32_768;
 const MAX_OUTCOME_TEXT_CHARS = 16_384;
 const VOLATILE_KEY = /^(?:(?:tool_?)?call_?id|request_?id|timestamp|traceparent|tracestate|trace_?id|span_?id)$/i;
-const FILE_MUTATING_TOOL_RE = /^(?:edit|create|apply_patch|patch|write|write_file|create_file|delete_file|str_replace|str_replace_editor|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|update_file)$/;
-export const VERIFICATION_TOOL_RE = /^(?:powershell|pwsh|bash|shell|sh|zsh|cmd|terminal|run_in_terminal|run_command|exec|execute|run_tests|test|build|lint)$/;
+const FILE_MUTATING_TOOL_RE = /^(?:edit|create|apply_patch|patch|write|write_file|create_file|delete_file|remove_file|save_file|fs_write|fs_edit|write_to_file|patch_file|str_replace|str_replace_editor|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|update_file)$/;
+export const VERIFICATION_TOOL_RE = /^(?:powershell|pwsh|bash|shell|sh|zsh|cmd|terminal|run_in_terminal|run_command|run_code|shell_exec|run_shell|run_bash|command_exec|exec|execute|run_tests|test|build|lint)$/;
 const MILESTONE_TOOL_RE = /^(?:create_pull_request|create_issue|merge_pull_request|git_commit|git_push)$/;
 const ORCHESTRATION_TOOL_RE = /^(?:ask_agents|ask_host_readonly|get_global_directory|get_project_directory|get_host_telemetry|get_task_status|list_repo_pull_requests|get_github_auth_status|read_session_reference|read_a2a_payload|manage_watch_batch|manage_task_followup|dispatch_task|handoff_to_chief|run_host_action|list_devices|device_get_diagnostics)$/;
 export const SUBAGENT_ROLES = Object.freeze(['critic', 'explore', 'implementation', 'general']);
