@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SHELL_META_RE = /[;&|`$><\\!\n\r]/;
-const RTSP_UNSAFE_RE = /[;|`$><\\!\s\x00-\x1f\x7f]/;
+const RTSP_UNSAFE_RE = /[;|`$><\\!'"()\s\x00-\x1f\x7f]/;
 const RESOLUTION_RE = /^\d{2,5}x\d{2,5}$/;
 const LINUX_VIDEO_RE = /^\/dev\/video\d{1,3}$/;
 const MAC_INDEX_RE = /^\d{1,3}(?::(?:\d{1,3}|none))?$/;
@@ -76,7 +76,7 @@ export function redactRtspUrl(rawUrl) {
 }
 
 export function redactRtspText(text) {
-  return String(text ?? '').replace(/\brtsps?:\/\/[^\s'"<>()]+/gi, (match) => redactRtspUrl(match));
+  return String(text ?? '').replace(/\brtsps?:\/\/[^\s<>]+/gi, (match) => redactRtspUrl(match));
 }
 
 function parseRtspSource(rawSource) {
@@ -102,7 +102,7 @@ function parseRtspSource(rawSource) {
   if (!parsed.hostname) {
     throw new Error('Invalid RTSP URL: hostname is required.');
   }
-  if (parsed.hash) {
+  if (parsed.hash || value.includes('#')) {
     throw new Error('Invalid RTSP URL: fragments are not allowed.');
   }
   return value;
@@ -201,9 +201,19 @@ export function buildFfmpegCaptureArgs({
 }
 
 function runExecFile(execFileImpl, bin, args, options) {
+  const rtspArgs = Array.isArray(args)
+    ? args.filter((arg) => typeof arg === 'string' && /^rtsps?:\/\//i.test(arg))
+    : [];
+  const scrub = (raw) => {
+    let text = String(raw ?? '');
+    for (const arg of rtspArgs) {
+      if (text.includes(arg)) text = text.replaceAll(arg, redactRtspUrl(arg));
+    }
+    return redactRtspText(text);
+  };
   const formatErr = (err, stderr) => {
-    const detail = stderr ? redactRtspText(Buffer.from(stderr).toString('utf8').trim()) : '';
-    const msg = redactRtspText(err?.message || err);
+    const detail = stderr ? scrub(Buffer.from(stderr).toString('utf8').trim()) : '';
+    const msg = scrub(err?.message || err);
     return new Error(detail ? `ffmpeg failed: ${detail}` : `ffmpeg failed: ${msg}`);
   };
   if (typeof execFileImpl === 'function') {
@@ -218,9 +228,12 @@ function runExecFile(execFileImpl, bin, args, options) {
         });
       });
     }
-    return Promise.resolve(execFileImpl(bin, args, options)).then((res) => (
-      Buffer.isBuffer(res) || res instanceof Uint8Array ? res : res?.stdout
-    ));
+    return Promise.resolve()
+      .then(() => execFileImpl(bin, args, options))
+      .then(
+        (res) => (Buffer.isBuffer(res) || res instanceof Uint8Array ? res : res?.stdout),
+        (err) => { throw formatErr(err, err?.stderr); },
+      );
   }
 
   return new Promise((resolve, reject) => {

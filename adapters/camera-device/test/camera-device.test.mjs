@@ -133,7 +133,13 @@ describe('buildFfmpegCaptureArgs', () => {
     assert.throws(() => buildFfmpegCaptureArgs({ source: '/dev/video0', platform: 'linux', resolution: 'bad' }), /Invalid resolution/i);
     assert.throws(() => buildFfmpegCaptureArgs({ source: 'rtsp://camera.local:554/stream1;id', platform: 'linux' }), /unsafe characters/i);
     assert.throws(() => buildFfmpegCaptureArgs({ source: 'rtsp://camera.local:554/stream1#frag', platform: 'linux' }), /fragments/i);
+    assert.throws(() => buildFfmpegCaptureArgs({ source: 'rtsp://camera.local:554/stream1#', platform: 'linux' }), /fragments/i);
+    assert.throws(() => buildFfmpegCaptureArgs({ source: 'rtsp://camera.local:554/stream1?a=1&b=2#', platform: 'linux' }), /fragments/i);
     assert.throws(() => buildFfmpegCaptureArgs({ source: 'rtsp://camera.local:554/stream1 extra', platform: 'linux' }), /unsafe characters/i);
+    for (const badChar of ["'", '"', '(', ')']) {
+      assert.throws(() => buildFfmpegCaptureArgs({ source: `rtsp://admin:p${badChar}s@camera.local:554/stream1`, platform: 'linux' }), /unsafe characters/i);
+      assert.throws(() => buildFfmpegCaptureArgs({ source: `rtsp://camera.local:554/stream1?password=p${badChar}s`, platform: 'linux' }), /unsafe characters/i);
+    }
 
     let badUrlErr = null;
     try {
@@ -152,10 +158,13 @@ describe('buildFfmpegCaptureArgs', () => {
       redactRtspText('Error opening rtsp://admin:topsecret@192.168.31.210:554/stream1?password=topsecret: 401'),
       'Error opening rtsp://192.168.31.210:554/stream1?[redacted] 401',
     );
+    const specialRedacted = redactRtspText("Error opening rtsp://admin:p'q\"(r)@192.168.31.210:554/stream1?password=s(t)'u\"v failed");
+    assert.doesNotMatch(specialRedacted, /admin|p'q|password|s\(t\)|u"v/);
 
+    const rtspQuerySource = 'rtsp://192.168.31.210:554/stream1?username=admin&password=fixture_secret';
     await assert.rejects(
       () => captureSingleFrame({
-        source: 'rtsp://192.168.31.210:554/stream1?username=admin&password=fixture_secret',
+        source: rtspQuerySource,
         platform: 'linux',
         execFileImpl: (_bin, args, _opts, cb) => {
           cb(
@@ -163,6 +172,23 @@ describe('buildFfmpegCaptureArgs', () => {
             Buffer.alloc(0),
             Buffer.from(`${args[args.indexOf('-i') + 1]}: Server returned 401 Unauthorized`),
           );
+        },
+      }),
+      (err) => {
+        assert.match(err.message, /rtsp:\/\/192\.168\.31\.210:554\/stream1\?\[redacted\]/);
+        assert.doesNotMatch(err.message, /fixture_secret|username=admin/);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () => captureSingleFrame({
+        source: rtspQuerySource,
+        platform: 'linux',
+        execFileImpl: async (_bin, args) => {
+          const err = new Error(`Command failed: ffmpeg -i ${args[args.indexOf('-i') + 1]}`);
+          err.stderr = Buffer.from(`401 for ${args[args.indexOf('-i') + 1]}`);
+          throw err;
         },
       }),
       (err) => {
