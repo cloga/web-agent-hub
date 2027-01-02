@@ -258,6 +258,7 @@ test('Copilot SDK runner tracks compaction, subagents, approvals, and cached/rea
 
 test('Pure Relay turn emits metadata-only beacon to /api/telemetry/turn without prompt or reply content', async () => {
   const beacons = [];
+  const model = 'Provider/Relay+V2:'.padEnd(120, 'x');
   const bridge = new WebAgentHubBridge({
     hubUrl: 'https://hub.example.test',
     hostId: 'relay-host',
@@ -277,7 +278,7 @@ test('Pure Relay turn emits metadata-only beacon to /api/telemetry/turn without 
       async runTurn() {
         return {
           text: 'SENSITIVE_ASSISTANT_TEXT',
-          effectiveModel: 'gpt-5',
+          effectiveModel: model,
           telemetry: {
             ttftMs: 50,
             durationMs: 250,
@@ -298,7 +299,7 @@ test('Pure Relay turn emits metadata-only beacon to /api/telemetry/turn without 
     hostId: 'relay-host',
     payload: {
       prompt: 'SENSITIVE_USER_PROMPT',
-      model: 'gpt-5',
+      model,
       member: { role: 'owner', workspaceKey: 'owner' },
       relayOnly: true,
     },
@@ -310,6 +311,8 @@ test('Pure Relay turn emits metadata-only beacon to /api/telemetry/turn without 
   assert.equal(raw.includes('SENSITIVE_USER_PROMPT'), false);
   assert.equal(raw.includes('SENSITIVE_ASSISTANT_TEXT'), false);
   assert.equal(beacons[0].storageMode, 'relay');
+  assert.equal(beacons[0].modelRequested, model);
+  assert.equal(beacons[0].modelObserved, model);
   assert.equal(beacons[0].finishReason, 'completed');
   assert.equal(beacons[0].compactionCount, 1);
   assert.equal(beacons[0].tokenUsage.contextPct, 4);
@@ -318,6 +321,7 @@ test('Pure Relay turn emits metadata-only beacon to /api/telemetry/turn without 
 test('WebAgentHubBridge sends immediate keepalive heartbeat when clearing a session previously reported active', async (t) => {
   const heartbeats = [];
   const persistedBodies = [];
+  const model = 'Provider/Cloud+V2:'.padEnd(120, 'x');
   let releaseTurn;
   const turnGate = new Promise((resolve) => { releaseTurn = resolve; });
   const bridge = new WebAgentHubBridge({
@@ -342,6 +346,7 @@ test('WebAgentHubBridge sends immediate keepalive heartbeat when clearing a sess
         await turnGate;
         return {
           text: 'ok',
+          effectiveModel: model,
           copilotUsage: { currentTokens: 170_000, tokenLimit: 200_000, inputTokens: 12_000, outputTokens: 250 },
         };
       },
@@ -356,7 +361,7 @@ test('WebAgentHubBridge sends immediate keepalive heartbeat when clearing a sess
     sessionId: 'sess-clear-1',
     turnId: 'turn-clear-1',
     hostId: 'idle-clear-host',
-    payload: { prompt: 'hello', member: { role: 'owner', workspaceKey: 'owner' } },
+    payload: { model, prompt: 'fixture', member: { role: 'owner', workspaceKey: 'owner' } },
   }, { fromHub: true, serverFrame: true });
 
   await new Promise((r) => setTimeout(r, 25));
@@ -370,6 +375,8 @@ test('WebAgentHubBridge sends immediate keepalive heartbeat when clearing a sess
   assert.equal(heartbeats.length, 2, 'must immediately clear activeSessionIds after turn finishes');
   assert.deepEqual(heartbeats[1].activeSessionIds, []);
   assert.equal(persistedBodies.length, 1);
+  assert.equal(persistedBodies[0].requestedModel, model);
+  assert.equal(persistedBodies[0].effectiveModel, model);
   assert.deepEqual(persistedBodies[0].sessionUsage, {
     currentTokens: 170_000,
     tokenLimit: 200_000,

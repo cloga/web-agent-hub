@@ -196,6 +196,7 @@ for (const source of ['memory', 'azure']) {
       { autoArchivedReason: 'superseded' }, { verificationStatus: 'superseded' }, { humanResolvedAt: at },
       { stoppedAt: at }, { cancelledAt: at }, { revokedAt: at }, { verificationStatus: 'stopped' },
       { closed: true }, { closedAt: at }, { verificationStatus: 'verified' },
+      { mergeState: { status: 'merged' } },
     ];
     const orders = ['blocked', 'queued_blocked', 'escalated', 'queued', 'waiting', 'pending'].flatMap(status =>
       closed.map((patch, i) => ({ workOrderId: `${status}-${i}`, status, updatedAt: at, ...patch })));
