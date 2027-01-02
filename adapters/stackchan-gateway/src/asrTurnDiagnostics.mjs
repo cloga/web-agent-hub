@@ -6,7 +6,9 @@ import { prepareUplinkPcm16, prepareUplinkWav } from './audioCodec.mjs';
 import { highpassOnlyPcm16 } from './audioFrontend.mjs';
 import { formatTurnError, wrapPcm16AsWav } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
-import { MAX_DIARIZATION_SEGMENTS, MAX_VOICEPRINT_AUDIO_MS, SHORT_VOICEPRINT_TURN_MS } from './voiceprintDiarization.mjs';
+import {
+  MAX_DIARIZATION_SEGMENTS, MAX_TURN_VOICEPRINT_AUDIO_MS, MAX_VOICEPRINT_AUDIO_MS, SHORT_VOICEPRINT_TURN_MS,
+} from './voiceprintDiarization.mjs';
 
 export async function prepareCaptureReplay(chunks, device, { codec, audioFrontend, logger }) {
   let audio;
@@ -65,6 +67,7 @@ export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFronte
     },
     get built() { return built; },
     get durationMs() { return durationMs == null ? null : Math.round(durationMs); },
+    get exceedsTurnLimit() { return durationMs > MAX_TURN_VOICEPRINT_AUDIO_MS; },
     get denoise() { return denoise; },
     recordCapture() {
       if (!capture) return;
@@ -80,8 +83,8 @@ export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFronte
 export async function prepareTurnVoiceprint({ streaming, rawChunks, rawChunkBytes, device, prep, codec, audioFrontend, speakerProfiles, signal, logger }) {
   const rate = Math.max(8000, Math.min(48000, Math.floor(Number(device.audioSampleRate) || 16000)));
   const channels = Math.max(1, Math.min(2, Math.floor(Number(device.audioChannels) || 1)));
-  const maxBytes = rate * channels * 2 * MAX_VOICEPRINT_AUDIO_MS / 1000;
-  const maxPackets = Math.max(1, Math.ceil(MAX_VOICEPRINT_AUDIO_MS / Math.max(10, Number(device.audioFrameDurationMs) || 60)));
+  const maxBytes = rate * channels * 2 * MAX_TURN_VOICEPRINT_AUDIO_MS / 1000;
+  const maxPackets = Math.max(1, Math.ceil(MAX_TURN_VOICEPRINT_AUDIO_MS / Math.max(10, Number(device.audioFrameDurationMs) || 60)));
   const opus = device.audioFormat === 'opus';
   const capped = streaming && (opus ? rawChunks.length > maxPackets : rawChunkBytes > maxBytes);
   const onError = (err) => {
@@ -101,7 +104,7 @@ export async function prepareTurnVoiceprint({ streaming, rawChunks, rawChunkByte
     if (signal.aborted) return null;
     try {
       return await speakerProfiles.identify(audio.wav, {
-        sampleRate: rate, stickyKey: device.id || '', truncated: capped,
+        sampleRate: rate, stickyKey: device.id || '', truncated: capped || prep.exceedsTurnLimit === true,
         utterances: result?.utterances?.length ? result.utterances : result?.segments,
       });
     } catch (err) { return onError(err); }

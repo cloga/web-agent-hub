@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { wrapPcm16AsWav } from '../src/speechErrors.mjs';
+import { createUtteranceAudioPrep, prepareTurnVoiceprint } from '../src/asrTurnDiagnostics.mjs';
 import { buildVoiceprintSnapshot, createSpeakerProfileStore, manageVoiceprints } from '../src/speakerProfile.mjs';
 import { executeLayer1VoiceCommand, parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
@@ -218,6 +219,126 @@ test('bounded windows retain the last speaker of a long continuous turn', async 
   assert.ok(calls.length <= 8);
   for (let i = 1; i < result.segments.length; i++) {
     assert.ok(result.segments[i].startMs >= result.segments[i - 1].endMs);
+  }
+});
+
+test('continuous owner turns have gapless analysis and evidence through 45 seconds', async (t) => {
+  const { store, calls } = await fixture(t);
+  const [owner, other] = store.listProfiles();
+  store.deleteProfile(other.id);
+  store.setOwnerBinding({ id: owner.id });
+  for (const ms of [23_000, 32_003, 45_000]) {
+    calls.length = 0;
+    const input = dad(ms);
+    const result = await store.identify(input);
+    assert.equal(result.reason, 'matched');
+    assert.equal(result.matched, true);
+    assert.equal(result.evidence.complete, true);
+    assert.equal(result.evidence.boundMemberId, 'owner');
+    assert.equal(result.segments.length, 8);
+    let end = 0;
+    for (const segment of result.segments) {
+      assert.equal(segment.startMs, end);
+      end = segment.endMs;
+    }
+    assert.equal(end, ms);
+    let covered = 0;
+    for (const slice of calls.slice(0, result.segments.length)) {
+      assert.equal(slice.length, Math.ceil(ms / 8) * samplesPerMs * 2);
+      const start = slice.byteOffset - input.byteOffset;
+      assert.ok(start <= covered);
+      covered = Math.max(covered, start + slice.length);
+    }
+    assert.equal(covered, input.length);
+  }
+});
+
+test('ten natural pauses retain every voiced region and merge shorter pairs first', async (t) => {
+  const { store } = await fixture(t);
+  // Complete the last 30ms frame so all gaps and region lengths tie.
+  const input = Buffer.concat([dad(700), ...Array.from({ length: 10 }, () => [silence(350), dad(700)]).flat(), silence(20)]);
+  const result = await store.identify(input);
+  assert.equal(result.reason, 'matched');
+  assert.equal(result.matched, true);
+  assert.equal(result.evidence.complete, true);
+  assert.equal(result.segments.length, 8);
+  for (let start = 0; start < 11_200; start += 1050) {
+    assert.ok(result.segments.some((s) => s.startMs <= start && s.endMs >= start + 700));
+  }
+  assert.deepEqual(result.segments.slice(0, 4).map((s) => s.startMs), [0, 2100, 4200, 6300]);
+  assert.equal((await store.enroll('sample', input)).error, 'incomplete_sample');
+});
+
+test('merging the shortest pause does not hide a dissimilar voice in the shorter region', async (t) => {
+  const { store } = await fixture(t);
+  const prefix = Array.from({ length: 7 }, () => [dad(900), silence(420)]).flat();
+  const input = Buffer.concat([...prefix, dad(2400), silence(300), unknown(900)]);
+  const result = await store.identify(input);
+  assert.equal(result.segments.length, 8);
+  assert.equal(result.segments.at(-1).startMs, 7 * 1320);
+  assert.equal(result.segments.at(-1).endMs, 7 * 1320 + 3600);
+  assert.equal(result.reason, 'mixed_speakers');
+  assert.equal(result.evidence.complete, false);
+});
+
+for (const [kind, second] of [['enrolled', kid], ['unknown', unknown]]) {
+  test(`a two-second ${kind} voice at the tail or inside long windows prevents owner evidence`, async (t) => {
+    const { store } = await fixture(t);
+    const [owner, other] = store.listProfiles();
+    if (kind === 'unknown') store.deleteProfile(other.id);
+    store.setOwnerBinding({ id: owner.id });
+    for (const [before, after] of [[21_000, 0], [10_500, 10_500], [0, 43_000], [21_000, 22_000], [43_000, 0]]) {
+      const result = await store.identify(Buffer.concat([dad(before), second(2000), dad(after)]));
+      assert.match(result.reason, /^(multi_speaker|mixed_speakers|ambiguous_speaker)$/, `${before}+2000+${after}: ${result.reason}`);
+      assert.equal(result.evidence.complete, false);
+      assert.equal(result.evidence.profileId, '');
+      assert.equal(result.speakerName, '');
+      assert.ok(result.segments.length <= 8);
+    }
+  });
+}
+
+test('an ASR boundary cannot split a second voice between two wide sentence windows', async (t) => {
+  const { store } = await fixture(t);
+  const input = Buffer.concat([silence(18_000), dad(1500), unknown(2000), dad(1500)]);
+  const result = await store.identify(input, {
+    utterances: [{ startMs: 18_000, endMs: 20_500 }, { startMs: 20_500, endMs: 23_000 }],
+  });
+  assert.equal(result.reason, 'mixed_speakers');
+  assert.equal(result.evidence.complete, false);
+});
+
+test('turns over 45 seconds or truncated upstream never attest complete coverage', async (t) => {
+  const { store } = await fixture(t);
+  for (const [ms, truncated] of [[46_000, false], [45_000, true]]) {
+    const result = await store.identify(dad(ms), { truncated });
+    assert.equal(result.segments.at(-1).endMs, 45_000);
+    assert.equal(result.reason, 'partial_coverage');
+    assert.equal(result.matched, false);
+    assert.equal(result.evidence.complete, false);
+    assert.equal(result.evidence.profileId, '');
+  }
+});
+
+test('PCM limits use the original turn duration even if denoising crops the final hop', async () => {
+  const device = { audioFormat: 'pcm', audioSampleRate: 16_000 };
+  const audioFrontend = { processUtterancePcm16: (pcm) => ({ pcm: pcm.subarray(0, 45_000 * 32) }) };
+  for (const [ms, streaming] of [[45_000, true], [45_001, true], [45_001, false]]) {
+    const rawChunks = [dad(ms)];
+    const prep = createUtteranceAudioPrep({ rawChunks, device, audioFrontend, lastDiagnostics: {} });
+    const identify = await prepareTurnVoiceprint({
+      streaming, rawChunks, rawChunkBytes: rawChunks[0].length, device, prep, audioFrontend,
+      signal: new AbortController().signal,
+      speakerProfiles: { identify: (wav, { truncated }) => ({ bytes: wav.length, truncated }) },
+    });
+    assert.deepEqual(await identify(), { bytes: 45_000 * 32 + 44, truncated: ms > 45_000 });
+  }
+});
+
+test('enrollment never accepts a recording longer than 12 seconds', async (t) => {
+  const { store } = await fixture(t);
+  for (const force of [false, true]) {
+    assert.equal((await store.enroll('sample', dad(12_001), { force })).error, 'audio_too_long');
   }
 });
 
