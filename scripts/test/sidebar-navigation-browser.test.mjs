@@ -2590,3 +2590,147 @@ test('real browser: workspace shell transitions, Project Lead single-expand, and
   assert.deepEqual(errors, []);
   assert.deepEqual(site.unexpected, []);
 });
+
+test('real browser: cold-booted PWA loads Devices (including Mobile Robot) immediately without 30s wait, retries on expand, and clears on logout (#1615)', { timeout: 60000 }, async (t) => {
+  const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
+  const browser = await launchBrowser(); t.after(() => browser.close());
+  const sampleDevices = [
+    { deviceId: 'stackchan-1', kind: 'stackchan', displayName: 'StackChan', online: true, hardwareConnected: true, version: '0.1.0' },
+    { deviceId: 'cam-1', kind: 'camera', displayName: 'Dell-7400 Camera', online: true, hardwareConnected: true, version: '0.1.0' },
+    { deviceId: 'rover-dell-7400', kind: 'mobile_robot', displayName: '微雪越野小车', online: true, hardwareConnected: true, hardwareReachable: true, version: '0.1.0' },
+  ];
+
+  // 1) Cold boot at 360px & 1280px with frozen clock (30s poll never fires): Devices populate immediately via bootstrap()
+  for (const [width, mobile] of [[360, true], [1280, false]]) {
+    const context = await browser.newContext({ viewport: { width, height: 800 }, hasTouch: mobile, isMobile: mobile, locale: 'en', serviceWorkers: 'block' });
+    try {
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      page.setDefaultNavigationTimeout(20_000);
+      await page.clock.install();
+      const errors = [];
+      let deviceRequests = 0;
+      let authenticated = true;
+      let holdNextDevices = null;
+      page.on('pageerror', (e) => errors.push(e.message));
+      page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+      await page.route('**/api/**', async (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === '/api/auth/me') return route.fulfill({ json: authenticated ? { authenticated: true, member: { memberId: 'owner', role: 'owner' } } : { authenticated: false } });
+        if (pathname === '/api/auth/logout') { authenticated = false; return route.fulfill({ json: { ok: true } }); }
+        if (pathname === '/api/devices') {
+          deviceRequests += 1;
+          if (holdNextDevices) {
+            const waiter = holdNextDevices;
+            holdNextDevices = null;
+            waiter.onHit?.();
+            await waiter.promise;
+          }
+          return route.fulfill({ json: { devices: sampleDevices } });
+        }
+        if (pathname === '/api/projects') return route.fulfill({ json: { projects: [] } });
+        if (pathname === '/api/hosts') return route.fulfill({ json: { hosts: [] } });
+        if (pathname === '/api/sessions') return route.fulfill({ json: { sessions: [], favorites: { memberId: 'owner', revision: 0, items: [] } } });
+        if (pathname === '/api/pubsub/negotiate') return route.fulfill({ json: { mode: 'polling' } });
+        return route.fulfill({ json: {} });
+      });
+
+      await page.goto(site.url);
+      await page.locator('#app-view').waitFor({ state: 'visible' });
+      if (mobile) await page.locator('#menu-btn').click();
+      const devicesToggle = page.locator('[data-sidebar-disclosure="devices"]');
+      await devicesToggle.waitFor({ state: 'visible' });
+
+      // Before expanding Devices, bootstrap() must already have fetched /api/devices once and updated collapsed count to 3
+      assert.equal(await devicesToggle.getAttribute('aria-expanded'), 'false', 'Devices starts collapsed on cold boot');
+      await devicesToggle.locator('.sidebar-section-count').filter({ hasText: '3' }).waitFor({ state: 'visible' });
+      assert.equal(await page.evaluate(() => window.DeviceControlUi.getDevices().length), 3, 'bootstrap must populate all 3 devices before Devices is expanded');
+      assert.equal(deviceRequests, 1, 'bootstrap must fetch /api/devices exactly once without waiting 30s');
+
+      await devicesToggle.click();
+
+      // All 3 device types including Mobile Robot must be visible immediately with 0s elapsed and zero redundant expand fetch
+      await page.locator('.sidebar-device-type-group[data-device-type="mobile_robot"] .sidebar-device-row[data-device-id="rover-dell-7400"]').waitFor({ state: 'visible' });
+      await page.locator('.sidebar-device-type-group[data-device-type="stackchan"] .sidebar-device-row[data-device-id="stackchan-1"]').waitFor({ state: 'visible' });
+      await page.locator('.sidebar-device-type-group[data-device-type="camera"] .sidebar-device-row[data-device-id="cam-1"]').waitFor({ state: 'visible' });
+      assert.equal(deviceRequests, 1, 'expanding already-populated Devices must not trigger a redundant /api/devices fetch');
+
+      // Logout clears cached devices and fences any late pre-logout /api/devices response
+      let releaseLate, markLateHit;
+      const lateHit = new Promise((r) => { markLateHit = r; });
+      holdNextDevices = { promise: new Promise((r) => { releaseLate = r; }), onHit: () => markLateHit() };
+      await page.evaluate(() => { window.__lateRefresh = window.DeviceControlUi.refresh(); });
+      await lateHit;
+      await page.locator('#logout-btn').click();
+      await page.locator('#login-view').waitFor({ state: 'visible' });
+      assert.equal(await page.evaluate(() => window.DeviceControlUi.getDevices().length), 0, 'logout must clear cached devices');
+      releaseLate();
+      await page.evaluate(() => window.__lateRefresh);
+      assert.equal(await page.evaluate(() => window.DeviceControlUi.getDevices().length), 0, 'late pre-logout /api/devices must not repopulate after logout');
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 2) If initial /api/devices transiently fails on boot, expanding Devices immediately retries without waiting 30s
+  const retryCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en', serviceWorkers: 'block' });
+  try {
+    const page = await retryCtx.newPage();
+    page.setDefaultTimeout(8000);
+    page.setDefaultNavigationTimeout(20_000);
+    await page.clock.install();
+    let failDevices = true;
+    let failedCount = 0;
+    let retryCount = 0;
+    const responseCounts = new Map();
+    let resolveInitialSettled;
+    const initialSettled = new Promise((r) => { resolveInitialSettled = r; });
+    page.on('response', (res) => {
+      const p = new URL(res.url()).pathname;
+      responseCounts.set(p, (responseCounts.get(p) || 0) + 1);
+      if ((responseCounts.get('/api/devices') || 0) >= 1
+        && (responseCounts.get('/api/speech/capabilities') || 0) >= 1
+        && (responseCounts.get('/api/hosts') || 0) >= 2
+        && (responseCounts.get('/api/sessions') || 0) >= 2) {
+        resolveInitialSettled();
+      }
+    });
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/auth/me') return route.fulfill({ json: { authenticated: true, member: { memberId: 'owner', role: 'owner' } } });
+      if (pathname === '/api/devices') {
+        if (failDevices) {
+          failedCount += 1;
+          return route.fulfill({ status: 503, json: { error: 'transient' } });
+        }
+        retryCount += 1;
+        return route.fulfill({ json: { devices: sampleDevices } });
+      }
+      if (pathname === '/api/speech/capabilities') return route.fulfill({ json: { ok: true, providers: {} } });
+      if (pathname === '/api/projects') return route.fulfill({ json: { projects: [] } });
+      if (pathname === '/api/hosts') return route.fulfill({ json: { hosts: [] } });
+      if (pathname === '/api/sessions') return route.fulfill({ json: { sessions: [], favorites: { memberId: 'owner', revision: 0, items: [] } } });
+      if (pathname === '/api/pubsub/negotiate') return route.fulfill({ json: { mode: 'polling' } });
+      return route.fulfill({ json: {} });
+    });
+
+    await page.goto(site.url);
+    await page.locator('#app-view').waitFor({ state: 'visible' });
+    await initialSettled;
+    // Drain microtasks so refresh()'s Promise.all finally block clears inFlightRefresh under frozen clock
+    await page.evaluate(async () => { for (let i = 0; i < 8; i += 1) await Promise.resolve(); });
+    assert.equal(failedCount, 1, 'initial bootstrap /api/devices must have executed and received 503');
+    assert.equal(retryCount, 0);
+    assert.equal(await page.evaluate(() => window.DeviceControlUi.getDevices().length), 0);
+
+    failDevices = false;
+    const devicesToggle = page.locator('[data-sidebar-disclosure="devices"]');
+    await devicesToggle.click();
+    await page.locator('.sidebar-device-type-group[data-device-type="mobile_robot"] .sidebar-device-row[data-device-id="rover-dell-7400"]').waitFor({ state: 'visible' });
+    assert.equal(retryCount, 1, 'expanding empty Devices after initial 503 must trigger exactly one retry');
+  } finally {
+    await retryCtx.close();
+  }
+  assert.deepEqual(site.unexpected, []);
+});
