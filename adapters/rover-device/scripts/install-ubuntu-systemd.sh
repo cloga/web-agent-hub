@@ -38,15 +38,20 @@ import { parseEnv } from 'node:util';
 const [file, gateway] = process.argv.slice(2);
 let text = readFileSync(file, 'utf8');
 const env = parseEnv(text);
-const gatewayHost = existsSync(gateway) ? parseEnv(readFileSync(gateway, 'utf8')).HUB_HOST_TOKEN : '';
+const paired = existsSync(gateway) ? parseEnv(readFileSync(gateway, 'utf8')) : {};
 function set(key, value) {
   if (env[key] === value) return;
   text = text.replace(new RegExp(`^\\s*${key}\\s*=.*$`, 'gm'), '');
   text = `${text.trimEnd()}\n${key}=${value}\n`;
 }
 const token = env.ROVER_LOCAL_CONTROL_TOKEN;
-if (!token || /\s/u.test(token) || token === env.HUB_HOST_TOKEN || token === gatewayHost) {
+if (!token || /\s/u.test(token) || token === env.HUB_HOST_TOKEN || token === paired.HUB_HOST_TOKEN) {
   set('ROVER_LOCAL_CONTROL_TOKEN', randomBytes(32).toString('hex'));
+} else if (!env.ROVER_LAN_URL && paired.ROVER_LOCAL_CONTROL_TOKEN === token
+  && paired.STACKCHAN_ROVER_CONTROL_URL === `http://127.0.0.1:${env.ROVER_LOCAL_CONTROL_PORT}`
+  && /^http:\/\/(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+:\d+\/?$/.test(paired.STACKCHAN_LAN_URL)
+  && URL.canParse(paired.STACKCHAN_LAN_URL)) {
+  set('ROVER_LAN_URL', new URL(paired.STACKCHAN_LAN_URL).origin);
 }
 set('ROVER_LOCAL_CONTROL_HOST', '127.0.0.1');
 const port = env.ROVER_LOCAL_CONTROL_PORT;

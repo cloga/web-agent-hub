@@ -194,7 +194,7 @@ test('drive renews through the full bounded duration and stops exactly at the de
   ]) {
     calls.length = 0;
     const result = await drive(requested, watchdog);
-    assert.deepEqual(result.data, { durationMs: total, effectiveDurationMs: total, watchdogTimeoutMs: slice });
+    assert.deepEqual(result.data, { durationMs: total, effectiveDurationMs: total, watchdogTimeoutMs: slice, chassisRttMs: 0 });
     let elapsed = 0;
     while (total - elapsed > slice) {
       const count = calls.length;

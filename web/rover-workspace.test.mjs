@@ -233,7 +233,7 @@ function roverFixture(t) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
   const win = createMiniDom(), doc = createMiniDom();
   vm.runInNewContext(readRoverSource(), {
-    window: win, document: doc, Date, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+    window: win, document: doc, Date, setTimeout, clearTimeout, setInterval, clearInterval, AbortController, URL,
   });
   t.after(() => win.RoverWorkspaceUi.stopAll());
   const mount = (deviceId, ctx) => {
@@ -250,6 +250,62 @@ function roverFixture(t) {
   };
   return { win, doc, mount, advance };
 }
+
+test('cloud receipts win before POST or during a stalled poll, match all IDs and compare measured RTT via a private launcher', async t => {
+  const { win, mount, advance } = roverFixture(t);
+  const queued = Promise.withResolvers();
+  let polls = 0, signal;
+  const { card, forward } = mount('A', {
+    sendCommand: () => queued.promise,
+    fetchImpl: async (url, opts) => {
+      if (url === '/api/devices') return { ok: false };
+      polls++;
+      signal = opts.signal;
+      return new Promise(() => {});
+    },
+  });
+  const update = lanUrl => win.RoverWorkspaceUi.updateDevice({ deviceId: 'A', online: true, kind: 'mobile_robot', lanUrl });
+  const links = () => card.querySelectorAll('*').filter(n => n.tagName === 'A' && !n.hidden);
+  for (const url of ['https://example.org', 'http://localhost', 'http://user@10.1.2.3:18790', 'http://10.1.2.3/?token=bad']) {
+    update(url);
+    assert.equal(links().length, 0);
+  }
+  update('http://192.168.1.20:18790');
+  assert.equal(links()[0].href, 'http://192.168.1.20:18790/rover');
+  assert.equal(links()[0].rel, 'noopener noreferrer');
+  const push = (fields = {}, from = 'server') => win.RoverCommandUi.handleReceiptFrame({ from, data: {
+    type: 'device.command.result', deviceId: 'A', commandId: 'cmd_a', action: 'drive', ok: true,
+    data: { chassisRttMs: 12 }, ...fields,
+  } });
+  forward.click();
+  await advance(65);
+  push();
+  queued.resolve({ ok: true, commandId: 'cmd_a' });
+  await advance(200);
+  assert.equal(polls, 0);
+  const rtt = card.querySelectorAll('*').find(n => n.dataset.roverRtt);
+  assert.match(rtt.textContent, /推送.*65 ms.*12 ms/);
+  assert.match(links()[0].href, /#cloudMs=65$/);
+  const { forward: next, card: second } = mount('B', {
+    sendCommand: () => ({ ok: true, commandId: 'cmd_b' }), receiptPollMs: 10,
+    fetchImpl: async (url, opts) => {
+      if (url === '/api/devices') return { ok: false };
+      signal = opts.signal;
+      return new Promise(() => {});
+    },
+  });
+  next.click();
+  await advance(20);
+  push({ commandId: 'cmd_b' });
+  push({ deviceId: 'B', action: 'stop', commandId: 'cmd_b' });
+  push({ deviceId: 'B', commandId: 'cmd_b' }, 'group');
+  await advance(1);
+  assert.equal(signal.aborted, false);
+  push({ deviceId: 'B', commandId: 'cmd_b', ok: false, errorCode: 'ROVER_LOW_BATTERY' });
+  await advance(1);
+  assert.equal(signal.aborted, true);
+  assert.match(second.querySelectorAll('*').find(n => n.dataset.roverStatus).textContent, /ROVER_LOW_BATTERY/);
+});
 
 test('multi-rover keyboard refuses ambiguity, transfers a hold safely and targets only the selected cockpit', async t => {
   const { doc, mount, advance } = roverFixture(t);

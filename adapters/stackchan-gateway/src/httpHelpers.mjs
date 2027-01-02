@@ -589,7 +589,7 @@ export function createGatewayHttpHandler({
   unbindWerewolf,
   homework = null,
   musicOutput = null, neteaseMusic = null, homeAssistant = null, weatherGet = null, tvVideoRouter = null,
-  stage, speak, setSpeechProvider,
+  stage, rover = null, speak, setSpeechProvider,
   capturePhoto,
   emoteMove,
   moveHead, setLed, setVolume, controlDeviceReboot,
@@ -615,6 +615,7 @@ export function createGatewayHttpHandler({
       return sendJson(res, 400, { ok: false, error: 'Bad Request' });
     }
     const { pathname } = reqUrl;
+    if (rover && (pathname === '/rover' || pathname.startsWith('/rover/'))) return rover.serve(req, res, reqUrl, { sendStatic, sendJson });
     if (screenImage && pathname.startsWith('/screen-image/')) return screenImage.serve(req, res);
     if (screens && (pathname.startsWith('/tv-screen-image/') || pathname.startsWith('/tv-camera-stream/'))) return screens.serve(req, res);
     if (screens && pathname.startsWith('/stage/camera-feed/')) return checkStageAuth(req, reqUrl)

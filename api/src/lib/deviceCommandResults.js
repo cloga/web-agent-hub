@@ -254,6 +254,9 @@ function roverData(action, raw) {
   const data = {};
   if (['t1', 't13', 't132'].includes(raw.protocol)) data.protocol = raw.protocol;
   if (raw.httpStatus === 200) data.httpStatus = 200;
+  if (Number.isInteger(raw.chassisRttMs) && raw.chassisRttMs >= 0 && raw.chassisRttMs <= 60000) {
+    data.chassisRttMs = raw.chassisRttMs;
+  }
   if (action === 'set_oled' && Number.isInteger(raw.lineNum) && raw.lineNum >= 0 && raw.lineNum <= 3) data.lineNum = raw.lineNum;
   for (const key of ['io4', 'io5', 'pwm']) {
     if (Number.isInteger(raw[key]) && raw[key] >= 0 && raw[key] <= 255) data[key] = raw[key];
@@ -378,6 +381,17 @@ function recentRoverTraces(record, now) {
   return record.kind === 'mobile_robot' ? { commandTraces: liveTraces(record, now).slice(-5) } : {};
 }
 
+function commandRequester(memberId) {
+  return memberId ? `member_${createHash('sha256').update(memberId).digest('hex').slice(0, 16)}` : '';
+}
+
+function newRoverCompletions(previous, record) {
+  if (record.kind !== 'mobile_robot') return [];
+  const active = new Set((previous?.commandTraces || []).filter(t => ['pending', 'in_progress'].includes(t.status))
+    .map(t => t.commandId));
+  return record.commandTraces.filter(t => t.status === 'completed' && t.requestedBy && active.has(t.commandId)).slice(-8);
+}
+
 function enqueueCommandState(record, command, maxPending, now) {
   const { commandId, action, createdAt, payload, requestedBy } = command;
   const pendingCommands = (record.pendingCommands || []).filter(c => isCommandFresh(c, now)
@@ -395,7 +409,7 @@ function enqueueCommandState(record, command, maxPending, now) {
   if (action === 'ptz_control' && ['up', 'down', 'left', 'right', 'stop'].includes(payload.move)) payloadSummary.move = payload.move;
   traces.push({
     commandId, deviceId: record.deviceId, action, payloadSummary,
-    requestedBy: requestedBy ? `member_${createHash('sha256').update(requestedBy).digest('hex').slice(0, 16)}` : '',
+    requestedBy: commandRequester(requestedBy),
     createdAt, deliveredAt: null, completedAt: null, status: 'pending', ok: null, errorCode: '', error: '', data: {},
   });
   return { pendingCommands, commandTraces: traces.slice(-MAX_COMMAND_TRACES) };
@@ -464,6 +478,6 @@ module.exports = {
   sanitizeCaptureUploadGrant,
   sanitizeCommandResultsInput,
   mergeCommandResults,
-  isCommandFresh, enqueueCommandState, heartbeatCommandState, recentRoverTraces, liveTraces,
+  isCommandFresh, commandRequester, newRoverCompletions, enqueueCommandState, heartbeatCommandState, recentRoverTraces, liveTraces,
   findCommandResultInRecords,
 };

@@ -1,7 +1,8 @@
 'use strict';
 
 const { app } = require('@azure/functions');
-const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
+const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode, findMemberById, loadMembers } = require('../lib/auth');
+const { commandRequester } = require('../lib/deviceCommandResults');
 const { ROLES, sanitizeId, resolveServerProtocolCap, negotiateProtocol } = require('../lib/protocol');
 const { handlePingDevice: handlePingDeviceCore } = require('../lib/reachabilityPing');
 const { getStore } = require('../lib/store');
@@ -65,6 +66,21 @@ async function resolveCallerMemberForDevices(request, store, sessionIdHint = '')
   return member ? { member, viaHost: true, hostId: hostAuth.hostId, sessionId: sid, session } : null;
 }
 
+async function pushRoverReceipts(traces) {
+  // Traces keep pseudonyms, not raw routing IDs. Never trust a device-supplied recipient.
+  const members = new Map(loadMembers().map(({ memberId }) => [commandRequester(memberId), memberId]));
+  const signal = AbortSignal.timeout(3000);
+  await Promise.all(traces.map(async ({ requestedBy, deviceId, commandId, action, ok, errorCode, error, data, completedAt }) => {
+    const memberId = members.get(requestedBy);
+    if (!memberId) return;
+    const result = await sendToUser({
+      userId: `member:${memberId}`, signal,
+      message: { type: 'device.command.result', deviceId, commandId, action, ok, errorCode, error, data, completedAt },
+    });
+    if (!result.sent && result.status) console.warn('[devices] receipt push HTTP failure; polling remains active', result.status);
+  }));
+}
+
 async function handlePostDeviceHeartbeat(request) {
   const store = getStore();
   const hostAuth = await authenticateHostRequestAsync(request, store, process.env);
@@ -85,6 +101,9 @@ async function handlePostDeviceHeartbeat(request) {
   const result = await recordDeviceHeartbeat(store, { hostId: hostAuth.hostId, body, egressIp });
   if (!result.ok) {
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
+  }
+  if (result.completedCommands.length && process.env.WEB_PUBSUB_CONNECTION_STRING) {
+    void pushRoverReceipts(result.completedCommands).catch(() => console.warn('[devices] receipt push unavailable; polling remains active'));
   }
   const deviceUpgradeHealth = result.device?.updateStatus?.upgradeHealth;
   if (deviceUpgradeHealth) {

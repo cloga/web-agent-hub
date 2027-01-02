@@ -8,6 +8,12 @@ Install [rover-device](../rover-device/README.md) first, then rerun the Ubuntu g
 
 Layer 1 handles explicit requests such as `小车停下`, `小车前进十厘米`, `小车右转三十度`, `小车慢一点`, `小车状态` and `小车开灯` without an LLM. Within 20 seconds on the same device, use `快一点`, `慢一点`, `后退` or `停一下`. Speed selects the next motion (slow/normal/fast); no movement is queued. Stop takes precedence over media. Each request sends at most one 1.5 s drive. Longer targets are capped and announced; distance is a calibrated estimate and angles are IMU measurements only. Unconfirmed motions are not retried.
 
+## LAN rover console
+
+With the same loopback client enabled, open `http://<private-gateway-ip>:18790/rover` directly or use the Hub rover card after setting [ROVER_LAN_URL](../rover-device/README.md#local-stackchan-control). Use only on a trusted private network: HTTP is unencrypted and any direct LAN peer can obtain its own one-use, peer-bound page credential. Do not expose or tunnel the service. The page uses only same-origin assets and `/rover/ws`. A new controller stops and replaces the previous one. Reload to obtain a fresh lease after 30 minutes.
+
+Hold a direction or WASD/arrow key to send 350 ms slices every 120 ms; switch to step mode for a 180 ms move. Release, focus loss, disconnect and the independent 450 ms gateway deadman request immediate stop. Space or the red button always takes priority. On connection loss, check the chassis and use the Hub link; motion is never transferred or replayed. The launcher passes only the previous cloud RTT in the URL fragment for comparison. Command round trips include receipt delivery; the chassis time measures the hardware request alone.
+
 ## Voice tool latency
 
 `fast` and `balanced` request `none` where supported (e.g. DeepSeek Flash) and the model minimum otherwise (e.g. `low` on Gemini 4 Neon). This mapping does not count as a retry or pin the turn. E2E telemetry prefers response evidence, then the applied configuration, over the preset. `auto` after a rejected setting means the adapter removed the override, not that thinking was disabled.

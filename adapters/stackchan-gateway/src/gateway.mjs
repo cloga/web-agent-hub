@@ -14,6 +14,7 @@ import { createScreenImage } from './screenImage.mjs';
 import { createScreenTargets } from './screenTargets.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
 import { createStageHub } from './stageHub.mjs';
+import { createRoverLanBridge } from './roverLanBridge.mjs';
 import { recordGatewayE2eTurn } from './e2eTelemetry.mjs';
 import { createLogRingBuffer } from './logRing.mjs';
 import { createLanPresenceProbe } from './lanPresence.mjs';
@@ -450,7 +451,9 @@ export function createStackChanGateway(options = {}) {
     spawnImpl: options.tvCameraSpawn, verifyDelayMs: options.tvCameraVerifyDelayMs,
     fetchAttachment: hubClient.fetchScreenAttachment, logger,
   });
+  const rover = createRoverLanBridge({ client: options.localRoverClient, hubUrl, controlToken: cleanControlToken, logger });
   const handleHttpRequest = createGatewayHttpHandler({
+    rover,
     screenImage: { serve: screenImage.serve, showImage: screens.showLocalImage }, screens,
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     isDraining: () => draining, forwardDeviceControl,
@@ -475,14 +478,16 @@ export function createStackChanGateway(options = {}) {
     pingIntervalMs: wsPingIntervalMs,
     maxMissedPongs: wsMaxMissedPongs,
     acceptUpgrade: () => !draining,
-    pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws' || p === '/stage/ws' || p === '/mobile/ws',
+    pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws' || p === '/stage/ws' || p === '/mobile/ws' || (rover && p === '/rover/ws'),
     authenticate: (req, url) => {
+      if (url.pathname === '/rover/ws') return rover.authorize(req, url);
       if (url.pathname === '/mobile/ws') return checkMobileWsAuth(req, url, { mobileToken: cleanMobileToken, controlToken: cleanControlToken });
       if (url.pathname === '/stage/ws') return checkStageAuth(req, url) ? { authenticated: true, stage: true } : false;
       return checkDeviceWsAuth(req, url, { deviceToken: cleanDeviceToken, controlToken: cleanControlToken });
     },
   });
   wss.on('connection', (conn) => {
+    if (conn.url.pathname === '/rover/ws') return rover.connect(conn);
     if (conn.url.pathname === '/mobile/ws') return mobileVoice.handleWsConnection(conn);
     handleWsConnection(conn);
   });
@@ -531,6 +536,7 @@ export function createStackChanGateway(options = {}) {
   });
   const stop = ({ reason, drainTimeoutMs = 0 } = {}) => (stopPromise ??= (async () => {
     draining = true;
+    await rover?.close();
     asrAudioCapture.close();
     if (reason === 'rolling_drain' && Number.isFinite(drainTimeoutMs) && drainTimeoutMs > 0) {
       const deadline = performance.now() + drainTimeoutMs;

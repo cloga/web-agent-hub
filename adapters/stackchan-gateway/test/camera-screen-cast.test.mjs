@@ -134,9 +134,10 @@ test('rover and gateway installers share only a dedicated loopback token and res
   const again = install('rover-device');
   assert.ok(again.ROVER_LOCAL_CONTROL_TOKEN === token);
   assert.equal(again.ROVER_LINEAR_CALIBRATION_SCALE, '1.4');
-  const gateway = install('stackchan-gateway', '--host-token', randomUUID());
+  const gateway = install('stackchan-gateway', '--host-token', randomUUID(), '--lan-ip', '192.168.1.20');
   assert.equal(gateway.STACKCHAN_ROVER_CONTROL_URL, 'http://127.0.0.1:18794');
   assert.ok(gateway.ROVER_LOCAL_CONTROL_TOKEN === token && gateway.HUB_HOST_TOKEN !== host);
+  assert.equal(install('rover-device').ROVER_LAN_URL, 'http://192.168.1.20:18790');
   assert.ok(install('stackchan-gateway').ROVER_LOCAL_CONTROL_TOKEN === token);
   write('rover-device', { ...again, ROVER_LOCAL_CONTROL_TOKEN: host });
   assert.ok(!install('stackchan-gateway').ROVER_LOCAL_CONTROL_TOKEN);

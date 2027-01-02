@@ -14,7 +14,7 @@ const { screenGrants } = require('./deviceScreenImage');
 const { cameraMetadata, scopeCameraCommand, deliverCameraCommand } = require('./deviceScreenPush');
 const {
   CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, findCommandResultInRecords,
-  isCommandFresh, enqueueCommandState, heartbeatCommandState, recentRoverTraces, liveTraces,
+  isCommandFresh, enqueueCommandState, heartbeatCommandState, newRoverCompletions, recentRoverTraces, liveTraces,
 } = require('./deviceCommandResults');
 const { sanitizeUpdateStatus, sanitizeAsrHealth, emitDeviceHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
@@ -514,13 +514,12 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     registry.devices[deviceId] = record;
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
       await emitDeviceHeartbeatAnomalies(store, { existing, record, now });
-      const projected = projectDevice(record, now);
-      const allDevices = Object.values(registry.devices).map((r) => projectDevice(r, now));
       return {
         ok: true,
-        device: projected,
+        device: projectDevice(record, now),
+        completedCommands: newRoverCompletions(existing, record),
         commands: commands.map(cmd => deliverCameraCommand(cmd, registry.devices, record, now - DEVICE_ONLINE_WINDOW_MS)),
-        allDevices,
+        allDevices: Object.values(registry.devices).map(r => projectDevice(r, now)),
         ...(restoreConfig ? { restoreConfig } : {}),
       };
     }
