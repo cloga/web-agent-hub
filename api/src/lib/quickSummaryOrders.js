@@ -4,12 +4,17 @@ const { normalizeGithubRepo } = require('./githubRepoAddress');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { isHostOnline } = require('./hostCapacity');
 const { PROJECT_COORDINATOR_ROLE } = require('./protocol');
-const { classifyWorkOrder } = require('./workOrderInbox');
+const { classifyWorkOrder, isInternalWorkOrder, isStopped } = require('./workOrderInbox');
+const { isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
 
 function bucket(order) {
+  if (order.closed === true || order.closedAt || order.humanResolvedAt || isStopped(order)
+    || isRetiredWorkOrder(order)) return 'closed';
+  const state = classifyWorkOrder(order);
+  // A bare blocked status also lands in the completed digest; distinguish it from a settled delivery.
+  if (state === 'completed_digest' && (order.verificationStatus === 'verified' || isCurrentMergedDelivery(order))) return 'closed';
   if (['blocked', 'queued_blocked', 'escalated'].includes(order.status)) return 'blocked';
   if (['queued', 'waiting', 'pending'].includes(order.status)) return 'pending';
-  const state = classifyWorkOrder(order);
   return state === 'needs_decision' ? 'pending' : state === 'in_flight' ? 'active' : 'closed';
 }
 
@@ -27,7 +32,7 @@ async function orderSummary({ sessions, member, store, nodes, canMemberSeeWorkOr
     for (const orders of lists) {
       if (orders.length >= 100) truncated = true;
       for (const order of orders) {
-        if (!canMemberSeeWorkOrder(member, order, nodes)) continue;
+        if (isInternalWorkOrder(order) || !canMemberSeeWorkOrder(member, order, nodes)) continue;
         const status = bucket(order);
         counts[status]++;
         if (status !== 'closed') items.push({ id: order.workOrderId, status, at: Date.parse(order.updatedAt || order.createdAt) || 0 });

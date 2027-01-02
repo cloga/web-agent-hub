@@ -2,9 +2,16 @@
 
 const { buildTelemetrySummary, normalizeFinishReason } = require('./turnTelemetryLedger');
 const { summarizeLatencySeries } = require('./deviceE2eTelemetry');
+const { sanitizeEscalationModelId } = require('./adaptiveModelEscalation');
 
 const ratio = (n, total) => total ? Math.round(n / total * 10000) / 10000 : null;
-const model = value => typeof value === 'string' && /^[a-z0-9][a-z0-9._:-]{0,47}$/.test(value) ? value : 'unknown';
+
+function model(value) {
+  const id = sanitizeEscalationModelId(value);
+  if (!id || id.includes('//') || id.includes('..') || /^(?:constructor|prototype)$/i.test(id)
+    || /(?:^|\/)(?:sk-|ak-|eyJ|bearer[-_]|gh[pousr]_|github_pat_)/i.test(id)) return 'unknown';
+  return id;
+}
 
 function topCounts(values, limit = 8) {
   const counts = new Map();

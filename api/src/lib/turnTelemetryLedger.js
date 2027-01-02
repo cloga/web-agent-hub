@@ -6,6 +6,7 @@ const { JOURNAL_WARNING_BYTES } = require('./phaseRolloverPolicy');
 const { sanitizeId } = require('./protocol');
 const { safeToolIdentifier } = require('./toolTelemetry');
 const { sanitizeEscalationMeta } = require('./adaptiveModelEscalation');
+const { MAX_MODEL_ID_LENGTH } = require('./modelPolicy');
 
 const TURN_RETENTION_MS = 30 * 86400000;
 const EVENT_RETENTION_MS = 14 * 86400000;
@@ -34,6 +35,11 @@ function safeShortString(value, limit = 80) {
   if (typeof value !== 'string') return '';
   const cleaned = redact(value, limit).replace(/[\r\n\t]+/g, ' ').trim();
   return cleaned.slice(0, limit);
+}
+
+function telemetryModel(value) {
+  return typeof value === 'string' && value.length <= MAX_MODEL_ID_LENGTH
+    ? safeShortString(value, MAX_MODEL_ID_LENGTH) : '';
 }
 
 function safeIdField(value, maxLen = 128) {
@@ -197,8 +203,8 @@ function sanitizeTurnTelemetryRecord(input, now = Date.now()) {
     adapterType: normalizeAdapterType(src.adapterType),
     adapterVersion: safeShortString(src.adapterVersion, 40),
     storageMode: normalizeStorageMode(src.storageMode),
-    modelRequested: safeShortString(src.modelRequested, 80),
-    modelObserved: safeShortString(src.modelObserved, 80),
+    modelRequested: telemetryModel(src.modelRequested),
+    modelObserved: telemetryModel(src.modelObserved),
     ...(escalationMeta ? { escalationMeta } : {}),
     reasoningEffort: safeShortString(src.reasoningEffort, 32),
     ...(src.effortFallback === true ? { effortFallback: true } : {}),

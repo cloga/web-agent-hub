@@ -27,6 +27,11 @@ function safeStr(value, max = 120) {
   return cleaned ? cleaned.slice(0, max) : null;
 }
 
+export function telemetryModelId(value) {
+  // Truncating two model variants to the same prefix corrupts routing counts.
+  return typeof value === 'string' && value.length <= 120 ? safeStr(value) : null;
+}
+
 function safeToken(value, max = 64) {
   if (typeof value !== 'string') return null;
   const cleaned = value.replace(/[^a-zA-Z0-9._:/-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
@@ -281,8 +286,8 @@ export function buildTurnTelemetryPayload(ctx = {}) {
     adapterType: safeStr(ctx.adapterType || tel.adapterType, 40) || '',
     adapterVersion: safeStr(ctx.adapterVersion || tel.adapterVersion, 40) || '',
     storageMode,
-    modelRequested: safeStr(ctx.modelRequested || tel.requestedModel, 80),
-    modelObserved: safeStr(ctx.modelObserved || tel.effectiveModel, 80),
+    modelRequested: telemetryModelId(ctx.modelRequested || tel.requestedModel),
+    modelObserved: telemetryModelId(ctx.modelObserved || tel.effectiveModel),
     reasoningEffort: safeStr(ctx.reasoningEffort || tel.effectiveEffort || tel.configuredEffort || tel.requestedEffort, 32),
     agentMode: safeStr(ctx.agentMode || tel.effectiveAgentMode || tel.requestedAgentMode, 40),
     finishReason,

@@ -14,7 +14,7 @@ import {
   sanitizeRelayAdapterLabel,
   sanitizeRelayHttpUrl,
 } from './relayHistory.mjs';
-import { emitTurnTelemetryBeacon, extractSessionUsage } from './telemetry.mjs';
+import { emitTurnTelemetryBeacon, extractSessionUsage, telemetryModelId } from './telemetry.mjs';
 
 export {
   buildRelayReasoningMeta,
@@ -651,7 +651,9 @@ export const relayMethods = {
         ? { copilotUsage: result.copilotUsage } : {}),
     };
     const terminalMark = waiting ? '?' : (deliveryFields?.deliveryState === 'has_result' ? '✓' : '!');
-
+    // Display fields are shortened to 80 characters before this call; use the source IDs for telemetry.
+    const modelRequested = telemetryModelId(payload.model ?? requestedModel);
+    const modelObserved = telemetryModelId(result?.effectiveModel ?? confirmedModel);
     if (this._isRelayOnlyTurn(payload, sessionId)) {
       if (effectiveExternalSessionId) {
         this._setRelayExternalSessionId(sessionId, effectiveExternalSessionId);
@@ -715,7 +717,7 @@ export const relayMethods = {
         ...(relayReasoningMeta ? { reasoningMeta: relayReasoningMeta } : {}),
         relayOnly: true,
       });
-      void emitTurnTelemetryBeacon(this, { sessionId, turnId, storageMode: 'relay', modelRequested: requestedModel, modelObserved: confirmedModel, finishReason: 'completed', durationMs, turnTelemetry: doneTurnTelemetry, toolTrace });
+      void emitTurnTelemetryBeacon(this, { sessionId, turnId, storageMode: 'relay', modelRequested, modelObserved, finishReason: 'completed', durationMs, turnTelemetry: doneTurnTelemetry, toolTrace });
       activeState?.rearviewChain?.close(terminalMark);
       return;
     }
@@ -746,8 +748,8 @@ export const relayMethods = {
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...nativeContextReceiptFields(nativeContextEligible, result),
-        ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
-        ...(requestedModel ? { requestedModel } : {}),
+        ...(modelObserved ? { effectiveModel: modelObserved } : {}),
+        ...(modelRequested ? { requestedModel: modelRequested } : {}),
         modelConfirmed,
         ...deliveryFields,
       }, waiting ? waitPersistOptions : { maxAttempts: 5, baseDelayMs: 1000 });
