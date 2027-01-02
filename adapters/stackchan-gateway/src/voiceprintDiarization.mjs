@@ -4,6 +4,7 @@ import {
 } from './voiceprintAdaptive.mjs';
 
 export const MAX_VOICEPRINT_AUDIO_MS = 12_000;
+export const MAX_TURN_VOICEPRINT_AUDIO_MS = 45_000;
 export const MAX_DIARIZATION_SEGMENTS = 8;
 export const SHORT_VOICEPRINT_TURN_MS = 1800;
 const FRAME_MS = 30;
@@ -85,13 +86,31 @@ function voicedRegions(pcm, sampleRate, frameBytes, minRms, durationMs, utteranc
   });
 }
 
-function planWindows(regions, splitAt) {
-  const complete = regions.length <= MAX_DIARIZATION_SEGMENTS;
-  const selected = complete ? regions : Array.from({ length: MAX_DIARIZATION_SEGMENTS },
+function mergeClosestRegions(regions) {
+  const merged = regions.slice();
+  while (merged.length > MAX_DIARIZATION_SEGMENTS) {
+    let best = 0, minGap = Infinity, minSpan = Infinity;
+    for (let i = 0; i < merged.length - 1; i++) {
+      const gap = merged[i + 1].start - merged[i].end;
+      const span = merged[i + 1].end - merged[i].start;
+      if (gap < minGap || (gap === minGap && span < minSpan)) {
+        best = i;
+        minGap = gap;
+        minSpan = span;
+      }
+    }
+    merged.splice(best, 2, { start: merged[best].start, end: merged[best + 1].end });
+  }
+  return merged;
+}
+
+function planWindows(regions, splitAt, { enrollment, durationMs }) {
+  const complete = !enrollment || regions.length <= MAX_DIARIZATION_SEGMENTS;
+  const selected = complete ? mergeClosestRegions(regions) : Array.from({ length: MAX_DIARIZATION_SEGMENTS },
     (_, i) => regions[Math.round(i * (regions.length - 1) / (MAX_DIARIZATION_SEGMENTS - 1))]);
   const plans = selected.map(({ start, end }) => ({
     start, end, count: 1,
-    max: end - start >= splitAt ? Math.ceil((end - start - WINDOW_MS) / WINDOW_STEP_MS) + 1 : 1,
+    max: end - start >= splitAt ? Math.max(2, Math.ceil((end - start - WINDOW_MS) / WINDOW_STEP_MS) + 1) : 1,
   }));
   for (let left = MAX_DIARIZATION_SEGMENTS - plans.length; left > 0; left--) {
     const next = plans.reduce((best, plan) => plan.count < plan.max
@@ -101,7 +120,7 @@ function planWindows(regions, splitAt) {
   }
 
   const windows = plans.flatMap(({ start, end, count }, group) => {
-    const width = count === 1 ? end - start : WINDOW_MS;
+    const width = Math.min(end - start, Math.max(WINDOW_MS, Math.ceil((end - start) / count)));
     const step = count === 1 ? 0 : (end - start - width) / (count - 1);
     return Array.from({ length: count }, (_, i) => {
       const from = Math.round(start + i * step);
@@ -114,7 +133,23 @@ function planWindows(regions, splitAt) {
     const prev = windows[i - 1], curr = windows[i];
     if (prev.group === curr.group && prev.to > curr.from) curr.startMs = prev.endMs = Math.round((prev.to + curr.from) / 2);
   }
-  return { windows, complete };
+  // A wide or merged embedding can hide a short second voice. Recheck the
+  // original speech locally, without adding wire segments or counting time twice.
+  const checks = [];
+  if (!enrollment && windows.length > 1) {
+    const longTurn = durationMs > MAX_DIARIZATION_SEGMENTS * WINDOW_MS;
+    for (const { start, end } of regions) {
+      const count = Math.ceil((end - start) / WINDOW_MS);
+      const plan = plans.find((p) => p.start === start && p.end === end);
+      if (plan && (plan.count >= count || (!longTurn && plan.max === 1))) continue;
+      for (let i = 0; i < count; i++) {
+        const from = Math.round(start + (end - start) * i / count);
+        const to = Math.round(start + (end - start) * (i + 1) / count);
+        checks.push({ from, to, startMs: from, endMs: to });
+      }
+    }
+  }
+  return { windows, checks, complete };
 }
 
 function monoSlice(pcm, sampleRate, frameBytes, from, to) {
@@ -129,25 +164,29 @@ export async function extractVoiceprintSegments(audio, { sampleRate, utterances,
   const { pcm, sampleRate: rate, channels, original } = readPcm(audio, sampleRate);
   const frameBytes = channels * 2;
   const totalMs = Math.floor(pcm.length / frameBytes) * 1000 / rate;
-  const durationMs = Math.round(Math.min(MAX_VOICEPRINT_AUDIO_MS, totalMs));
+  const maxAudioMs = enrollment ? MAX_VOICEPRINT_AUDIO_MS : MAX_TURN_VOICEPRINT_AUDIO_MS;
+  const durationMs = Math.round(Math.min(maxAudioMs, totalMs));
+  const tooLong = totalMs > maxAudioMs;
   const splitAt = enrollment ? SHORT_VOICEPRINT_TURN_MS : 2600;
   const regions = durationMs >= 2 * MIN_VOICED_MS
     ? voicedRegions(pcm, rate, frameBytes, minRms, Math.min(durationMs, totalMs), utterances) : [];
-  const { windows, complete } = planWindows(regions, splitAt);
+  const { windows, checks, complete } = planWindows(regions, splitAt, { enrollment, durationMs });
   const whole = windows.length < 2;
-  const samples = [];
-  for (const window of whole ? [{ from: 0, to: durationMs, startMs: 0, endMs: durationMs, group: 0 }] : windows) {
-    const input = whole && original && channels === 1 && totalMs <= MAX_VOICEPRINT_AUDIO_MS
+  const analyze = async (window) => {
+    const input = whole && original && channels === 1 && !tooLong
       ? original : monoSlice(pcm, rate, frameBytes, window.from, window.to);
     const extracted = await extract(input, rate);
     const vec = extracted?.ok && Array.isArray(extracted.embedding) ? l2Norm(extracted.embedding.map(Number)) : [];
-    samples.push({
+    return {
       ...window, durationMs: window.endMs - window.startMs, analysisMs: window.to - window.from,
       embedding: vec.some(Boolean) ? vec : null, rms: Number(extracted?.rms) || 0, voicedFrames: Number(extracted?.voicedFrames) || 0,
-    });
-  }
-  const tooLong = totalMs > MAX_VOICEPRINT_AUDIO_MS;
-  return { durationMs, samples, complete: complete && !tooLong, tooLong };
+    };
+  };
+  const samples = [], localChecks = [];
+  const primary = whole ? [{ from: 0, to: durationMs, startMs: 0, endMs: durationMs, group: 0 }] : windows;
+  for (const window of primary) samples.push(await analyze(window));
+  for (const window of checks) localChecks.push(await analyze(window));
+  return { durationMs, samples, localChecks, complete: complete && !tooLong, tooLong };
 }
 
 function scoreSample(sample, profiles, { minScore, minFloor, minRms, minMargin }) {
@@ -208,18 +247,22 @@ function isTransitionWindow(scored, index) {
     && before.group === mid.group && after.group === mid.group && before.to > mid.from && mid.to > after.from;
 }
 
-export function resolveVoiceprintTurn({ samples, complete }, profiles, options) {
+export function resolveVoiceprintTurn({ samples, localChecks = [], complete }, profiles, options) {
   const scored = samples.map((sample) => scoreSample(sample, profiles, options));
+  const checks = localChecks.map((sample) => scoreSample(sample, profiles, options));
+  const all = scored.concat(checks);
   const strongest = scored.reduce((a, b) => b.score > a.score ? b : a);
   const hits = scored.filter((sample) => sample.matched);
-  const ambiguous = scored.find((sample, i) => sample.reason === 'ambiguous_speaker' && !isTransitionWindow(scored, i));
+  const ambiguous = scored.find((sample, i) => sample.reason === 'ambiguous_speaker' && !isTransitionWindow(scored, i))
+    || checks.find((sample) => sample.reason === 'ambiguous_speaker');
   const distinct = new Set(hits.map((sample) => sample.bestProfile.id)).size;
-  const mixed = distinct < 2 && hasDissimilarPair(scored);
-  const partial = hits.length > 0 && !complete;
+  const mixed = distinct < 2 && (hasDissimilarPair(all)
+    || checks.some((sample) => sample.matched && sample.bestProfile.id !== hits[0]?.bestProfile.id));
+  const partial = hits.length > 0 && (!complete || checks.some((sample) => !sample.matched));
   const multiSpeaker = distinct > 1 && !ambiguous;
   const singleMatch = distinct === 1 && !ambiguous && !mixed && !partial;
   const representative = singleMatch ? hits.reduce((a, b) => b.score > a.score ? b : a)
-    : ambiguous || (mixed ? scored.reduce((a, b) => b.score < a.score ? b : a) : strongest);
+    : ambiguous || (mixed ? all.reduce((a, b) => b.score < a.score ? b : a) : strongest);
   const sticky = !singleMatch && !multiSpeaker && !mixed && !ambiguous && complete && scored.length === 1
     && options.stickyFallback(representative);
   if (sticky) Object.assign(representative, { matched: true, reason: 'sticky_followup' });
@@ -227,14 +270,14 @@ export function resolveVoiceprintTurn({ samples, complete }, profiles, options) 
   const speakers = speakerDetails(scored);
   const cleanMatch = singleMatch && hits.length === scored.length ? representative : null;
   // The display score is the strongest rounded hit. Attest the conservative bounds instead.
-  const score = Math.min(1, ...scored.map((s) => s.score));
-  const secondBestScore = profiles.length > 1 ? Math.max(...scored.map((s) => s.secondBestScore)) : null;
+  const score = Math.min(1, ...all.map((s) => s.score));
+  const secondBestScore = profiles.length > 1 ? Math.max(...all.map((s) => s.secondBestScore)) : null;
   return {
     cleanMatch, sticky, representative,
     evidence: {
       complete: complete && Boolean(cleanMatch), score, secondBestScore,
       margin: secondBestScore === null ? null : score - secondBestScore,
-      effectiveMinScore: Math.max(...scored.map((s) => s.effectiveMinScore)),
+      effectiveMinScore: Math.max(...all.map((s) => s.effectiveMinScore)),
     },
     voicedDurationMs: hits.reduce((sum, hit) => sum + hit.durationMs, 0),
     summary: {
@@ -253,7 +296,7 @@ export function resolveVoiceprintTurn({ samples, complete }, profiles, options) 
 }
 
 export function resolveEnrollmentSample({ samples, durationMs, complete, tooLong }, profiles, target, options, force) {
-  if (!force && tooLong) return { ok: false, error: 'audio_too_long' };
+  if (tooLong) return { ok: false, error: 'audio_too_long' };
   const usable = samples.filter(({ embedding }) => embedding);
   const first = usable[0];
   if (!force && (!complete || usable.some((s) => s.embedding.length !== first.embedding.length))) {

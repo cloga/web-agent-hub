@@ -271,7 +271,8 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
   longDevice.audioChunks = [Buffer.alloc(13_000 * 32, 1)];
   longDevice.asrSession = { backend: 'azure', finish: async () => ({ ok: true, text: '请继续对话', utterances }) };
   await handleListenStop(longDevice, { vadReason: 'silence' });
-  assert.equal(identifiedAudio.length, 12_000 * 32 + 44);
+  assert.equal(identifiedAudio.length, 13_000 * 32 + 44);
+  assert.equal(identifiedOptions.truncated, false);
   assert.deepEqual(identifiedOptions.utterances, utterances);
   assert.equal(lastDiagnostics.lastSpeaker.multiSpeaker, true);
   assert.equal(lastDiagnostics.lastSpeaker.reason, 'multi_speaker');

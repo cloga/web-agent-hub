@@ -515,11 +515,12 @@ test('createGatewayAsrTurnHandler resumes auto listening and resets manual idle 
   assert.equal(manualRes.recentTrace?.decision, 'silent');
 });
 
-test('createGatewayAsrTurnHandler prepares voiceprint audio during streaming ASR and caps long utterances to 12s', async () => {
+test('createGatewayAsrTurnHandler prepares voiceprint audio during streaming ASR and caps long utterances to 45s', async () => {
   const events = [];
   let denoisedBytes = 0;
   let identifiedBytes = 0;
   let decodedOpusPackets = 0;
+  let truncated;
 
   const handler = createGatewayAsrTurnHandler({
     captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
@@ -554,8 +555,9 @@ test('createGatewayAsrTurnHandler prepares voiceprint audio during streaming ASR
     speakerProfiles: {
       getInfo: () => ({ gatePolicy: 'tag', profileCount: 1, minScore: 0.68 }),
       getGatePolicy: () => 'tag',
-      identify: async (wav) => {
+      identify: async (wav, options) => {
         events.push('identify');
+        truncated = options.truncated;
         identifiedBytes = wav.length;
         return { matched: true, shouldDrop: false, speakerName: '主人', score: 0.81, minScore: 0.68, gatePolicy: 'tag' };
       },
@@ -579,8 +581,7 @@ test('createGatewayAsrTurnHandler prepares voiceprint audio during streaming ASR
     logger: { info() {}, warn() {}, error() {} },
   });
 
-  // 250 x 60ms Opus packets = 15s utterance; voiceprint input must stop at 200 packets.
-  const rawChunks = Array.from({ length: 250 }, () => Buffer.from([0x01, 0x02, 0x03]));
+  const rawChunks = Array.from({ length: 751 }, () => Buffer.from([0x01, 0x02, 0x03]));
   const device = {
     id: 'dev-vp', mode: 'auto', listening: true, audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
     audioChunks: rawChunks, audioBytes: rawChunks.length * 3,
@@ -598,9 +599,10 @@ test('createGatewayAsrTurnHandler prepares voiceprint audio during streaming ASR
   };
 
   await handler(device, { vadReason: 'silence' });
-  assert.equal(decodedOpusPackets, 200, 'long utterance Opus decode for voiceprint must be capped at 12s (200 x 60ms)');
-  assert.equal(denoisedBytes, 200 * 1920, 'GTCRN denoise must receive only the capped 12s PCM');
-  assert.equal(identifiedBytes, 200 * 1920 + 44, 'voiceprint identify must receive the capped 12s WAV');
+  assert.equal(decodedOpusPackets, 750);
+  assert.equal(denoisedBytes, 750 * 1920);
+  assert.equal(identifiedBytes, 750 * 1920 + 44);
+  assert.equal(truncated, true);
   assert.ok(events.indexOf('asr_finish_start') < events.indexOf('decode_end'), 'asrSession.finish must start before local decode/denoise completes');
 });
 
