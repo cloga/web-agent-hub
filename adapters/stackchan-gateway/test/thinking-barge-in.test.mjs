@@ -288,7 +288,8 @@ test('explicit controls and wake calls take precedence over a fresh saved prefix
   const f = fixture(t);
   for (const [text, reason] of [
     ['停下来', 'stop_speaking'], ['闭嘴', 'quiet_lock'], ['算了，别查了', 'stop_speaking'],
-    ['小智不要播了', 'music'], ['小智停一下', 'media'], ['下一首', 'media'], ['先别插嘴', 'listen_mode'], ['音量调到50', 'set_volume'],
+    ['小智不要播了', 'music'], ['小智停一下', 'media'], ['下一首', 'media'], ['先别插嘴', 'passive'],
+    ['进入待机', 'standby'], ['音量调到50', 'set_volume'],
   ]) {
     f.device.continuationPrefix = '这是一段很长的旧问题，不能拼到新口令里';
     f.device.continuationPrefixAt = Date.now();

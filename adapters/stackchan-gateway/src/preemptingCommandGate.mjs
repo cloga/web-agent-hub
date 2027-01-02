@@ -1,9 +1,13 @@
 import { isContinuousListen } from './playbackBargeIn.mjs';
 
 // Precedence over continuation/game input is broader than authorization to mutate state.
+export function isEnteringPassiveListenMode({ command, action }) {
+  return command === 'listen_mode' && ['quiet_lock', 'passive', 'standby'].includes(action);
+}
+
 function requiresCleanSpeaker({ command, type, action }) {
   return command === 'stop_speaking'
-    || (command === 'listen_mode' && ['quiet_lock', 'passive'].includes(action))
+    || isEnteringPassiveListenMode({ command, action })
     || (type === 'power' && (action === 'sleep' || action?.startsWith('power_off_')))
     || (type === 'voiceprint' && ['clear', 'gate'].includes(action));
 }
@@ -22,11 +26,15 @@ function isResidualNoise(audio) {
     || (Number.isFinite(clean) && (clean <= -36 || (clean <= -33 && audio?.denoiseAttenuationDb >= 8)));
 }
 
+export function requiresFinalShortCommandEvidence(cmd, transcript) {
+  return (['quiet_lock', 'standby'].includes(cmd.action) || cmd.command === 'stop_speaking')
+    && /^\p{Script=Han}{1,2}$/u.test(transcript.replace(/[\s\p{P}\p{S}]/gu, ''));
+}
+
 // Return a diagnostic code on rejection, otherwise allow normal Layer-1 handling.
 export function evaluatePreemptingCommandGate(cmd, { transcript = '', audio, speakerProfiles, speakerMatch, speakerCount }) {
   if (!cmd.matched || !requiresCleanSpeaker(cmd)) return '';
-  if ((cmd.action === 'quiet_lock' || cmd.command === 'stop_speaking')
-      && /^\p{Script=Han}{1,2}$/u.test(transcript.replace(/[\s\p{P}\p{S}]/gu, '')) && isResidualNoise(audio)) {
+  if (requiresFinalShortCommandEvidence(cmd, transcript) && isResidualNoise(audio)) {
     return 'short_command_residual_noise';
   }
   const info = speakerProfiles?.getInfo?.();

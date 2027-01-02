@@ -9,7 +9,8 @@ import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemet
 import { buildVoiceprintAttestation, createAsrDecisionTrace, createUtteranceAudioPrep, hasEnrolledSpeakerProfiles, prepareTurnVoiceprint, recordSpeakerDiagnostics, reportTurnError, recordAgentTurnTelemetry } from './asrTurnDiagnostics.mjs';
 import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
-import { rmsToDbfs, formatSilentStatusSummary, isUserRequestingPassive, isExplicitWakeOrDirectCall } from './turnTrace.mjs';
+import { rmsToDbfs, isUserRequestingPassive, isExplicitWakeOrDirectCall } from './turnTrace.mjs';
+import { showSilentListenCue } from './listenModeVoice.mjs';
 import { isMusicActive } from './musicOutputControl.mjs';
 import { createThinkingProgressTracker } from './thinkingProgress.mjs';
 import { backgroundTurnOptions } from './backgroundTurnWatcher.mjs';
@@ -271,12 +272,19 @@ export function createGatewayAsrTurnHandler({
     device.asrDebugTurn = null;
     device.audioChunks = [];
     device.audioBytes = 0;
+    const resumeInCurrentMode = () => {
+      if (listenMode?.getState?.(device.id)?.mode === 'passive') {
+        resumeAutoListening(device, { feedbackState: 'passive' });
+      } else {
+        resumeAutoListening(device);
+      }
+    };
 
     if (vadReason === 'no_speech' && !inlineText && !savedPrefix) {
       asrSession?.abort?.();
       recovery?.onNoSpeech(device);
       if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') {
-        resumeAutoListening(device);
+        resumeInCurrentMode();
         return;
       }
       if (device.conn.readyState === 'open') hardwareCtrl.setFeedbackState(device, 'idle');
@@ -463,7 +471,7 @@ export function createGatewayAsrTurnHandler({
       } else if (!transcript) {
         device.conn.sendJson(buildSttMessage('')); disarmOwnWatch();
         logTrace('empty_asr', rawSavedPrefix ? 'stale_continuation_prefix' : (asrTurnSummary?.reason || 'empty_transcript'));
-        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') { resumeAutoListening(device); return; }
+        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') { resumeInCurrentMode(); return; }
         hardwareCtrl.setFeedbackState(device, 'idle'); return;
       } else if (isNoiseOrEmpty) {
         device.pendingReboot = null;
@@ -474,7 +482,7 @@ export function createGatewayAsrTurnHandler({
         recordFiltered?.({ at: lastDiagnostics.lastNoiseDroppedAt, kind: 'noise_filter', speakerName: '', score: null, minScore: null, reason: 'background_noise', transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace('noise_filtered', 'background_noise');
         logger?.info?.(`[stackchan-gateway] Filtered ASR noise transcript: "${transcript.slice(0, 40)}"`);
-        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') { resumeAutoListening(device); return; }
+        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') { resumeInCurrentMode(); return; }
         hardwareCtrl.setFeedbackState(device, 'idle'); return;
       }
 
@@ -511,25 +519,10 @@ export function createGatewayAsrTurnHandler({
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
         device.pendingPowerOff = null;
       }
-      const applySilentVisualCue = (kind, { isPassive = false, reason = '', silentReason = '' } = {}) => {
-        const curMode = listenMode?.getState?.(device.id)?.mode || 'ambient';
-        const passiveActive = isPassive || kind === 'passive_skip' || curMode === 'passive';
-        const fbState = passiveActive ? 'passive' : 'silent';
-        const summary = formatSilentStatusSummary({
-          kind, reason, silentReason, listenState: curMode,
-          speakerName: speakerMatch?.speakerName || '',
-          speakerScore: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null,
-          isPassive: passiveActive,
-        });
-        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') {
-          resumeAutoListening(device, { feedbackState: fbState });
-        } else {
-          hardwareCtrl.setFeedbackState(device, passiveActive ? 'passive' : 'idle');
-        }
-        hardwareCtrl.showScreenBubble?.(device, summary.bubble);
-        stage?.updateSubtitle?.({ author: 'StackChan (旁听)', text: summary.detail, emotion: 'neutral', session: sessionRouter.getActiveSession() });
-        return summary;
-      };
+      const applySilentVisualCue = (kind, cue) => showSilentListenCue(kind, cue, {
+        device, listenState: listenMode?.getState?.(device.id), speakerMatch, explicitStop, inlineText,
+        resumeAutoListening, hardwareCtrl, stage, sessionRouter,
+      });
       const finishFiltered = (kind, traceDecision, reason, sp = {}) => {
         recordFiltered?.({ at: new Date().toISOString(), kind, speakerName: sp.name ?? (speakerMatch?.speakerName || ''), score: sp.score ?? (Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null), minScore: sp.minScore ?? null, reason, transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace(traceDecision, reason);
@@ -558,7 +551,10 @@ export function createGatewayAsrTurnHandler({
       if (layer1Cmd.matched && !recall) {
         if (pending) pendingRecovery = recovery.resolveIncomingAgainstPending({ deviceId: device.id,
           sessionId: sessionRouter.getActiveSession()?.sessionId, command: layer1Cmd.command || layer1Cmd.type, transcript }).trace;
-        if (entryListenState === 'passive' && (layer1Cmd.command === 'new_phase' || isExplicitWakeOrDirectCall(transcript))) listenMode.enterActive(device.id);
+        if (entryListenState === 'passive' && layer1Cmd.command !== 'listen_mode') {
+          if (layer1Cmd.command === 'new_phase') listenMode.enterActive(device.id, 'new_phase');
+          else if (isExplicitWakeOrDirectCall(transcript)) listenMode.enterActive(device.id, 'wake_word');
+        }
         if (layer1Cmd.command !== 'birthday') clearBirthdayMode(device);
         clearPendingFoodChoice(device);
         clearPendingPlaceChoice(device);
@@ -575,7 +571,7 @@ export function createGatewayAsrTurnHandler({
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'), logger,
         });
-        if (execRes) { logTrace('layer1_cmd', layer1Cmd.action === 'quiet_lock' ? 'quiet_lock' : (layer1Cmd.command || layer1Cmd.type || 'matched')); return; }
+        if (execRes) { logTrace('layer1_cmd', layer1Cmd.command === 'listen_mode' ? layer1Cmd.action : (layer1Cmd.command || layer1Cmd.type || 'matched')); return; }
       }
 
       if (listenMode?.shouldSkipAgentInPassive?.(device.id, transcript)) {
@@ -787,7 +783,7 @@ export function createGatewayAsrTurnHandler({
         if (!device.listening) {
           releaseDialogFocus(device, 'turn_end');
           schedulePostTurn('post_turn');
-          if ((device.mode === 'realtime' || (device.mode === 'auto' && (device.voiceBargeIn || turnBackgrounded))) && !deferPlaybackListening(device)) resumeAutoListening(device);
+          if ((device.mode === 'realtime' || (device.mode === 'auto' && (device.voiceBargeIn || turnBackgrounded))) && !deferPlaybackListening(device)) resumeInCurrentMode();
         }
         device.onDisplayAvailable?.();
       }

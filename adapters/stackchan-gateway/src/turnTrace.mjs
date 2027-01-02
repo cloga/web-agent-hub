@@ -8,6 +8,8 @@ const CONTROL_DIRECTIVES = Object.freeze(['[SILENT]', '[NO_REPLY]', '[IGNORE]', 
 const SILENT_PREFIX_RE = /^\s*\[(?:SILENT|NO_REPLY|IGNORE)\](?:$|[\s.。!！?？,，:：;；\-—–_()（）【】[\]]+([\s\S]*)$)/iu;
 const PASSIVE_PREFIX_RE = /^\s*\[PASSIVE\][\s:：,，。!！-]*([\s\S]*)$/iu;
 const WAKE_OR_DIRECT_CALL_RE = /(?:小智|小志|小治|栈酱|stack\s*chan|小机器人|机器人|小助手|语音助手|助手|退出旁听|继续聊|可以说话了|正常模式|醒醒|出来吧)/iu;
+export const STANDBY_EXIT_RE = /^(?:退出待机|结束待机|取消待机|唤醒)[吧啦呀啊哦\p{P}\s]*$/u;
+export const STANDBY_BUBBLE = '待机中 · 叫你好小智唤醒';
 // Restrict extra ASR aliases to the address position, not embedded vocabulary.
 export function normalizeWakePrefix(text) {
   return text.replace(/^((?:你好|嗨|嘿|喂)?[，,\s]*)(?:小[志治致芝]|小知(?!识)|晓智)/u, '$1小智');
@@ -46,13 +48,18 @@ export function formatSilentStatusSummary({
   speakerName = '',
   speakerScore = null,
   isPassive = false,
+  standby = false,
+  passiveReason = '',
 } = {}) {
-  const passiveActive = Boolean(isPassive || kind === 'passive_skip' || listenState === 'passive');
+  const standbyActive = standby || passiveReason === 'voice_standby';
+  const passiveActive = Boolean(standbyActive || isPassive || kind === 'passive_skip' || listenState === 'passive');
   const humanReason = cleanSilentReason(silentReason)
     || GATE_REASON_LABELS[String(reason || '').trim()]
     || '';
   let bubble = '旁听中 · 未插嘴';
-  if (passiveActive) {
+  if (standbyActive) {
+    bubble = STANDBY_BUBBLE;
+  } else if (passiveActive) {
     bubble = humanReason && humanReason !== '旁听锁已开启' ? `静音旁听 · ${humanReason}` : '已静音旁听 · 叫小智再聊';
   } else if (kind === 'voiceprint_drop') {
     bubble = '非已录声纹 · 已忽略';
@@ -63,12 +70,12 @@ export function formatSilentStatusSummary({
   } else if (humanReason) {
     bubble = `未插嘴 · ${humanReason}`;
   }
-  const modeLabel = passiveActive ? '旁听锁' : (listenState === 'active' ? '活跃态' : '开放旁听');
+  const modeLabel = standbyActive ? '待机' : (passiveActive ? '旁听锁' : (listenState === 'active' ? '活跃态' : '开放旁听'));
   const speakerLabel = speakerName
     ? speakerName
     : (Number.isFinite(speakerScore) ? `陌生人(${Number(speakerScore).toFixed(2)})` : '未识别');
   const ruleLabel = passiveActive
-    ? '旁听锁'
+    ? (standbyActive ? '等待唤醒' : '旁听锁')
     : (kind === 'ambient_drop' || kind === 'ambient_defer' ? '本地门控' : (kind === 'voiceprint_drop' ? '声纹门控' : 'LLM静默'));
   const detail = `${bubble}（${modeLabel} · 声纹:${speakerLabel} · ${ruleLabel}）`;
   return { bubble: bubble.slice(0, 36), detail: detail.slice(0, 100), humanReason };
@@ -116,7 +123,7 @@ export function parseAgentReplyDirective(rawContent) {
 export function isExplicitWakeOrDirectCall(transcript) {
   const clean = String(transcript || '').trim();
   if (!clean) return false;
-  return WAKE_OR_DIRECT_CALL_RE.test(normalizeWakePrefix(clean));
+  return WAKE_OR_DIRECT_CALL_RE.test(normalizeWakePrefix(clean)) || STANDBY_EXIT_RE.test(clean);
 }
 
 // Match requests, not mentions (e.g. "播放安静的音乐", "怎么退出旁听模式").
@@ -134,6 +141,7 @@ export function isUserRequestingPassive(transcript) {
  * - `active`: within `activeWindowMs` of a real conversation turn; smooth multi-turn follow-up.
  * - `ambient`: open-environment listening; Agent evaluates addressing intent and returns `[SILENT]` when not addressed.
  * - `passive`: explicitly told not to chime in ("先别插嘴" / `[PASSIVE]`); skips Agent dispatch unless explicitly called by wake word or Layer 1 command.
+ *   `standby` is a distinct passive state, not hardware sleep. It keeps continuous listening armed.
  */
 export function createListenModeController({
   activeWindowMs = DEFAULT_ACTIVE_WINDOW_MS,
@@ -144,10 +152,37 @@ export function createListenModeController({
   const windowMs = Math.max(50, Math.min(600_000, Math.floor(Number(activeWindowMs) || DEFAULT_ACTIVE_WINDOW_MS)));
   const states = new Map();
   const expireTimers = new Map();
+  const recentTransitions = [];
+  const byMode = { active: 0, ambient: 0, passive: 0 };
+  let transitionsTotal = 0, standbyEntries = 0, ambientExpiries = 0;
+  const deviceKey = (deviceId) => String(deviceId || 'default');
 
   const clearExpireTimer = (key) => {
     const t = expireTimers.get(key);
     if (t) { clearTimeout(t); expireTimers.delete(key); }
+  };
+
+  const transition = (deviceId, st, mode, reason, {
+    standby = false, quietUntilWake = false, passiveReason = '', activeUntilMs = 0, at = nowImpl(),
+  } = {}) => {
+    const from = st.mode;
+    if (from !== mode || st.standby !== standby) {
+      const event = { at, deviceId: deviceKey(deviceId), from, to: mode, standby, reason };
+      st.lastTransition = event;
+      recentTransitions.push(event);
+      if (recentTransitions.length > 20) recentTransitions.shift();
+      transitionsTotal += 1;
+      byMode[mode] += 1;
+      if (standby) standbyEntries += 1;
+      if (reason === 'active_window_expired' && mode === 'ambient') ambientExpiries += 1;
+    }
+    Object.assign(st, { mode, standby, quietUntilWake, passiveReason, activeUntilMs, updatedAt: at });
+  };
+
+  const expireActive = (key, deviceId, st, now) => {
+    clearExpireTimer(key);
+    transition(deviceId, st, 'ambient', 'active_window_expired', { at: now });
+    try { onActiveExpire?.(deviceId); } catch { /* ignore */ }
   };
 
   const scheduleExpireTimer = (key, deviceId) => {
@@ -157,25 +192,22 @@ export function createListenModeController({
       expireTimers.delete(key);
       const st = states.get(key);
       if (!st || st.mode !== 'active') return;
-      if (st.activeUntilMs > nowImpl() || isBusy?.(deviceId)) {
+      const now = nowImpl();
+      if (st.activeUntilMs > now || isBusy?.(deviceId)) {
         scheduleExpireTimer(key, deviceId);
         return;
       }
-      st.mode = 'ambient';
-      st.activeUntilMs = 0;
-      st.quietUntilWake = false;
-      st.updatedAt = nowImpl();
-      try { onActiveExpire(deviceId); } catch { /* ignore */ }
+      expireActive(key, deviceId, st, now);
     }, windowMs);
     t.unref?.();
     expireTimers.set(key, t);
   };
 
   const getOrCreate = (deviceId) => {
-    const key = String(deviceId || 'default');
+    const key = deviceKey(deviceId);
     let st = states.get(key);
     if (!st) {
-      st = { mode: 'ambient', activeUntilMs: 0, passiveReason: '', quietUntilWake: false, updatedAt: nowImpl() };
+      st = { mode: 'ambient', standby: false, activeUntilMs: 0, passiveReason: '', quietUntilWake: false, updatedAt: nowImpl(), lastTransition: null };
       states.set(key, st);
     }
     return st;
@@ -184,56 +216,54 @@ export function createListenModeController({
   function getState(deviceId) {
     const st = getOrCreate(deviceId);
     const now = nowImpl();
-    if (st.mode === 'passive') {
-      return { mode: 'passive', remainingActiveMs: 0, passiveReason: st.passiveReason, quietUntilWake: Boolean(st.quietUntilWake) };
+    if (st.mode === 'active' && st.activeUntilMs <= now && !isBusy?.(deviceId)) {
+      expireActive(deviceKey(deviceId), deviceId, st, now);
     }
-    if (st.mode === 'active' && (st.activeUntilMs > now || isBusy?.(deviceId))) {
-      return { mode: 'active', remainingActiveMs: Math.max(0, st.activeUntilMs - now), passiveReason: '', quietUntilWake: false };
-    }
-    st.mode = 'ambient';
-    st.activeUntilMs = 0;
-    st.quietUntilWake = false;
-    return { mode: 'ambient', remainingActiveMs: 0, passiveReason: '', quietUntilWake: false };
+    return {
+      mode: st.mode, remainingActiveMs: Math.max(0, st.activeUntilMs - now),
+      passiveReason: st.passiveReason, quietUntilWake: st.quietUntilWake, standby: Boolean(st.standby),
+      updatedAt: st.updatedAt, lastTransition: st.lastTransition && { ...st.lastTransition },
+    };
   }
 
-  function enterActive(deviceId) {
-    const key = String(deviceId || 'default');
+  function getSummary() {
+    for (const deviceId of states.keys()) getState(deviceId);
+    return {
+      transitionsTotal, standbyEntries, activeEntries: byMode.active, ambientExpiries,
+      byMode: { ...byMode }, devices: states.size,
+      recentTransitions: recentTransitions.map((event) => ({ ...event })),
+    };
+  }
+
+  function enterActive(deviceId, reason = 'conversation') {
+    const key = deviceKey(deviceId);
     const st = getOrCreate(deviceId);
     const now = nowImpl();
-    st.mode = 'active';
-    st.activeUntilMs = now + windowMs;
-    st.passiveReason = '';
-    st.quietUntilWake = false;
-    st.updatedAt = now;
+    transition(deviceId, st, 'active', reason, { at: now, activeUntilMs: now + windowMs });
     scheduleExpireTimer(key, deviceId);
     return getState(deviceId);
   }
 
   function exitActive(deviceId) {
-    const key = String(deviceId || 'default');
+    const key = deviceKey(deviceId);
     clearExpireTimer(key);
     const st = getOrCreate(deviceId);
     if (st.mode === 'active') {
-      st.mode = 'ambient';
-      st.activeUntilMs = 0;
-      st.passiveReason = '';
-      st.quietUntilWake = false;
-      st.updatedAt = nowImpl();
+      transition(deviceId, st, 'ambient', 'exit_active');
     }
     return getState(deviceId);
   }
 
-  function enterPassive(deviceId, reason = 'user_request', { quietUntilWake = false } = {}) {
-    const key = String(deviceId || 'default');
-    clearExpireTimer(key);
+  function enterPassive(deviceId, reason = 'user_request', { quietUntilWake = false, standby = false } = {}) {
+    clearExpireTimer(deviceKey(deviceId));
     const st = getOrCreate(deviceId);
-    const now = nowImpl();
-    st.mode = 'passive';
-    st.activeUntilMs = 0;
-    st.passiveReason = String(reason || 'user_request').slice(0, 60);
-    st.quietUntilWake = Boolean(quietUntilWake);
-    st.updatedAt = now;
+    const passiveReason = String(reason || 'user_request').slice(0, 60);
+    transition(deviceId, st, 'passive', passiveReason, { passiveReason, standby, quietUntilWake: Boolean(quietUntilWake) });
     return getState(deviceId);
+  }
+
+  function enterStandby(deviceId, reason = 'voice_standby') {
+    return enterPassive(deviceId, reason, { standby: true, quietUntilWake: true });
   }
 
   function enterQuietLock(deviceId, reason = 'quiet_lock') {
@@ -244,7 +274,7 @@ export function createListenModeController({
     const st = getState(deviceId);
     if (st.mode !== 'passive') return false;
     if (isExplicitWakeOrDirectCall(transcript)) {
-      enterActive(deviceId);
+      enterActive(deviceId, 'wake_word');
       return false;
     }
     return true;
@@ -252,14 +282,16 @@ export function createListenModeController({
 
   return {
     getState,
+    getSummary,
     enterActive,
     exitActive,
     enterPassive,
     enterQuietLock,
+    enterStandby,
     markReplied: enterActive,
     shouldSkipAgentInPassive,
     clearDevice: (deviceId) => {
-      const key = String(deviceId || 'default');
+      const key = deviceKey(deviceId);
       clearExpireTimer(key);
       states.delete(key);
     },

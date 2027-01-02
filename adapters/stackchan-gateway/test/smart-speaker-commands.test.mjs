@@ -123,26 +123,25 @@ test('formatLocalTimeReply formats deterministic time, date, both, and falls bac
   assert.equal(formatLocalTimeReply('time', { now: morning, timeZone: 'Invalid/Timezone_XYZ' }), '现在是上午 9 点 30 分。');
 });
 
-test('standby matches whole utterances with optional particles, not conversation or homework breaks', () => {
-  for (const text of ['你休息', '你休息吧', '去休息', '去休息吧', '先休息', '先休息吧', '你先休息呀', '休眠', '退下', '小智，你休息。', '小智你去休息吧']) {
+test('hardware sleep excludes standby and rest phrases', () => {
+  for (const text of ['退下', '休眠', '去休眠', '没事了', '先这样', '拜拜', '再见', '小智，休眠吧']) {
     assert.deepEqual(parseSmartSpeakerCommand(stripWakeWordPrefix(text)), {
       matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: false,
     }, text);
   }
-  for (const text of ['休息一下', '小智，休息一下', '你休息吗', '我先去休息', '你休息吧，我还有个问题', '我们聊一聊为什么工作累了需要休息']) {
+  for (const text of ['进入待机', '待机', '休息', '你休息', '小智，先休息吧', '去休息', '休息吧', '休息一下']) {
     assert.equal(parseSmartSpeakerCommand(stripWakeWordPrefix(text)).matched, false, text);
   }
 });
 
 test('parseSmartSpeakerCommand parses all 6 groups, preserves 休息一下 compatibility, and guards long sentences', () => {
-  // Power: sleep (night screen-off vs light standby)
+  // Power: sleep (with or without screen-off)
   assert.deepEqual(parseSmartSpeakerCommand('晚安'), { matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: true });
   assert.deepEqual(parseSmartSpeakerCommand('息屏'), { matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: true });
   assert.deepEqual(parseSmartSpeakerCommand('关屏休眠'), { matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: true });
   assert.deepEqual(parseSmartSpeakerCommand('退下'), { matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: false });
   assert.deepEqual(parseSmartSpeakerCommand('休眠'), { matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: false });
   assert.deepEqual(parseSmartSpeakerCommand('拜拜啦'), { matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: false });
-  assert.deepEqual(parseSmartSpeakerCommand('休息吧'), { matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: false });
 
   // CRITICAL compatibility: 休息一下 must NOT match sleep regardless of homeworkActive
   assert.equal(parseSmartSpeakerCommand('休息一下', { homeworkActive: false }).matched, false);

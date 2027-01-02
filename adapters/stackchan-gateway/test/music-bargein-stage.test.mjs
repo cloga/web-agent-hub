@@ -337,7 +337,7 @@ test('passive controls preempt auto-mode music through AEC and never rebound on 
   await command('新开对话', 'new_phase');
   assert.equal(rollovers, 1);
   listenMode.enterPassive('player');
-  await command('退出旁听', 'listen_mode');
+  await command('退出旁听', 'active');
   assert.equal(listenMode.getState('player').mode, 'active');
 });
 

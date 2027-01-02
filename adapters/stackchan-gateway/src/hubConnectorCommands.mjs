@@ -126,6 +126,28 @@ function sanitizeYtdlpSummary(raw) {
   };
 }
 
+const LISTEN_MODES = ['active', 'ambient', 'passive'];
+const LISTEN_TRANSITION_REASONS = new Set([
+  'conversation', 'wake_word', 'new_phase', 'voice_command', 'voice_standby',
+  'active_window_expired', 'exit_active', 'quiet_lock', 'user_request', 'agent_directive',
+]);
+
+function sanitizeListenModeSummary(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const count = (n) => Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  return {
+    transitionsTotal: count(raw.transitionsTotal), standbyEntries: count(raw.standbyEntries),
+    activeEntries: count(raw.activeEntries), ambientExpiries: count(raw.ambientExpiries), devices: count(raw.devices),
+    byMode: Object.fromEntries(LISTEN_MODES.map((mode) => [mode, count(raw.byMode?.[mode])])),
+    recentTransitions: Array.isArray(raw.recentTransitions) ? raw.recentTransitions.slice(-5)
+      .filter((entry) => LISTEN_MODES.includes(entry?.from) && LISTEN_MODES.includes(entry?.to))
+      .map(({ at, from, to, standby, reason }) => ({
+        at: count(at), from, to, standby: standby === true,
+        reason: LISTEN_TRANSITION_REASONS.has(reason) ? reason : 'other',
+      })) : [],
+  };
+}
+
 export function buildConnectorDiagnosticsSnapshot(status) {
   const phone = phoneDiagnostics(status?.phone);
   const smartHome = sanitizeSmartHomeSummary(status?.smartHome);
@@ -133,11 +155,13 @@ export function buildConnectorDiagnosticsSnapshot(status) {
   const bilibili = sanitizeBilibiliAuthSummary(status?.bilibili);
   const musicAssistant = sanitizeMusicAssistantSummary(status?.musicAssistant);
   const ytdlp = sanitizeYtdlpSummary(status?.ytdlp || status?.music?.ytdlp);
+  const listenMode = sanitizeListenModeSummary(status?.listenMode);
   const { turnTrace, ambientGate, cloudConnectivity } = status || {};
   return {
     ...(turnTrace && { turnTrace: { total: turnTrace.total, byDecision: turnTrace.byDecision } }),
     ...(ambientGate && { ambientGate: { evaluated: ambientGate.evaluated, passed: ambientGate.passed,
       dropped: ambientGate.dropped, deferred: ambientGate.deferred } }),
+    ...(listenMode && { listenMode }),
     ...(cloudConnectivity && { cloudConnectivity: { online: cloudConnectivity.online,
       alertActive: cloudConnectivity.alertActive, consecutiveFailures: cloudConnectivity.consecutiveFailures } }),
     ...(phone ? { phone } : {}),

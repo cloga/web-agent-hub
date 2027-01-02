@@ -10,6 +10,30 @@ import { createSessionRouter } from '../src/sessionRouter.mjs';
 import { parseSpeechVoiceCommand } from '../src/speech.mjs';
 import { parseStageVoiceControl } from '../src/stageHub.mjs';
 
+test('Layer-1 standby matches anchored phrases after wake prefixes without taking other commands', () => {
+  const standby = { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'standby' };
+  for (const phrase of ['进入待机', '回到待机', '待机模式', '切到待机', '待机', '先休息', '你先休息', '去休息', '休息吧', '保持安静', '先保持安静', 'standby', 'go to standby']) {
+    assert.deepEqual(parseLayer1VoiceCommand(phrase), standby, phrase);
+    assert.deepEqual(parseLayer1VoiceCommand(`你好小治，${phrase}哦，！`, { homeworkActive: true }), standby, phrase);
+  }
+  for (const phrase of ['退出待机', '结束待机', '取消待机', '唤醒']) {
+    assert.deepEqual(parseLayer1VoiceCommand(`小智，${phrase}吧！`), { ...standby, action: 'active' });
+    assert.equal(parseLayer1VoiceCommand(phrase).action, 'active');
+  }
+  for (const [phrase, command, action] of [
+    ['休息一下', 'homework', 'break'], ['我要休息', 'homework', 'break'],
+    ['休眠', 'power', 'sleep'], ['息屏', 'power', 'sleep'], ['彻底关机', 'power', 'power_off_request'],
+    ['暂停', 'media', 'pause'], ['继续', 'media', 'resume'],
+    ['闭嘴', 'listen_mode', 'quiet_lock'], ['先别插嘴', 'listen_mode', 'passive'], ['清空声纹', 'voiceprint', 'clear'],
+  ]) {
+    const parsed = parseLayer1VoiceCommand(`小智，${phrase}`, { homeworkActive: true });
+    assert.deepEqual([parsed.command, parsed.action], [command, action], phrase);
+  }
+  for (const phrase of ['待机模式是什么', '我先去休息', '保持安静一会儿再聊', '这个功能叫 standby']) {
+    assert.equal(parseLayer1VoiceCommand(phrase).matched, false, phrase);
+  }
+});
+
 test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids false-triggering long Layer-2 sentences', () => {
   const sessionRouter = createSessionRouter({ defaultSessionId: 's_default', aliases: { chief: 's_chief' } });
   const deps = { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl };
@@ -805,6 +829,7 @@ test('parseLayer1VoiceCommand and executeLayer1VoiceCommand handle voice_help co
   assert.match(spoken[0], /记住我的声音/);
   assert.match(spoken[0], /开启声纹过滤/);
   assert.match(spoken[1], /玩狼人杀/);
+  assert.match(spoken[1], /进入待机.*保持收音.*退出待机.*设备休眠/);
 });
 
 test('gateway end-to-end: night screen-off sleep restores brightness on Device-Id reconnect, 2-step power_off confirmation, reminders/battery/time/repeat, and bundle registration', async (t) => {

@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createLogRingBuffer, redactLogText } from '../src/logRing.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { buildConnectorDiagnosticsSnapshot } from '../src/hubConnectorCommands.mjs';
 import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
+import { createTurnTraceStore } from '../src/turnTrace.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
 
 test('logRing redacts secrets and keeps bounded recent entries', () => {
@@ -18,6 +22,95 @@ test('logRing redacts secrets and keeps bounded recent entries', () => {
   assert.equal(recent.length, 5);
   assert.equal(recent[0].message, 'msg-10');
   assert.equal(recent[4].message, 'msg-14');
+});
+
+test('standby keeps auto listening on the same WebSocket, skips chatter, and wakes with observable transitions', async (t) => {
+  const frames = [], spoken = [], prompts = [];
+  const turnTrace = createTurnTraceStore();
+  const deviceId = 'standby-fixture';
+  const gateway = createStackChanGateway({
+    env: {}, host: '127.0.0.1', port: 0, defaultSessionId: 'standby', sessionStateFile: '',
+    streamingAsr: false, lanPresenceProbe: false, onnxVoiceprint: false, downlinkPacing: false,
+    captureCameraOnListen: false, thinkingCue: false, asrTelemetryFile: 'off', asrDebugCapture: false,
+    turnTrace,
+    speechProvider: {
+      configured: true, getProvider: () => 'azure', getTtsProvider: () => 'azure',
+      synthesize: async (text) => { spoken.push(text); return { audio: null }; },
+    },
+    hubClient: {
+      configured: true,
+      async sendTurn(_id, { prompt }) { prompts.push(prompt); return { turnId: 'wake-turn' }; },
+      waitForTurnReply: async () => ({ status: 'completed', content: '[SILENT]' }),
+    },
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+  });
+  const { port } = await gateway.start();
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?deviceId=${deviceId}`);
+  t.after(async () => { ws.close(); await gateway.stop(); });
+  await once(ws, 'open');
+  ws.addEventListener('message', ({ data }) => { if (typeof data === 'string') frames.push(JSON.parse(data)); });
+  const send = (frame) => ws.send(JSON.stringify(frame));
+  const device = () => gateway.getStatus().connectedDevices.find((d) => d.deviceId === deviceId);
+  const waitFor = async (predicate, label) => {
+    for (let i = 0; i < 300; i++) {
+      if (predicate()) return;
+      await delay(10);
+    }
+    assert.fail(label);
+  };
+  send({ type: 'hello', version: 2 });
+  await waitFor(() => frames.some(({ type }) => type === 'hello'), 'device hello');
+  send({ type: 'listen', state: 'start', mode: 'auto' });
+  await waitFor(() => device()?.listening, 'initial mic listening');
+
+  const turn = async (text, decision, reason) => {
+    const start = turnTrace.getSummary().total;
+    send({ type: 'listen', state: 'stop', text });
+    await waitFor(() => turnTrace.getRecent().slice(0, turnTrace.getSummary().total - start)
+      .some((entry) => entry.decision === decision && entry.decisionReason === reason), text);
+  };
+  await turn('小智，进入待机', 'layer1_cmd', 'standby');
+  assert.deepEqual(spoken, ['好的，我先进入待机，有事叫你好小智就行。']);
+  assert.equal(device().listening, true);
+  assert.equal(device().listenState.standby, true);
+  assert.equal(device().listenState.quietUntilWake, true);
+  assert.equal(gateway.getStatus().stage.subtitle.author, 'StackChan (待机)');
+  assert.equal(gateway.getStatus().stage.subtitle.text, '待机中 · 叫你好小智唤醒');
+  const before = device().uplinkFrames;
+  ws.send(new Uint8Array([0x78, 0x11]));
+  await waitFor(() => device()?.uplinkFrames === before + 1, 'audio received while in standby');
+  await turn('小智，进入待机', 'layer1_cmd', 'standby');
+  await turn('今天晚饭吃什么好', 'passive_skip', 'passive_listen_mode');
+  assert.equal(device().listening, true);
+  assert.equal(ws.readyState, WebSocket.OPEN);
+  assert.ok(!frames.some(({ type }) => type === 'goodbye'));
+  assert.equal(prompts.length, 0);
+  assert.equal(spoken.length, 2);
+  assert.match(gateway.getStatus().stage.subtitle.text, /^待机中 · 叫你好小智唤醒/);
+  assert.equal(gateway.getStatus().listenMode.transitionsTotal, 1, 'repeating standby does not bounce through active');
+
+  await turn('你好小智，今天下雨吗', 'silent', 'agent_silent_tag');
+  assert.equal(prompts.length, 1);
+  assert.equal(device().listenState.mode, 'active');
+  assert.equal(device().listenState.standby, false);
+  const status = gateway.getStatus();
+  const summary = gateway.getDiagnostics({ sections: 'summary' }).listenMode;
+  assert.deepEqual(summary, status.listenMode);
+  assert.equal(summary.standbyEntries, 1);
+  assert.equal(summary.activeEntries, 1);
+  assert.equal(summary.recentTransitions.at(-1).reason, 'wake_word');
+  const remote = buildConnectorDiagnosticsSnapshot(status).listenMode;
+  assert.deepEqual(remote.recentTransitions.map(({ from, to, standby, reason }) => [from, to, standby, reason]), [
+    ['ambient', 'passive', true, 'voice_standby'], ['passive', 'active', false, 'wake_word'],
+  ]);
+  assert.ok(!JSON.stringify(remote).includes(deviceId));
+
+  await turn('先别插嘴', 'layer1_cmd', 'passive');
+  assert.equal(device().listening, true);
+  assert.equal(device().listenState.standby, false);
+  await turn('退出待机', 'layer1_cmd', 'active');
+  assert.equal(device().listenState.mode, 'active');
+  assert.equal(ws.readyState, WebSocket.OPEN);
 });
 
 test('gateway.getDiagnostics and hubDeviceSync expose heartbeat diagnostics and execute get_diagnostics RPC', async () => {
