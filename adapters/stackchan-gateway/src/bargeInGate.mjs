@@ -25,9 +25,30 @@ export function createTurnCommandParser({ musicActive, sessionRouter, homework, 
     });
 }
 
+function isTtsEcho(transcript, playbackText) {
+  if (!playbackText) return false;
+  const normalize = (text) => text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
+  const heard = normalize(transcript);
+  const chars = Array.from(heard);
+  if (chars.length < 2) return false;
+  const spoken = normalize(playbackText);
+  if (spoken.includes(heard)) return true;
+  const pairs = new Set();
+  let previous = '';
+  for (const char of spoken) {
+    if (previous) pairs.add(previous + char);
+    previous = char;
+  }
+  let matches = 0;
+  for (let i = 1; i < chars.length; i++) {
+    if (pairs.has(chars[i - 1] + chars[i])) matches++;
+  }
+  return matches / (chars.length - 1) >= 0.65;
+}
+
 // Never let a provisional fragment enter the ordinary ambient defer buffer.
 export function classifyInterruption({ transcript, speakerMatch, sttResult, audioMetrics }, {
-  partial = false, speakerProfiles, parseCommand, musicActive, ambientGate, device,
+  partial = false, speakerProfiles, parseCommand, musicActive, ambientGate, device, playbackText,
 }) {
   if (!transcript || isLikelyBackgroundNoiseTranscript(transcript)) return 'noise';
   const cmd = parseCommand(device, transcript);
@@ -41,8 +62,10 @@ export function classifyInterruption({ transcript, speakerMatch, sttResult, audi
   })) return 'command_gate';
   // Short commands require final acoustic evidence, not an unstable ASR prefix.
   if (partial && requiresFinalShortCommandEvidence(cmd, transcript)) return 'short_command';
-  if (isPreemptingCommand(cmd) || isPendingRecallAlias(transcript, cmd, musicActive())) return 'accept';
-  if (isExplicitWakeOrDirectCall(transcript)) return 'accept';
+  if (isPreemptingCommand(cmd) || isExplicitWakeOrDirectCall(transcript)) return 'accept';
+  if (isTtsEcho(transcript, device.activePlaybackText)
+      || (playbackText !== device.activePlaybackText && isTtsEcho(transcript, playbackText))) return 'tts_echo';
+  if (isPendingRecallAlias(transcript, cmd, musicActive())) return 'accept';
   if (partial || !isDirectedInterruption(transcript)) return 'ambient';
   const context = { deviceId: device.id, transcript, listenState: 'ambient',
     rawRmsDb: audioMetrics?.rawRmsDb, speakerMatched: speakerMatch?.matched, speakerScore: speakerMatch?.score };
@@ -57,7 +80,11 @@ export function createBargeInGate({
   let handlers;
   function start(device, chunks, { onsetAt, detail, rearm } = {}) {
     const owner = device.activeTurnAbort;
-    if (!owner || device.bargeInProbe || !handlers) return false;
+    const announcement = detail?.kind === 'tts' && !device.dialogPlayback;
+    const playbackEpoch = Number(device.audioEpoch);
+    if (device.bargeInProbe || !handlers || (!owner && !announcement)) return false;
+    if (detail && (!device.replyPlayback || (owner && device.replyStartedFor !== owner))) return false;
+    if (announcement && (device._musicPlayToken || !Number.isFinite(playbackEpoch))) return false;
     const input = { audioChunks: chunks, audioFormat: device.audioFormat, audioSampleRate: device.audioSampleRate,
       audioChannels: device.audioChannels, audioFrameDurationMs: device.audioFrameDurationMs };
     const turnStartedAt = Date.now();
@@ -65,12 +92,21 @@ export function createBargeInGate({
     const grant = asrAudioCapture?.beginForChunks(chunks);
     let bytes = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     let session, detector, timeout, finishing = false, interrupted = false, partial = '', partialAt = 0;
-    const context = { device, speakerProfiles, ambientGate, ...handlers };
-    const owns = () => device.bargeInProbe === probe && device.conn.readyState === 'open'
-      && (!device.activeTurnAbort || device.activeTurnAbort === owner);
-    const playing = () => device.replyPlayback && device.dialogPlayback && device.replyStartedFor === owner;
+    // ASR can finish after the sentence changes or playback ends naturally.
+    const context = { device, speakerProfiles, ambientGate, playbackText: device.activePlaybackText, ...handlers };
+    const samePlayback = () => !device.dialogPlayback && !device._musicPlayToken && Number(device.audioEpoch) === playbackEpoch;
+    const playing = () => device.replyPlayback && (announcement ? samePlayback() : device.dialogPlayback && device.replyStartedFor === owner);
     const waiting = () => !detail && device.activeTurnAbort === owner && !device.replyPlayback;
 
+    function owns() {
+      if (device.bargeInProbe !== probe) return false;
+      if (device.conn.readyState !== 'open' || (device.activeTurnAbort && device.activeTurnAbort !== owner)
+          || (announcement && !interrupted && !samePlayback())) {
+        cancel();
+        return false;
+      }
+      return true;
+    }
     function cancel() {
       if (device.bargeInProbe !== probe) return;
       device.bargeInProbe = null;
@@ -117,8 +153,8 @@ export function createBargeInGate({
       const capture = uplink.getTurnCapture({ ...input, asrDebugTurn: grant }, chunks, Boolean(session));
       let rejection = 'empty_asr';
       const accept = (result) => {
-        if (!owns()) return false;
-        if (interrupted || (!playing() && !waiting())) return true;
+        if (!owns() || !result.transcript?.trim()) return false;
+        if (interrupted || (!detail && !playing() && !waiting())) return true;
         rejection = classifyInterruption(result, context);
         return rejection === 'accept';
       };
@@ -126,7 +162,7 @@ export function createBargeInGate({
         turnStartedAt, priorAudioMs: chunks.length * input.audioFrameDurationMs, vadMethod: device.lastVadMethod, accept });
       clearTimeout(timeout);
       if (!owns()) return;
-      if (!interrupted && (result.failed || result.aborted || !result.transcript)) {
+      if (result.failed || result.aborted || !result.transcript?.trim()) {
         ignore(result.failed ? 'asr_error' : rejection);
         return;
       }
@@ -145,9 +181,9 @@ export function createBargeInGate({
       });
     }
     const probe = {
-      cancel, end,
+      cancel, end, fromPlayback: Boolean(detail),
       push(payload) {
-        if (finishing) return;
+        if (!owns() || finishing) return;
         if (bytes + payload.length > maxAudioBytesPerUtterance) { end('max_audio'); return; }
         const chunk = Buffer.from(payload);
         asrAudioCapture?.noteChunk(chunk);

@@ -6,7 +6,8 @@ import { createStackChanGateway } from '../src/gateway.mjs';
 import { createAudioFrontend } from '../src/audioFrontend.mjs';
 import { createListenModeController } from '../src/turnTrace.mjs';
 import { createPendingTurnRecovery } from '../src/pendingTurnRecovery.mjs';
-import { classifyInterruption, createTurnCommandParser } from '../src/bargeInGate.mjs';
+import { createRoverVoiceControl } from '../src/roverVoiceControl.mjs';
+import { classifyInterruption, createBargeInGate, createTurnCommandParser } from '../src/bargeInGate.mjs';
 
 async function until(predicate, label) {
   for (let n = 0; n < 200; n++) {
@@ -129,6 +130,108 @@ test('an ASR result after natural completion is handed off once without an inter
   assert.deepEqual(f.prompts, ['PRIMARY_REQUEST', 'StackChan NEXT_REQUEST']);
   assert.deepEqual(f.stops, []);
   assert.equal(f.interrupted(), false);
+});
+
+test('TTS echo matches normalized substrings and near copies, not independent speech or authorized controls', () => {
+  const musicActive = () => false;
+  const device = { id: 'test', replyPlayback: true, activePlaybackText: 'New, request ABCDEFG. Please continue. StackChan STOP MUTE 暂停 小车停下' };
+  const roverControl = createRoverVoiceControl({ client: { enabled: true } });
+  const context = { device, musicActive, parseCommand: createTurnCommandParser({ musicActive, roverControl }) };
+  const classify = (transcript, partial = false) => classifyInterruption({ transcript }, { ...context, partial });
+  assert.equal(classify('NEW REQUEST'), 'tts_echo');
+  assert.equal(classify('new request ABCXEFG'), 'tts_echo');
+  assert.equal(classify('PLEASE CONTINUE', true), 'tts_echo');
+  assert.equal(classify('NEW QUESTION ABOUT WEATHER'), 'accept');
+  for (const text of ['StackChan', 'STOP', 'MUTE', '暂停', '小车停下']) assert.equal(classify(text), 'accept', text);
+  assert.equal(classifyInterruption({ transcript: 'MUTE', speakerMatch: { shouldDrop: true } }, context), 'speaker');
+  device.activePlaybackText = 'abcdefghijklmn';
+  assert.equal(classify('abcdefghijklmnopqrstu'), 'tts_echo'); // 13 of 20 bigrams.
+  assert.equal(classify('abcdefghijklmXopqrstu'), 'ambient');
+  device.activePlaybackText = '';
+  assert.equal(classify('NEW REQUEST'), 'accept');
+});
+
+function announcementProbe(t) {
+  const device = { conn: { readyState: 'open' }, audioEpoch: 7, activeTurnAbort: null, replyPlayback: true,
+    dialogPlayback: false, activePlaybackText: 'New request received.', audioFormat: 'pcm', audioFrameDurationMs: 60 };
+  const detail = { kind: 'tts', dialog: false, rms: 1318, threshold: 880, echoFloorRms: 491, volume: 100,
+    carriedFrames: 8, windowCount: 3 };
+  const frames = Array.from({ length: 8 }, (_, i) => {
+    const sample = Buffer.alloc(2);
+    sample.writeInt16LE(i < 2 ? 590 : detail.rms);
+    return Buffer.alloc(1920).fill(sample);
+  });
+  const traces = [], stops = [], turns = [];
+  const final = Promise.withResolvers();
+  const musicActive = () => false;
+  const gate = createBargeInGate({
+    audioFrontend: { createVadSession: () => null }, streamingAsr: { isAvailable: () => false },
+    uplink: { getTurnCapture() {}, resumeAutoListening() { device.listening = true; } },
+    turnTrace: { record: (r) => traces.push(r) }, onBargeInAbort: (_, opts) => stops.push(opts),
+    onVadSpeechEnd: (_, reason, meta, { result }) => turns.push(result.transcript),
+  });
+  gate.configure({
+    musicActive, parseCommand: createTurnCommandParser({ musicActive }),
+    async recognize({ accept }) {
+      const transcript = await final.promise;
+      if (transcript === null) return { failed: true };
+      const result = { transcript, sttResult: { partialsCount: 0 },
+        speakerMatch: { matched: true, reason: 'matched', score: 0.496, minScore: 0.48 } };
+      return accept(result) ? result : { aborted: true };
+    },
+  });
+  assert.equal(gate.start(device, frames, { detail, onsetAt: 100 }), true);
+  t.after(() => device.bargeInProbe?.cancel());
+  device.bargeInProbe.end();
+  return { device, traces, turns, stops, async settle(text) { final.resolve(text); await new Promise(setImmediate); } };
+}
+
+test('the eight-frame incident with a borderline speaker match cannot stop an announcement or create a turn', async (t) => {
+  for (const text of ['', null]) {
+    const f = announcementProbe(t);
+    await f.settle(text);
+    assert.deepEqual(f.stops, []);
+    assert.deepEqual(f.turns, []);
+    assert.equal(f.device.replyPlayback, true);
+    assert.equal(f.device.bargeInProbe, null);
+    assert.deepEqual(f.traces, [{ decision: 'barge_in_ignored', decisionReason: text === null ? 'asr_error' : 'empty_asr' }]);
+  }
+});
+
+for (const [text, reason] of [['', 'empty_asr'], [null, 'asr_error'], ['NEW REQUEST', 'tts_echo'], ['BACKGROUND', 'ambient'], ['StackChan NEXT', 'accept']]) {
+  test(`non-dialog ASR settling after natural completion: ${reason}`, async (t) => {
+    const f = announcementProbe(t);
+    f.device.replyPlayback = false;
+    f.device.activePlaybackText = '';
+    await f.settle(text);
+    assert.deepEqual(f.stops, []);
+    assert.deepEqual(f.turns, reason === 'accept' ? [text] : []);
+    assert.deepEqual(f.traces, reason === 'accept' ? [] : [{ decision: 'barge_in_ignored', decisionReason: reason }]);
+    assert.equal(f.device.bargeInProbe, null);
+    assert.equal(f.device.listening, true);
+  });
+}
+
+test('replacement playback invalidates the old ASR without taking the new microphone', async (t) => {
+  const f = announcementProbe(t);
+  f.device.audioEpoch++;
+  await f.settle('STOP');
+  assert.deepEqual(f.stops, []);
+  assert.deepEqual(f.turns, []);
+  assert.equal(f.device.bargeInProbe, null);
+  assert.ok(!f.device.listening);
+});
+
+test('a timed-out announcement probe cannot preempt on late evidence', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = announcementProbe(t);
+  t.mock.timers.tick(10_000);
+  await f.settle('STOP');
+  assert.deepEqual(f.traces, [{ decision: 'barge_in_ignored', decisionReason: 'asr_timeout' }]);
+  assert.deepEqual(f.stops, []);
+  assert.deepEqual(f.turns, []);
+  assert.equal(f.device.bargeInProbe, null);
+  assert.equal(f.device.replyPlayback, true);
 });
 
 test('speaker and ambient vetoes precede preemption and provisional fragments cannot authorize a command', () => {

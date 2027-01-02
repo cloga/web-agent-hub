@@ -704,7 +704,7 @@ export function createGatewayDeviceSession({
           device.audioChunks = []; device.audioBytes = 0; device.asrDebugTurn = null;
           const remainder = device.remainderOwner && device.remainderOwner === device.activeTurnAbort;
           const dialog = Boolean(!musicSignal && (device.activeTurnId || remainder) && audioFocus.getForeground()?.channel !== AUDIO_CHANNELS.ALERT);
-          if (!dialog || !device.voiceBargeIn) device.bargeInProbe?.cancel();
+          if (!dialog || !device.voiceBargeIn || device.bargeInProbe?.fromPlayback) device.bargeInProbe?.cancel();
           playback.start(device, musicSignal, dialog);
         } else {
           playback.stop(device);
