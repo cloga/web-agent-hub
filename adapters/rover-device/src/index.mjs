@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { createWaveshareRoverClient, clampNumber } from './waveshare.mjs';
@@ -9,7 +10,17 @@ const MAX_DRIVE_DURATION_MS = 5000;
 const MAX_WATCHDOG_MS = 500;
 const DEFAULT_MIN_BATTERY_PCT = 15;
 const MAX_COMMAND_RESULTS_PER_BEAT = 8;
+const SAFE_CAMERA_ID_RE = /^[\w.-]{1,80}$/;
 const SUPPORTED = ['drive', 'stop', 'dock', 'set_led', 'set_oled', 'get_diagnostics'];
+
+function validateMountedCameraId(raw) {
+  const clean = String(raw ?? '').trim();
+  if (!clean) return '';
+  if (!SAFE_CAMERA_ID_RE.test(clean) || isIP(clean)) {
+    throw new Error('ROVER_MOUNTED_CAMERA_ID must be a registered camera deviceId (1-80 word/dot/hyphen chars, not an IP).');
+  }
+  return clean;
+}
 
 function chassisFailure(err) {
   if (err?.code === 'ROVER_HTTP_ERROR') return { ok: false, errorCode: err.code, error: '底盘 HTTP 请求失败。' };
@@ -23,6 +34,7 @@ export function createRoverDeviceAdapter({
   deviceId = process.env.ROVER_DEVICE_ID || `rover-${os.hostname().toLowerCase().replace(/[^a-z0-9_-]+/g, '-')}`,
   displayName = process.env.ROVER_DISPLAY_NAME || '微雪越野小车',
   roverBaseUrl = process.env.ROVER_BASE_URL,
+  mountedCameraId = process.env.ROVER_MOUNTED_CAMERA_ID || '',
   pollIntervalMs = Number(process.env.ROVER_POLL_INTERVAL_MS || DEFAULT_POLL_MS),
   pubsubWakeup = !/^(0|false)$/i.test(process.env.ROVER_PUBSUB_WAKEUP || ''),
   WebSocketImpl = globalThis.WebSocket,
@@ -35,6 +47,7 @@ export function createRoverDeviceAdapter({
   const cleanToken = String(hostToken || '').trim();
   if (!cleanHubUrl) throw new Error('HUB_URL is required');
   if (!cleanToken) throw new Error('HUB_HOST_TOKEN is required');
+  const resolvedMountedCameraId = validateMountedCameraId(mountedCameraId);
 
   const client = roverClient || createWaveshareRoverClient({ baseUrl: roverBaseUrl, fetchImpl });
   const headers = { 'Content-Type': 'application/json', 'X-Hub-Host-Token': cleanToken };
@@ -286,6 +299,7 @@ export function createRoverDeviceAdapter({
         version: '0.1.0',
         startedAt,
         activeSessionId,
+        ...(resolvedMountedCameraId ? { mountedCameraId: resolvedMountedCameraId } : {}),
         hardwareReachable: roverReachable,
         connectedHardware: roverReachable
           ? [{ id: 'chassis', mode: 'wifi-http', listening: false, lastSeenAt: nowIso }]
@@ -382,6 +396,7 @@ export function createRoverDeviceAdapter({
       lastTelemetry,
       lastError,
       activeSessionId,
+      ...(resolvedMountedCameraId ? { mountedCameraId: resolvedMountedCameraId } : {}),
       pendingResultsCount: pendingResults.length,
     }),
   };
