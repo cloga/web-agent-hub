@@ -23,6 +23,8 @@ adb install -r "$apk"
 
 Approve USB debugging on the unlocked device only for a trusted workstation, or transfer the APK and authorize its installer temporarily. Keep the same signing key for updates. Never publish debug builds or keys. The exact permission list is `INTERNET`, `ACCESS_NETWORK_STATE`, `CAMERA`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CAMERA`, `POST_NOTIFICATIONS`, `WAKE_LOCK`.
 
+安装或另存 APK 后，先运行 `./gradlew clean`，再从仓库根目录执行 `npm run verify:fast`。After installing or saving the APK, clean the Android build before repository verification: generated lint reports contain local paths that the export scan rejects.
+
 ## 2. 手机开播 / Start on the phone
 
 1. 手机与接收端接入同一可信私网。点 **开始推流**，允许相机和通知。默认后置、720p / 15 fps / 1500 kbps，点 **切到前置** 可换镜。推荐横屏；竖屏画面保留比例。关屏或切到后台时前台服务继续编码，通知可 **停止推流**。
