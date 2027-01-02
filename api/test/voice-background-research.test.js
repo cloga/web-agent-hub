@@ -244,6 +244,20 @@ test('POST allows same-host dispatch, upgrades model, and sends readonly researc
   assert.equal(storedRun.sourceSessionId, 's_voice_1');
   assert.equal(storedRun.targetHostId, 'host-a');
   assert.equal(storedRun.model, 'gpt-6.3-astra');
+
+  // Cross-host dispatch must NOT forward source host's workspaceId/workspacePath
+  const crossRes = await handleVoiceBackgroundResearch(
+    makeReq({
+      params: { sessionId: 's_voice_1' },
+      body: { summary: '跨机检查', question: '检查另一台宿主机状态', targetHostId: 'host-b' },
+    }),
+    { store, sendToGroupImpl, nowImpl: () => now },
+  );
+  assert.equal(crossRes.status, 202);
+  assert.equal(crossRes.jsonBody.targetHostId, 'host-b');
+  const crossPayload = sent[1].message.payload;
+  assert.equal(crossPayload.workspaceId, undefined);
+  assert.equal(crossPayload.workspacePath, undefined);
 });
 
 test('POST enforces 3-concurrent-run cap and frees slots when runs complete or expire', async () => {

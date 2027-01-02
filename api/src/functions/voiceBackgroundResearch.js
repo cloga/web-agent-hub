@@ -305,8 +305,8 @@ async function handleVoiceBackgroundResearch(
     reasoningEffort,
     timeoutMs: timeoutSec * 1000,
     deadlineAt,
-    ...(sourceSession.workspaceId ? { workspaceId: sourceSession.workspaceId } : {}),
-    ...(sourceSession.workspacePath ? { workspacePath: sourceSession.workspacePath } : {}),
+    ...(targetHostId === sourceSession.hostId && sourceSession.workspaceId ? { workspaceId: sourceSession.workspaceId } : {}),
+    ...(targetHostId === sourceSession.hostId && sourceSession.workspacePath ? { workspacePath: sourceSession.workspacePath } : {}),
     member: {
       memberId: member.memberId,
       displayName: member.displayName,
