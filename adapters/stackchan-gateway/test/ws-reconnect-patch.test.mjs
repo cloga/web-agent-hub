@@ -156,7 +156,7 @@ int main() {
     assert(ws.attempts_ == 1);
 
     // 2. Background retry failure is SILENT (zero error_alerts_), increments failure counter, and applies exponential backoff (2s -> 4s -> 8s -> 16s -> 30s cap)
-    const expected_delays[] = {2000, 4000, 8000, 16000, 30000, 30000};
+    const int expected_delays[] = {2000, 4000, 8000, 16000, 30000, 30000};
     ws.next_success_ = false;
     uint32_t expected_failures = 0;
     for (int d : expected_delays) {
