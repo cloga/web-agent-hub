@@ -130,6 +130,14 @@ Normal game turns retain their assigned host. Verifiers prefer independent machi
 and retain the existing same-host fallback in a separate readonly session.
 Older heartbeats remain compatible.
 
+`get_quick_summary` (DSH and Copilot) reads `GET /api/readonly/quick-summary`
+with a member cookie or host token and owned `sessionId`. Choose `preset=all`,
+one preset, or comma-separated `sections`: `device_health`, `disconnect_trace`,
+`session_stats` (`targetSessionId`, `turns=1..100`), `model_routing` (`windowHours=1..168`),
+`voice_e2e`, `work_orders_prs` (`repo` filters PRs). Check each `sectionStatus`,
+`truncated` and `cache` before interpreting counts. Snapshots expire in 10–60 s;
+in-process writes invalidate relevant sections. No device commands are sent.
+
 Heartbeat queue recovery treats an explicit `activeSessionIds` list (including
 older draining workers' sessions) as authoritative over the new worker's idle
 flag and restart timestamp. Idle-only orphan recovery waits for a 60-second turn

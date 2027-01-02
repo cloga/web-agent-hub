@@ -14,7 +14,7 @@ const { screenGrants } = require('./deviceScreenImage');
 const { cameraMetadata, scopeCameraCommand, deliverCameraCommand } = require('./deviceScreenPush');
 const {
   CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, findCommandResultInRecords,
-  isCommandFresh, enqueueCommandState, heartbeatCommandState, recentRoverTraces,
+  isCommandFresh, enqueueCommandState, heartbeatCommandState, recentRoverTraces, liveTraces,
 } = require('./deviceCommandResults');
 const { sanitizeUpdateStatus, sanitizeAsrHealth, emitDeviceHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
@@ -362,6 +362,7 @@ function projectDevice(record, now) {
     offlineAgeMs,
   };
   if (storedHistory.length > 0) Object.defineProperty(projected, '_e2eHistory', { value: storedHistory, enumerable: false });
+  Object.defineProperty(projected, '_commandStatus', { value: liveTraces(record, now).at(-1)?.status });
   if (typeof record.egressIp === 'string' && record.egressIp) Object.defineProperty(projected, '_egressIp', { value: record.egressIp, enumerable: false });
   return projected;
 }

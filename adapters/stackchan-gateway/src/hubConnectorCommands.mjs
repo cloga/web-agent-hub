@@ -132,7 +132,13 @@ export function buildConnectorDiagnosticsSnapshot(status) {
   const bilibili = sanitizeBilibiliAuthSummary(status?.bilibili);
   const musicAssistant = sanitizeMusicAssistantSummary(status?.musicAssistant);
   const ytdlp = sanitizeYtdlpSummary(status?.ytdlp || status?.music?.ytdlp);
+  const { turnTrace, ambientGate, cloudConnectivity } = status || {};
   return {
+    ...(turnTrace && { turnTrace: { total: turnTrace.total, byDecision: turnTrace.byDecision } }),
+    ...(ambientGate && { ambientGate: { evaluated: ambientGate.evaluated, passed: ambientGate.passed,
+      dropped: ambientGate.dropped, deferred: ambientGate.deferred } }),
+    ...(cloudConnectivity && { cloudConnectivity: { online: cloudConnectivity.online,
+      alertActive: cloudConnectivity.alertActive, consecutiveFailures: cloudConnectivity.consecutiveFailures } }),
     ...(phone ? { phone } : {}),
     ...(smartHome ? { smartHome } : {}),
     ...(netease ? { netease } : {}),

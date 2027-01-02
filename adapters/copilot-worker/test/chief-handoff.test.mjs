@@ -279,6 +279,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'device_show_image',
     'device_take_photo',
     'get_host_telemetry',
+    'get_quick_summary',
     'handoff_to_chief',
     'list_devices',
     'music_control',
@@ -304,7 +305,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
 
   // Pure Relay interactive direct chat: gets get_host_telemetry, read_a2a_payload, and read_session_reference (no handoff_to_chief)
   await dispatchTurn('s_relay_1', 't_relay_1', { prompt: 'Take over s_old', executionMode: 'autopilot', relayOnly: true });
-  assert.deepEqual(capturedTools[1].sort(), ['get_host_telemetry', 'read_a2a_payload', 'read_session_reference', 'read_tool_output_slice']);
+  assert.deepEqual(capturedTools[1].sort(), ['get_host_telemetry', 'get_quick_summary', 'read_a2a_payload', 'read_session_reference', 'read_tool_output_slice']);
 
   // no_tools mode: neither hub tool is exposed
   await dispatchTurn('s_notools_1', 't_notools_1', { prompt: 'Just answer', executionMode: 'no_tools' });
@@ -332,17 +333,18 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   assert.ok(!legacy.includes('device_command') && !legacy.includes('list_devices'));
   assert.ok(legacy.includes('device_show_image') && !legacy.includes('screen_push'));
   await dispatchTurn('chief', 'interactive', { ...chief,
-    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true, deviceCommandMode: 'readonly' } });
+    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', quickSummaryEnabled: true, screenPushEnabled: true, deviceCommandMode: 'readonly' } });
   assert.deepEqual(capturedTools.at(-1).sort(),
-    [...legacy, 'screen_push', 'list_devices', 'device_command', 'request_model_escalation'].sort());
+    [...legacy, 'screen_push', 'list_devices', 'device_command', 'request_model_escalation', 'get_quick_summary'].sort());
 
   await dispatchTurn('chief', 'handoff', { ...chief, chiefReadonly: true,
-    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true, deviceCommandMode: 'readonly' } });
+    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', quickSummaryEnabled: true, screenPushEnabled: true, deviceCommandMode: 'readonly' } });
   const readonly = capturedTools.at(-1);
+  assert.ok(readonly.includes('get_quick_summary'));
   assert.ok(readonly.includes('get_task_status') && readonly.includes('ask_agents') && readonly.includes('get_host_telemetry'));
   assert.deepEqual(readonly.filter((name) => ![
     'get_global_directory', 'list_repo_pull_requests', 'get_github_auth_status', 'list_projects', 'ask_agents',
-    'get_task_status', 'read_session_reference', 'get_host_telemetry', 'read_memory_entries', 'read_a2a_payload', 'read_tool_output_slice',
+    'get_task_status', 'read_session_reference', 'get_host_telemetry', 'get_quick_summary', 'read_memory_entries', 'read_a2a_payload', 'read_tool_output_slice',
   ].includes(name)), []);
 });
 

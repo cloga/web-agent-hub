@@ -79,6 +79,7 @@ function workOrderTouchesHiddenWorkspace(member, wo, hostIds, nodeMap) {
     if (!Array.isArray(hidden) || hidden.length === 0) continue;
     const workspaceIds = [
       wo.workspaceId,
+      wo.targetWorkspaceId,
       wo.nodes?.[hid]?.workspaceId,
       wo.configSnapshot?.nodes?.[hid]?.workspaceId,
       ...(Array.isArray(wo.targets)
@@ -200,4 +201,4 @@ app.http('todayDigest', {
   handler: handleTodayDigest,
 });
 
-module.exports = { handleTodayDigest };
+module.exports = { handleTodayDigest, canMemberSeeWorkOrder };

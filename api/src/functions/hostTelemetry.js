@@ -152,7 +152,7 @@ async function resolveTelemetryMember(request, store) {
     return { ok: false, status: 400, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required for host-authenticated telemetry queries.' };
   }
 
-  const session = await store.getSession(sessionId);
+  const session = await store.getSession(sessionId, { readOnly: true });
   const hostOwnsSession = Boolean(
     session && (
       session.hostId === hostAuth.hostId
@@ -278,6 +278,7 @@ app.http('hostsTelemetry', {
 });
 
 module.exports = {
+  resolveTelemetryMember,
   handleGetHostTelemetry,
   buildHostTelemetrySnapshot,
   selectHostAnomalies,

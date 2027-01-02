@@ -1,4 +1,5 @@
 import { buildCloudCostTool } from './cloud-cost.mjs';
+import { buildQuickSummaryTool } from './quick-summary.mjs';
 import { buildModelEscalationTool } from './model-escalation.mjs';
 import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
 import { buildDeviceDiagnosticsTool } from './device-diagnostics.mjs';
@@ -528,6 +529,7 @@ export function buildGlobalConnectorTools(bridge, {
   };
 
   return [
+    ...(chief?.quickSummaryEnabled && !sharedLookup ? [buildQuickSummaryTool(bridge, { sessionId: sid, signal, onTool })] : []),
     ...(turnId && allowDevices && (member || chief)?.role === 'owner'
       ? [buildModelEscalationTool(bridge, { sessionId: sid, turnId, signal, onTool })] : []),
     ...(allowDevices ? [

@@ -8,6 +8,24 @@ import { createHubClient } from '../src/hubClient.mjs';
 import { BACKGROUND_HANDOFF_PHRASE, createBackgroundTurnWatcher } from '../src/backgroundTurnWatcher.mjs';
 import { recordGatewayE2eTurn } from '../src/e2eTelemetry.mjs';
 import { createPendingTurnRecovery } from '../src/pendingTurnRecovery.mjs';
+import { waitForVoiceTurnReply } from '../src/streamingTurnWait.mjs';
+
+test('one tool avoids the gateway heavy-tools branch at the 45s deadline', async () => {
+  async function replay(names) {
+    const { reply } = await waitForVoiceTurnReply({
+      voiceBgHandoffMs: 45000, agentDispatchAt: Date.now() - 45001, speaker: { notifyTool() {} },
+      hubClient: {
+        async subscribeTurnDeltas(_, __, { onTool }) {
+          names.forEach((name, i) => onTool({ name, phase: 'finish', totalCount: i + 1, activeCount: 0 }));
+        },
+        async waitForTurnReply() { return { status: 'completed' }; },
+      },
+    });
+    return reply.status;
+  }
+  assert.equal(await replay(['list_devices', 'device_get_diagnostics', 'get_host_telemetry']), 'background_handoff');
+  assert.equal(await replay(['get_quick_summary']), 'completed');
+});
 
 function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true, voiceBgHandoffMs, interruptNotice = false } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100_000 });

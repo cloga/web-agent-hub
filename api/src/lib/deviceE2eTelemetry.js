@@ -202,6 +202,8 @@ function sanitizeE2eRecentRecord(raw) {
     agentTtftMs: sanitizeBoundedNonNegInt(raw.agentTtftMs, 3_600_000),
     agentTotalMs: sanitizeBoundedNonNegInt(raw.agentTotalMs, 3_600_000),
     toolCalls: sanitizeBoundedNonNegInt(raw.toolCalls, 1000),
+    ...(raw.backgrounded === true ? { backgrounded: true,
+      handoffReason: raw.handoffReason === 'heavy_tools' ? 'heavy_tools' : 'timeout' } : {}),
     ...sanitizeVoiceToolTiming(raw),
     replyChars: sanitizeBoundedNonNegInt(raw.replyChars, 100_000) ?? 0,
     ttsProvider: cleanText(raw.ttsProvider, 40),

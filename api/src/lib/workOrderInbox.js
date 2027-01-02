@@ -714,7 +714,7 @@ module.exports = {
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
   isFailedHistory, hasConfirmedMerge, normalizeContextualOrder, parseWorkOrderTitlePrefixes, stripWorkOrderTitlePrefixes,
-  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision,
+  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, isStopped,
   isResolvableAttentionOrder, isResolvableWorkOrderStatus, TERMINAL_STATUSES,
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus, resolveWorkOrderPrPhase,
 };

@@ -8,6 +8,7 @@ const { sanitizeSpeakerDiagnostics } = require('./deviceVoiceprintDiagnostics');
 const { OWNER_VOICEPRINT_ACTIONS } = require('./deviceVoiceprintOwner');
 const { ALLOWED_RELAY_MODES, normalizeDeviceKind } = require('./deviceCapabilities');
 const { CONNECTOR_COMMAND_ACTIONS, sanitizeConnectorDiagnostics } = require('./deviceConnectorSanitizer');
+const { traceCounters } = require('./deviceTraceCounters');
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BLOCKED_DIAG_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
@@ -374,7 +375,8 @@ function sanitizeDeviceDiagnostics(raw) {
   }
   const e2eTelemetry = sanitizeE2eTelemetry(raw.e2eTelemetry), voiceprints = sanitizeVoiceprints(raw.voiceprints);
   const asrCircuit = sanitizeAsrCircuit(raw.asrCircuit), recentFiltered = sanitizeRecentFiltered(raw.recentFiltered);
-  const hardwareHealth = sanitizeHardwareHealth(raw.hardwareHealth), connectorDiag = sanitizeConnectorDiagnostics(raw);
+  const hardwareHealth = sanitizeHardwareHealth(raw.hardwareHealth);
+  const connectorDiag = { ...sanitizeConnectorDiagnostics(raw), ...traceCounters(raw) };
   if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry && !voiceprints && !asrCircuit && !recentFiltered && !hardwareHealth && Object.keys(connectorDiag).length === 0) return null;
   return {
     ...(audioFrontend ? { audioFrontend } : {}), ...(lastDiagnostics ? { lastDiagnostics } : {}),

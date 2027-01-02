@@ -295,6 +295,7 @@ function routeAdmittedTurn({ body, member, session, host, options = {}, supporte
 }
 
 module.exports = {
+  sanitizeEscalationModelId: modelId,
   directText, escalationDisabled, upgradeModel, unsafeSource, EFFORTS,
   DEFAULT_MODEL_UPGRADE_LADDER, readAdaptiveEscalationConfig, evaluateSemanticComplexity,
   QUEUED_INPUT, prepareAdaptiveTurn, routeAdmittedTurn, resolveTurnModelEscalation, sanitizeEscalationMeta,
