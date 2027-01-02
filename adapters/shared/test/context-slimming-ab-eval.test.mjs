@@ -94,7 +94,7 @@ test('completed reads: barriers fence pending reads, evict LRU and retry structu
 
 test('A/B: 15-step voice and deep direct chat complete despite warnings, retries and hard host defaults', () => {
   for (const [advisory, steps, warn, env] of [
-    ['voice', 15, 8, {}], ['direct', 40, 25, {}],
+    ['voice', 15, 5, {}], ['direct', 40, 25, {}],
     ['voice', 15, 6, { HUB_VOICE_TOOL_CALL_WARN: '6' }], ['direct', 40, 9, { HUB_DIRECT_TOOL_CALL_WARN: '9' }],
   ]) {
     const guard = createTurnRunawayGuard({ advisory, env: { ...env, HUB_TURN_TOOL_CALL_CAP: '1', HUB_PROGRESS_LEASE_WINDOW: '1' } });
@@ -112,8 +112,12 @@ test('A/B: 15-step voice and deep direct chat complete despite warnings, retries
       completed.push(id);
     }
     assert.deepEqual(completed, baseline);
-    assert.deepEqual(notices.map(([step]) => step), [2, 4, warn]);
-    assert.match(notices.at(-1)[1], /并行独立只读/);
+    const expectedSteps = advisory === 'voice' ? [2, 4, warn, warn * 2] : [2, 4, warn];
+    assert.deepEqual(notices.map(([step]) => step), expectedSteps);
+    assert.match(notices.find(([step]) => step === warn)[1], /并行独立只读/);
+    if (advisory === 'voice') {
+      assert.match(notices.find(([step]) => step === warn * 2)[1], /立即停止继续检索/);
+    }
   }
 });
 

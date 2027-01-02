@@ -40,14 +40,15 @@ test('full and compact voice screen requests route explicitly and retain tool di
   }
 });
 
-test('both voice prompts target fragments and delegate heavy research without growing the prompt', () => {
+test('both voice prompts prefer get_quick_summary, forbid serial grep/glob/read loops, and stay within char budget', () => {
   for (const [prefix, desk, budget] of [
     [VOICE_TURN_PROMPT_PREFIX, VOICE_FRONT_DESK_HINT, 378 + 594],
     [VOICE_TURN_PROMPT_COMPACT_PREFIX, VOICE_FRONT_DESK_COMPACT_HINT, 130 + 461],
   ]) {
-    assert.match(prefix, /grep.*片段/);
-    assert.match(prefix, /独立只读查询同一步并行/);
-    assert.match(prefix, /不重复查同一目标/);
+    assert.match(prefix, /get_quick_summary/);
+    assert.match(prefix, /禁串行.*grep\/glob\/read/);
+    assert.match(prefix, /只读查询同一步并行≤3次/);
+    assert.match(prefix, /不盲目重试.*Chief 一次/);
     assert.match(desk, /重研究.*waitForReply=false.*后台.*(?:不轮询|严禁在同一轮调用)/);
     assert.ok(prefix.length + desk.length <= budget);
   }

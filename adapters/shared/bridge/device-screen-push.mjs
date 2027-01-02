@@ -63,7 +63,7 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
   }
   return [{
     name: 'screen_push',
-    description: 'screen_push 展示图片 image（含当前会话附件）、卡片 card、公网网页摘要 webpage 或摄像头/小车第一视角 camera。小屏 target=stackchan，副屏 target=stage，仅明确要求共享电视时 target=tv。屏幕或摄像头不明先确认，禁止改投或展示隐私。清屏用 kind=clear 或 clear=true。网页保留原图或原始公网链接，口头简报实际 mode 和播放核验结果，勿把提交当作已显示。',
+    description: 'screen_push 展示图片 image（含当前会话附件）、卡片 card、公网网页摘要 webpage 或摄像头/小车第一视角 camera。小屏 target=stackchan，副屏 target=stage，仅明确要求共享电视时 target=tv。屏幕或摄像头不明先确认，禁止改投或展示隐私。清屏用 kind=clear 或 clear=true。网页保留原图或原始公网链接，口头简报实际 mode 和播放核验结果，勿把提交当作已显示。失败时直接如实回报返回错误，不要串联 device_get_diagnostics 或 grep/read 循环。',
     parameters: { type: 'object', required: ['target'], additionalProperties: false, properties: {
       target: { type: 'string', enum: [...routes.keys()] },
       kind: { type: 'string', enum: ['image', 'card', 'webpage', 'camera', 'clear'] },

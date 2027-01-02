@@ -22,7 +22,7 @@ export function buildDeviceDiagnosticsTool({
 }) {
   return {
     name: 'device_get_diagnostics',
-    description: 'Fetch live read-only diagnostics from a device gateway without routing through Chief. Select only the relevant sections.',
+    description: 'Fetch live uncached device gateway diagnostics only when get_quick_summary is insufficient. Pass explicit sections (avoid omitting on voice turns) and do not repeat back-to-back calls.',
     parameters: {
       type: 'object',
       additionalProperties: false,
