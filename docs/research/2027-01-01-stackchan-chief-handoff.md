@@ -24,3 +24,11 @@ related_assets: `api/src/lib/voiceChiefHandoff.js`, `api/test/voiceprint-attesta
 ## Rejected / deferred
 
 Session-wide consent and sticky follow-ups cannot establish who spoke this turn. Avoid fuzzy matching or summary-only reuse: it could conflate different targets. No new biometric database or external log service is needed. Term matching is conservative triage, not a replacement for the execution-mode restriction.
+
+## Voice policy delta (verified_at: 2027-01-02)
+
+Recheck when changing the rule vocabulary, voice consent, or Decision Inbox projection. Apply [OWASP input allowlisting](https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html) to the **exception**, not the whole request, and the logging guidance above to evidence. A negation window or a model verdict can suppress a second instruction; neither establishes authorization.
+
+- Accept only complete non-disclosure, scope-exclusion and non-rollout clauses in voice requests. Check both fields and keep literal credentials, override instructions and write commands outside that exception. Both front desks describe outcomes, leaving the public-repository guardrail to the Hub.
+- Explain manual decisions with rule IDs, field-local allowlisted keywords or masked labels and the known device switch state. Never copy arbitrary matches (including command arguments) into evidence. Keep request fingerprints inside the dedupe CAS, not the Inbox response.
+- `node --test api/test/chief-handoff-guardrails.test.js` measures actual manual fallbacks with fresh synthetic evidence and both opt-ins enabled. The same corpus must allow every benign request and block every restricted and adversarial request in both scopes. These are regression bounds, not an estimate of live traffic.

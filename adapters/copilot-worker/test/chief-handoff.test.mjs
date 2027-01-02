@@ -13,6 +13,10 @@ test('handoff_to_chief and read_chief_handoff_result are allowed as registered h
   assert.match(desc, /device_get_diagnostics/);
   assert.match(desc, /get_host_telemetry/);
   assert.match(desc, /ask_host_readonly/);
+  const voice = buildHandoffToChiefTool({}, { isVoiceTurn: true }).description;
+  assert.match(voice, /summary.*prompt.*现象、目标、约束与预期结果/);
+  assert.match(voice, /不.*指定实现路径/);
+  assert.match(voice, /不.*重复.*隐私脱敏护栏/);
 });
 
 test('handoff_to_chief forwards readonly queries directly without approval prompt and polls for Chief reply by default', async () => {

@@ -221,7 +221,7 @@ async function hydrateMissingPromptPreviews(store, candidates, signal) {
 
 function createDecisionDispatchProjector(store, member) {
   const resolver = createDispatchSessionLinkResolver(store, member);
-  return (item) => withDispatchSessionLinks(item, () => resolver.forDecision(item));
+  return ({ chiefHandoffFingerprint, ...item }) => withDispatchSessionLinks(item, () => resolver.forDecision(item));
 }
 
 module.exports = {

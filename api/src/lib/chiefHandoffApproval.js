@@ -319,30 +319,34 @@ async function createDeferredChiefHandoffApproval(store, {
   const approvalId = `apr_${runId}`;
   const clientItemId = voiceprintAudit ? runId : `handoff_${sourceSessionId}_${sourceTurnId}_${effectiveScope}`.slice(0, 96);
   const fallbackReason = voiceprintAudit?.fallbackReason;
-  const title = (privacyGated ? `隐私查询待确认 · ${summary}` : `转交 Chief · ${summary}`).slice(0, 120);
-  const sourceLabel = String(sourceSession.title || sourceSessionId).replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 60);
+  const sensitive = privacyGated || voiceprintAudit?.highPrivacy;
+  const cardSummary = sensitive ? '敏感请求' : summary;
+  const title = (privacyGated ? `隐私查询待确认 · ${cardSummary}` : `转交 Chief · ${cardSummary}`).slice(0, 120);
+  const sourceLabel = voiceprintAudit ? '语音前台' : String(sourceSession.title || sourceSessionId).replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 60);
   const headerLine = privacyGated
     ? `来源：${sourceLabel} · 涉及个人隐私/敏感数据，已拦截语音公放，需在已登录网页端确认后仅在网页返回`
     : `来源：${sourceLabel} · 需由已登录 Hub 账号批准后派发给 Chief 执行`;
   const decisionExplanation = voiceprintAudit?.decisionExplanation;
-  const reasonLine = decisionExplanation ? `\n${decisionExplanation}` : '';
-  const remainingForPrompt = Math.max(80, 496 - headerLine.length - reasonLine.length);
-  const promptPreview = prompt.length > remainingForPrompt ? `${prompt.slice(0, remainingForPrompt - 1)}…` : prompt;
-  const approvalSummary = `${headerLine}${reasonLine}\n\n${promptPreview}`.slice(0, 500);
+  const rules = voiceprintAudit?.matchedRules?.map(({ ruleId, excerpt }) => `${ruleId} ${excerpt}`).join('；');
+  const switchLine = voiceprintAudit?.switchEnabled === true
+    ? `设备${effectiveScope === 'readonly' ? '只读' : '低风险'}直转开关已开启` : '';
+  const explanation = [headerLine, decisionExplanation, switchLine, rules && `命中：${rules}`].filter(Boolean).join('\n');
+  const preview = sensitive ? '敏感内容已隐藏，请核对来源会话后再批准。' : prompt;
+  const approvalSummary = `${explanation}\n\n${preview}`;
 
   const decRes = await createHumanDecision(store, {
     memberId: member.memberId,
     sourceSessionId,
     sourceTurnId,
-    sourceSessionTitle: sourceSession.title || sourceSessionId,
+    sourceSessionTitle: voiceprintAudit ? sourceLabel : sourceSession.title || sourceSessionId,
     approvalId,
     chiefHandoffRunId: runId,
     chiefHandoffFingerprint: requestFingerprint,
     chiefHandoffSince: now - DEDUP_WINDOW_MS,
     hostId: hostAuth.hostId,
     title,
-    summary: approvalSummary,
-    copyText: prompt,
+    summary: approvalSummary.length > 500 ? `${approvalSummary.slice(0, 499)}…` : approvalSummary,
+    copyText: sensitive ? '' : prompt,
     category: 'chief_handoff',
     options: [
       { id: 'allowed-once', label: '批准转交 Chief', style: 'primary' },
