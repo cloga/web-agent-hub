@@ -13,7 +13,7 @@ import { createSilentCamera } from './silentCamera.mjs';
 import { createVisionWatch } from './visionWatch.mjs';
 import { createGameCompanion } from './gameCompanion.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
-import { cancelPhotoPose, consumePhotoPoseListenRearm, hasPendingPhotoPose } from './photoPose.mjs';
+import { cancelPhotoPose, consumePhotoPoseListenRearm, hasActivePhotoPose, hasPendingPhotoPose } from './photoPose.mjs';
 import { clearPendingFoodChoice, getPendingFoodChoice, handleMiniGameNotification } from './miniGames.mjs';
 import { getPendingBirthdayBlow, handleBirthdayNotification } from './birthdayMode.mjs';
 import { clearPendingPlaceChoice, getPendingPlaceChoice } from './placeScenery.mjs';
@@ -413,9 +413,9 @@ export function createGatewayDeviceSession({
   });
   const physicalInteraction = createPhysicalInteraction({
     speakToDevice: audioRuntime.speakToDevice, stage, logger,
-    isBusy: (device) => devices.get(device.id) !== device || device.protocolVersion === null || isDraining()
-      || device.listening || device.activeTurnAbort || device.continuationWatch || device.asrSession || getPendingFoodChoice(device) || getPendingPlaceChoice(device) || getPendingBirthdayBlow(device)
-      || device._speakingNow || device.activeStreamSpeaker || device.replyPlayback || device.sleepTransition
+    isBusy: (device, event) => devices.get(device.id) !== device || device.protocolVersion === null || isDraining()
+      || (event === 'fall_tipped' && (hasActivePhotoPose(device) || hasPendingPhotoPose(device) || gameCompanion.isActive(device)))
+      || getPendingFoodChoice(device) || getPendingPlaceChoice(device) || getPendingBirthdayBlow(device)
       || audioFocus.getForeground()?.channel === AUDIO_CHANNELS.ALERT || networkAlert.getState().alertActive
       || musicPlayer.isActive() || tvMusicRouter.getStatus().active || werewolf.isActive() || homework.isActive(),
   });

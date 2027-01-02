@@ -42,8 +42,10 @@ function fixture(t, env = {}) {
   return { dir, calls, encodes, device, sent, states, speechProvider, audioCodec, open, runtime };
 }
 
-test('catalog covers each physical variant, cue, listen transition and rover acknowledgement exactly once', () => {
-  assert.equal(PHYSICAL_PHRASES.length, 6);
+test('catalog warms only pokes and shakes alongside cues, listen transitions and rover acknowledgements', () => {
+  assert.deepEqual(PHYSICAL_PHRASES, [
+    '哼！轻一点嘛，别弹我！', '呜呜，晃得我好难受，轻一点嘛！', '哎呀呀，晃得我头好晕，轻一点哦！',
+  ]);
   const expected = [...PHYSICAL_PHRASES, ...Object.values(THINKING_CUE_PHRASES).flat(), ...Object.values(TOOL_CUE_PHRASES),
     SLOW_PROGRESS_CUE_PHRASE, ...Object.values(OFFLINE_ALERT_PHRASES), '好的，我先进入待机，有事叫你好小智就行。',
     '好，我先旁听不插嘴，叫我再聊。', '好嘞，我回来了，你说吧。', stop, light, low, '小车暂时无法连接。'];

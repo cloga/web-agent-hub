@@ -17,7 +17,7 @@ struct PhysicalInteractionState {
         return fall_visual == FallVisual::Dizzy ? "fall_dizzy" : "fall_cry";
     }
 
-    PhysicalEvent sample(uint32_t now, const ImuSample& value, bool pick_dizzy)
+    PhysicalEvent sample(uint32_t now, const ImuSample& value)
     {
         const uint32_t age = now - value.millis;
         const float norm2 = value.accel_x * value.accel_x + value.accel_y * value.accel_y
@@ -43,8 +43,7 @@ struct PhysicalInteractionState {
             qualifying_ = false;
             tipped = !tipped;
             reaction = PhysicalEvent::None;
-            if (tipped) chooseFallVisual(pick_dizzy);
-            else fall_visual = FallVisual::None;
+            fall_visual = tipped ? FallVisual::Cry : FallVisual::None;
             return tipped ? PhysicalEvent::FallTipped : PhysicalEvent::FallRecovered;
         }
         return PhysicalEvent::None;
@@ -124,11 +123,10 @@ public:
         const uint32_t now = GetHAL().millis();
         if (now - last_poll_ < 100) return;
         last_poll_ = now;
-        const bool pick_dizzy = (esp_random() & 1) != 0;
-        const auto tip = state.sample(now, GetHAL().getImuSample(), pick_dizzy);
+        const auto tip = state.sample(now, GetHAL().getImuSample());
         const bool shake = shake_pending_.exchange(false);
         const auto event = tip != PhysicalEvent::None ? tip
-                           : shake && state.shake(now, pick_dizzy) ? PhysicalEvent::HardShake : PhysicalEvent::None;
+                           : shake && state.shake(now, (esp_random() & 1) != 0) ? PhysicalEvent::HardShake : PhysicalEvent::None;
         state.expire(now);
         sync_(event);
     }

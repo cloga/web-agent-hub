@@ -9,12 +9,15 @@ import { speakToDevice } from '../src/deviceSpeaker.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { createPhysicalInteraction } from '../src/physicalInteraction.mjs';
 import { parseXiaozhiJson } from '../src/protocol.mjs';
+import { createStageHub } from '../src/stageHub.mjs';
 
 const events = ['screen_poke', 'fall_tipped', 'fall_recovered', 'hard_shake'];
-const reactions = [
-  ['fall_tipped', 'fall_cry', '呜呜，我倒啦！帮我扶起来好吗？'],
-  ['fall_tipped', 'fall_dizzy', '哎呀，摔得我头晕眼花啦！快扶我起来吧！'],
-  ['hard_shake', 'fall_cry', '呜呜，晃得我好难受，轻一点嘛！'],
+const fallSubtitle = { author: 'StackChan', text: '呜呜呜…', emotion: 'fall_cry', seatNumber: 0 };
+const pokeText = '哼！轻一点嘛，别弹我！';
+const shakeCryText = '呜呜，晃得我好难受，轻一点嘛！';
+const spokenReactions = [
+  ['screen_poke', 'poke_angry', pokeText],
+  ['hard_shake', 'fall_cry', shakeCryText],
   ['hard_shake', 'fall_dizzy', '哎呀呀，晃得我头好晕，轻一点哦！'],
 ];
 
@@ -23,7 +26,7 @@ test('device events are allowlisted and carry no caller-supplied speech or ident
     const raw = { type: 'device_event', event, deviceId: 'other', text: 'untrusted' };
     assert.deepEqual(parseXiaozhiJson(JSON.stringify(raw)), { type: 'device_event', event });
     for (const emotion of ['fall_cry', 'fall_dizzy', 'stumped_dizzy', 'fall_dizzy ', ['fall_cry'], {}, 1, null]) {
-      const allowed = reactions.some(([name, variant]) => name === event && variant === emotion);
+      const allowed = ['fall_tipped', 'hard_shake'].includes(event) && ['fall_cry', 'fall_dizzy'].includes(emotion);
       assert.deepEqual(parseXiaozhiJson(JSON.stringify({ ...raw, emotion })),
         { type: 'device_event', event, ...(allowed ? { emotion } : {}) });
     }
@@ -53,7 +56,7 @@ test('physical feedback plays without sending conversation, avatar or on-device 
   assert.deepEqual(replyPlayback, [], 'physical feedback must not suppress normal listen:start');
 });
 
-test('all four responses are distinct, with independent cooldowns per event and connected device', async () => {
+test('all four events have independent cooldowns per device, but only pokes and shakes use the speaker', async () => {
   const a = { id: 'a', conn: { readyState: 'open' } }, b = { id: 'b', conn: { readyState: 'open' } };
   const played = [], updates = [];
   let time = 0;
@@ -74,7 +77,7 @@ test('all four responses are distinct, with independent cooldowns per event and 
     assert.equal(gate.handle(a, event), true);
     await setImmediate();
   }
-  assert.equal(new Set(played.map(({ text }) => text)).size, 4);
+  assert.deepEqual(played.map(({ text }) => text), [pokeText, pokeText, pokeText, shakeCryText, shakeCryText, shakeCryText]);
   assert.ok(played.every(({ physicalFeedback }) => physicalFeedback));
   assert.deepEqual(updates.map(({ emotion }) => emotion), [
     'poke_angry', 'poke_angry', 'poke_angry', 'fall_cry', 'fall_cry', 'fall_cry',
@@ -82,7 +85,64 @@ test('all four responses are distinct, with independent cooldowns per event and 
   ]);
 });
 
-test('changing the visual cannot bypass the base cooldown; legacy events still cry', async () => {
+test('tips and recovery are synchronous and silent; only an idle legacy dizzy tip needs an emotion correction', () => {
+  for (const emotion of ['fall_dizzy', 'fall_cry', undefined]) {
+    const frames = [], spoken = [];
+    const stage = createStageHub();
+    const device = { id: 'a', conn: { readyState: 'closed', sendJson: (msg) => frames.push(msg) } };
+    let busy = false;
+    const gate = createPhysicalInteraction({
+      stage, isBusy: () => busy, speakToDevice: (...args) => spoken.push(args), now: () => 0,
+    });
+    assert.equal(gate.handle(device, 'fall_tipped', emotion), false);
+    device.conn.readyState = 'open';
+    device.replyPlayback = true;
+    assert.equal(gate.handle(device, 'fall_tipped', emotion), false);
+    device.replyPlayback = false;
+    busy = true;
+    assert.equal(gate.handle(device, 'fall_tipped', emotion), false);
+    assert.equal(stage.getState().kind, 'idle');
+    busy = false;
+    assert.equal(gate.handle(device, 'fall_tipped', emotion), true);
+    assert.equal(gate.handle(device, 'fall_tipped', 'fall_dizzy'), false);
+    assert.deepEqual(spoken, []);
+    assert.deepEqual(stage.getState().subtitle, fallSubtitle);
+    busy = true;
+    assert.equal(gate.handle(device, 'fall_recovered'), false);
+    assert.deepEqual(stage.getState().subtitle, fallSubtitle);
+    busy = false;
+    assert.equal(gate.handle(device, 'fall_recovered'), true);
+    assert.deepEqual(spoken, []);
+    assert.equal(stage.getState().kind, 'idle');
+    assert.deepEqual(stage.getState().subtitle, { author: '', text: '', emotion: 'neutral', seatNumber: 0 });
+    assert.deepEqual(frames, emotion === 'fall_dizzy' ? [{ type: 'llm', emotion: 'fall_cry' }] : []);
+  }
+});
+
+test('recovery clears only the matching fall subtitle, never a different view or a newer subtitle', () => {
+  const device = { id: 'a', supportedEmotions: new Set(), conn: { readyState: 'open', sendJson: assert.fail } };
+  for (const kind of ['music', 'camera', 'homework', 'werewolf']) {
+    const stage = createStageHub();
+    stage.show({ kind, title: 'keep' });
+    const gate = createPhysicalInteraction({ stage, isBusy: () => false, speakToDevice: assert.fail });
+    gate.handle(device, 'fall_tipped', 'fall_dizzy');
+    assert.deepEqual(stage.getState().subtitle, fallSubtitle);
+    gate.handle(device, 'fall_recovered');
+    assert.equal(stage.getState().kind, kind);
+    assert.equal(stage.getState().title, 'keep');
+    assert.equal(stage.getState().subtitle.text, '');
+  }
+  const stage = createStageHub();
+  const gate = createPhysicalInteraction({ stage, isBusy: () => false, speakToDevice: assert.fail });
+  gate.handle(device, 'fall_tipped');
+  gate.handle({ ...device, id: 'b' }, 'fall_recovered');
+  assert.deepEqual(stage.getState().subtitle, fallSubtitle);
+  stage.updateSubtitle({ author: 'StackChan', text: 'next' });
+  gate.handle(device, 'fall_recovered');
+  assert.equal(stage.getState().subtitle.text, 'next');
+});
+
+test('changing the shake visual cannot bypass the cooldown; legacy shakes still cry', async () => {
   const device = { id: 'a', conn: { readyState: 'open' } };
   const played = [];
   let time = 0;
@@ -90,17 +150,15 @@ test('changing the visual cannot bypass the base cooldown; legacy events still c
     now: () => time, isBusy: () => false,
     async speakToDevice(_device, text, { shouldStart }) { if (shouldStart()) played.push(text); },
   });
-  for (const [event, , text] of reactions.filter(([, emotion]) => emotion === 'fall_cry')) {
-    assert.equal(gate.handle(device, event, 'fall_dizzy'), true);
-    await setImmediate();
-    time += 5999;
-    assert.equal(gate.handle(device, event, 'fall_cry'), false);
-    time++;
-    assert.equal(gate.handle(device, event), true);
-    await setImmediate();
-    assert.equal(played.at(-1), text);
-    assert.equal(gate.handle(device, event, 'fall_dizzy'), false);
-  }
+  assert.equal(gate.handle(device, 'hard_shake', 'fall_dizzy'), true);
+  await setImmediate();
+  time += 5999;
+  assert.equal(gate.handle(device, 'hard_shake', 'fall_cry'), false);
+  time++;
+  assert.equal(gate.handle(device, 'hard_shake'), true);
+  await setImmediate();
+  assert.equal(played.at(-1), shakeCryText);
+  assert.equal(gate.handle(device, 'hard_shake', 'fall_dizzy'), false);
 });
 
 test('busy, no-longer-current and stale queued feedback cannot claim the speaker', async () => {
@@ -156,7 +214,8 @@ async function openPhysicalGateway(t, synthesize) {
     if (typeof data !== 'string') { frames.push(data); return; }
     const frame = JSON.parse(data);
     frames.push(frame);
-    const key = frame.type === 'tts' ? `${frame.physical_feedback ? 'physical' : 'tts'}:${frame.state}` : frame.type;
+    const key = frame.type === 'tts' ? `${frame.physical_feedback ? 'physical' : 'tts'}:${frame.state}`
+      : frame.type === 'llm' ? `llm:${frame.emotion}` : frame.type;
     received.set(key, frame);
     waiters.get(key)?.(frame);
   });
@@ -168,22 +227,33 @@ async function openPhysicalGateway(t, synthesize) {
 
 test('the device WebSocket advertises and routes physical events only after hello and outside dictation', { timeout: 5000 }, async (t) => {
   const utterances = [];
-  const { waitFor, send } = await openPhysicalGateway(t, async (text) => {
+  const { gateway, frames, waitFor, send } = await openPhysicalGateway(t, async (text) => {
     utterances.push(text);
     return { audio: null };
   });
   send({ type: 'device_event', event: 'screen_poke' });
-  send({ type: 'hello', version: 2 });
+  send({ type: 'hello', version: 2, features: { emotions: ['fall_cry', 'fall_dizzy'] } });
   assert.equal((await waitFor('hello')).features.stackchan_device_events, true);
   send({ type: 'listen', state: 'start', mode: 'manual' });
   send({ type: 'device_event', event: 'hard_shake' });
+  send({ type: 'device_event', event: 'fall_tipped', emotion: 'fall_dizzy' });
   send({ type: 'abort' });
+  send({ type: 'device_event', event: 'fall_tipped', emotion: 'fall_dizzy' });
+  const correction = await waitFor('llm:fall_cry');
+  assert.deepEqual(gateway.getStageState().subtitle, fallSubtitle);
+  assert.equal(gateway.getStatus().connectedDevices[0].listening, false);
   send({ type: 'device_event', event: 'fall_recovered' });
+  send({ type: 'device_event', event: 'screen_poke' });
   assert.equal((await waitFor('physical:stop')).physical_feedback, true);
-  assert.deepEqual(utterances, ['谢谢你扶我起来，我好啦！']);
+  assert.deepEqual(utterances, [pokeText]);
+  assert.deepEqual(frames.slice(frames.indexOf(correction)), [
+    { type: 'llm', emotion: 'fall_cry' },
+    { type: 'tts', state: 'start', physical_feedback: true },
+    { type: 'tts', state: 'stop', physical_feedback: true },
+  ]);
 });
 
-for (const [event, emotion, text] of reactions) {
+for (const [event, emotion, text] of spokenReactions) {
   test(`WebSocket ${event} ${emotion} uses the same local line for TTS and Stage`, { timeout: 5000 }, async (t) => {
     const utterances = [];
     const { gateway, frames, waitFor, send } = await openPhysicalGateway(t, async (line) => {
