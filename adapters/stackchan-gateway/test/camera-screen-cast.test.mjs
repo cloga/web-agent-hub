@@ -550,6 +550,81 @@ test('renewal uses current Hub scope and stops the original camera on privacy or
   }
 });
 
+for (const target of ['tv', 'stage']) {
+  test(`${target} renewal through a camera or robot alias revokes a denied matching stream`, async t => {
+    const { push, stage, server, calls, children, cameraSources, isActive } = await fixture(t);
+    cameraSources[0].aliases = ['客厅摄像头'];
+    cameraSources[1].aliases = ['小车'];
+    const sources = cameraSources.map(({ kind, deviceId, mountedCameraId }) => ({ kind, deviceId, mountedCameraId }));
+    for (const [start, selector, index, patch, code] of [
+      [undefined, '客厅摄像头', 0, { privacyMode: true }, 'CAMERA_PRIVACY_BLOCKED'],
+      ['lens', 'Front lens', 0, { online: false }, 'CAMERA_OFFLINE'],
+      ['lens', 'rover', 1, { privacyMode: true }, 'CAMERA_PRIVACY_BLOCKED'],
+      ['lens', '小车', 1, { online: false }, 'CAMERA_OFFLINE'],
+      ['rover', '小车', 0, { online: false }, 'CAMERA_OFFLINE'],
+      ['小车', 'lens', 1, { privacyMode: true }, 'CAMERA_PRIVACY_BLOCKED'],
+    ]) {
+      const request = { target, kind: 'camera', cameraDeviceId: start };
+      const renew = { ...request, cameraDeviceId: selector, renew: true };
+      assert.equal((await push(request, false, { sources })).ok, true);
+      assert.equal((await push(renew, false, { sources })).renewed, true);
+      const latest = sources.map((row, i) => i === index ? { ...row, ...patch } : row);
+      const denied = await push(renew, false, { sources: latest });
+      assert.equal(denied.code, code, `${start} -> ${selector}`);
+      assert.equal(denied.cameraDeviceId, undefined);
+      assert.equal(isActive(), false);
+      if (target === 'tv') {
+        assert.equal(children.at(-1).killed, true);
+        assert.equal(calls.at(-1).service, 'media_stop');
+      } else assert.equal(stage.getState().url, '');
+      await until(() => !server.status().clients);
+    }
+  });
+
+  test(`${target} denied selectors cannot stop unrelated casts or bypass lease ownership`, async t => {
+    const { startLease, renewLease, cameraSources, isActive, calls } = await fixture(t);
+    cameraSources.push({ kind: 'camera', deviceId: 'other', name: 'Back', privacyMode: true },
+      { kind: 'mobile_robot', deviceId: 'other-robot', mountedCameraId: 'other', name: 'Cart', online: false });
+    const lease = await startLease({ target, cameraDeviceId: 'lens', leaseOwner: 'task' });
+    const match = { target, leaseId: lease.leaseId, leaseOwner: 'task', durationSec: 30 };
+    cameraSources[1].privacyMode = true;
+    for (const fields of [{ cameraDeviceId: 'Back' }, { cameraDeviceId: 'other-robot' }, { cameraDeviceId: 'Cart' },
+      { cameraDeviceId: 'rover', leaseOwner: 'stale' }, { cameraDeviceId: 'rover', leaseId: 'stale' }]) {
+      assert.deepEqual(await renewLease({ ...match, ...fields }), { ok: false, code: 'CAMERA_CAST_NOT_ACTIVE' });
+    }
+    assert.equal(isActive(), true);
+    assert.equal(calls.length, target === 'tv' ? 1 : 0);
+    assert.equal((await renewLease({ ...match, cameraDeviceId: 'lens' })).renewed, true);
+    assert.deepEqual(await renewLease({ ...match, cameraDeviceId: 'rover' }), { ok: false, code: 'CAMERA_PRIVACY_BLOCKED' });
+    assert.equal(isActive(), false);
+  });
+}
+
+test('privacy changing during the TV state check prevents replay of the selected robot', async t => {
+  const { push, cameraSources, homeAssistant, calls, isActive } = await fixture(t);
+  assert.equal((await push({ ...tv, cameraDeviceId: 'lens' })).displayed, true);
+  homeAssistant.state = 'idle';
+  const state = homeAssistant.getEntityState.bind(homeAssistant);
+  homeAssistant.getEntityState = player => {
+    cameraSources[1].privacyMode = true;
+    return state(player);
+  };
+  assert.equal((await push({ ...tv, cameraDeviceId: 'Cart', renew: true })).code, 'CAMERA_PRIVACY_BLOCKED');
+  assert.deepEqual(calls.map(c => c.service), ['play_media', 'media_stop']);
+  assert.equal(isActive(), false);
+});
+
+test('a failed DLNA reconnect revokes the renewed deadline instead of keeping a failed cast alive', async t => {
+  const { push, homeAssistant, children, isActive } = await fixture(t);
+  assert.equal((await push(tv)).displayed, true);
+  homeAssistant.state = 'idle';
+  const service = homeAssistant.callService.bind(homeAssistant);
+  homeAssistant.callService = (...args) => args[1] === 'play_media' ? { ok: false } : service(...args);
+  assert.equal((await push({ ...tv, renew: true, durationSec: 1800 })).code, 'TV_STREAM_FAILED');
+  assert.equal(children[0].killed, true);
+  assert.equal(isActive(), false);
+});
+
 test('a renewal waiting for TV state cannot replay over a replacement', async t => {
   const { push, calls, homeAssistant } = await fixture(t);
   await push(tv);

@@ -150,7 +150,7 @@ async function open(entry, live, outerSignal, options) {
 
 export function createCameraSourceRegistry(options = {}) {
   const { devices = new Map(), cameraSources = loadCameraSources() } = options;
-  function resolve(selector, context = {}) {
+  function lookup(selector, context = {}) {
     const entries = new Map();
     const rows = context.sources ?? cameraSources;
     const configs = new Map(cameraSources.map(row => [row.deviceId, row]));
@@ -175,6 +175,8 @@ export function createCameraSourceRegistry(options = {}) {
     }
     const choices = [...entries.values()];
     const names = (list) => list.some(name => normalized(name) === normalized(selector));
+    let robotPrivate = false;
+    let robotOffline = false;
     let matches = choices.filter(entry => entry.row.deviceId === selector || entry.id === selector);
     if (selector && !matches.length) {
       const aliases = choices.filter(entry => names(entry.aliases));
@@ -184,20 +186,46 @@ export function createCameraSourceRegistry(options = {}) {
       for (const robot of direct ? [direct] : robots) {
         const config = configs.get(robot.deviceId) || {};
         if (!direct && !names([robot.name, robot.displayName, config.name, config.displayName, ...(config.aliases || [])])) continue;
-        if (blocked(robot) || blocked(config)) return failure('CAMERA_PRIVACY_BLOCKED');
-        if (offline(robot) || offline(config)) return failure('CAMERA_OFFLINE');
+        robotPrivate ||= blocked(robot) || blocked(config);
+        robotOffline ||= offline(robot) || offline(config);
         const entry = entries.get(mounted(config) || mounted(robot));
         if (entry) aliases.push(entry);
       }
       matches = [...new Set(aliases)];
     }
     if (!selector) matches = choices.filter(entry => entry.online);
-    if (!matches.length) return failure(!selector && choices.length ? 'CAMERA_OFFLINE' : 'CAMERA_NOT_FOUND');
-    if (matches.length !== 1) return { ...failure('CAMERA_AMBIGUOUS'), candidates: matches.map(entry => entry.id) };
+    if (matches.length !== 1) {
+      if (robotPrivate) return failure('CAMERA_PRIVACY_BLOCKED');
+      if (robotOffline) return failure('CAMERA_OFFLINE');
+      if (!matches.length) return failure(!selector && choices.length ? 'CAMERA_OFFLINE' : 'CAMERA_NOT_FOUND');
+      return { ...failure('CAMERA_AMBIGUOUS'), candidates: matches.map(entry => entry.id) };
+    }
     const [entry] = matches;
-    if (entry.private) return failure('CAMERA_PRIVACY_BLOCKED');
-    if (!entry.online) return failure('CAMERA_OFFLINE');
-    return { ok: true, cameraDeviceId: entry.id, open: (live, signal) => open(entry, live, signal, options) };
+    // Keep denied identity private to the registry. It can revoke a matching lease, never open a feed.
+    if (entry.private || robotPrivate) return { ...failure('CAMERA_PRIVACY_BLOCKED'), id: entry.id };
+    if (!entry.online || robotOffline) return { ...failure('CAMERA_OFFLINE'), id: entry.id };
+    return { ok: true, id: entry.id, entry };
+  }
+
+  function resolve(selector, context) {
+    const source = lookup(selector, context);
+    if (!source.ok) return source.id ? failure(source.code) : source;
+    const original = selector ?? source.id;
+    function checkRenewal(latest = context, requested = original) {
+      // Both paths matter: the original robot and a newly selected robot may each restrict the same lens.
+      const selected = lookup(requested, latest);
+      if (requested !== original && requested !== source.id && selected.id !== source.id) {
+        return failure('CAMERA_CAST_NOT_ACTIVE');
+      }
+      const current = requested === original ? selected : lookup(original, latest);
+      if (current.code === 'CAMERA_PRIVACY_BLOCKED' || selected.code === 'CAMERA_PRIVACY_BLOCKED') {
+        return failure('CAMERA_PRIVACY_BLOCKED');
+      }
+      if (current.id !== source.id || !current.ok || selected.id !== source.id || !selected.ok) return failure('CAMERA_OFFLINE');
+      return { ok: true };
+    }
+    return { ok: true, cameraDeviceId: source.id, checkRenewal,
+      open: (live, signal) => open(source.entry, live, signal, options) };
   }
   return { resolve };
 }

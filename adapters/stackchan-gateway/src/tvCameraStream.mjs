@@ -115,20 +115,23 @@ export function createTvCameraStream({ homeAssistant, origin, logger = console, 
     if (!Number.isInteger(durationSec) || durationSec < 15 || durationSec > 1800) return failure('SCREEN_INVALID_PARAMS');
     if (!run?.started || Date.now() >= run.until
       || (leaseId !== undefined && leaseId !== run.leaseId) || (leaseOwner !== undefined && leaseOwner !== run.leaseOwner)
-      || (cameraDeviceId !== undefined && cameraDeviceId !== run.cameraDeviceId && cameraDeviceId !== run.selector)
       || (playerEntityId !== undefined && playerEntityId !== run.player)) return inactive;
     if (streamFormat !== undefined && streamFormat !== run.streamFormat) return failure('SCREEN_INVALID_PARAMS');
-    const health = run.checkSource?.(context);
-    if (health?.ok === false) {
-      await stop(run);
+    async function deny(health) {
+      if (health.code !== 'CAMERA_CAST_NOT_ACTIVE') await stop(run);
       return health;
     }
+    const health = run.checkSource(context, cameraDeviceId);
+    if (health?.ok === false) return deny(health);
     if (run.renewing) return failure('IMAGE_BUSY');
     run.renewing = true;
     try {
       let state = await stateOf(run);
       if (active !== run || Date.now() >= run.until) return inactive;
       if (state.identified && !state.owned) return preempt(run);
+      // Home Assistant can take seconds to reply. Do not replay after a local privacy change.
+      const latest = run.checkSource(context, cameraDeviceId);
+      if (latest?.ok === false) return deny(latest);
       armExpiry(run, durationSec);
       let reconnected = false;
       const dropped = state.owned ? ['idle', 'paused'].includes(state.playerState)
@@ -143,6 +146,8 @@ export function createTvCameraStream({ homeAssistant, origin, logger = console, 
         state = await stateOf(run);
         if (active !== run || Date.now() >= run.until) return inactive;
         if (state.identified && !state.owned) return preempt(run);
+        const verified = run.checkSource(context, cameraDeviceId);
+        if (verified?.ok === false) return deny(verified);
         reconnected = true;
       }
       if (state.playbackVerified) run.retried = false;
@@ -150,6 +155,7 @@ export function createTvCameraStream({ homeAssistant, origin, logger = console, 
     } catch {
       if (active !== run) return inactive;
       warn('TV_STREAM_FAILED');
+      await stop(run);
       return failure('TV_STREAM_FAILED');
     } finally {
       run.renewing = false;
@@ -206,7 +212,11 @@ export function createTvCameraStream({ homeAssistant, origin, logger = console, 
   async function start({ player, source, durationSec, streamFormat = 'hls', leaseOwner, checkSource = source.checkSource }) {
     if (active || closing || !['hls', 'mpegts'].includes(streamFormat)) return failure('TV_STREAM_FAILED');
     const run = { player, controller: new AbortController(), clients: new Set(), leaseId: randomBytes(12).toString('hex'),
-      leaseOwner, cameraDeviceId: source.cameraDeviceId, selector: source.selector, streamFormat, checkSource };
+      leaseOwner, cameraDeviceId: source.cameraDeviceId, streamFormat,
+      checkSource: source.checkRenewal ?? ((context, selector) => {
+        if (selector !== undefined && selector !== source.cameraDeviceId) return failure('CAMERA_CAST_NOT_ACTIVE');
+        return checkSource?.(context);
+      }) };
     active = run;
     const { signal } = run.controller;
     try {

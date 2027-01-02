@@ -108,7 +108,7 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
     if (!stage?.getState().connectedClients) return failure('STAGE_OFFLINE');
     stopStage();
     const run = current = { controller: new AbortController(), clients: new Set(), leaseId: randomBytes(12).toString('hex'),
-      leaseOwner, cameraDeviceId: source.cameraDeviceId, selector: source.selector, checkSource: source.checkSource };
+      leaseOwner, cameraDeviceId: source.cameraDeviceId, checkSource: source.checkRenewal };
     try {
       run.feed = await source.open(true, run.controller.signal);
       if (current !== run || !stage.getState().connectedClients) return failure('STAGE_OFFLINE');
@@ -154,13 +154,6 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
     if (!source.ok) return source;
     try {
       if (args.target === 'stackchan') return await displaySmall(args, source);
-      // Recheck the original robot as well as its mounted camera, using fresh Hub scope when supplied.
-      source.selector = args.cameraDeviceId ?? source.cameraDeviceId;
-      source.checkSource = (latest = context) => {
-        const checked = registry.resolve(source.selector, latest);
-        if (checked.code === 'CAMERA_PRIVACY_BLOCKED') return checked;
-        return checked.cameraDeviceId === source.cameraDeviceId ? { ok: true } : failure('CAMERA_OFFLINE');
-      };
       if (args.target === 'stage') return await displayStage(args, source);
       if (args.target === 'tv') return await tv.cast({ ...args, source });
       return failure('SCREEN_INVALID_PARAMS');
@@ -174,19 +167,17 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
     if (args.refreshSec !== undefined || (target !== 'tv' && (args.streamFormat !== undefined || args.playerEntityId !== undefined))) {
       return failure('SCREEN_INVALID_PARAMS');
     }
-    const selector = args.cameraDeviceId;
-    const cameraDeviceId = selector === undefined ? undefined : registry.resolve(selector, context).cameraDeviceId ?? selector;
-    if (target === 'tv') return tv.renewCamera({ ...args, cameraDeviceId }, context);
+    if (target === 'tv') return tv.renewCamera(args, context);
     if (target !== 'stage' || !Number.isInteger(durationSec) || durationSec < 5 || durationSec > 1800) {
       return failure('SCREEN_INVALID_PARAMS');
     }
     const run = current;
     if (!run?.published || (leaseId !== undefined && leaseId !== run.leaseId)
-      || (leaseOwner !== undefined && leaseOwner !== run.leaseOwner)
-      || (cameraDeviceId !== undefined && cameraDeviceId !== run.cameraDeviceId && cameraDeviceId !== run.selector)) {
+      || (leaseOwner !== undefined && leaseOwner !== run.leaseOwner)) {
       return failure('CAMERA_CAST_NOT_ACTIVE');
     }
-    const health = run.checkSource(context);
+    const health = run.checkSource(context, args.cameraDeviceId);
+    if (health.code === 'CAMERA_CAST_NOT_ACTIVE') return health;
     if (!health.ok || !stage.extendPreview(run.url, durationSec)) {
       stopStage(run);
       return health.ok ? failure('CAMERA_CAST_NOT_ACTIVE') : health;
