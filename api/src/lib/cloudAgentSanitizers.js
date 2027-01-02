@@ -1,4 +1,5 @@
 const { sanitizeId } = require('./protocol');
+const { callbackMessageId } = require('./callbackReceipts');
 const { sanitizeModelId } = require('./modelPolicy');
 const { QUEUED_INPUT } = require('./adaptiveModelEscalation');
 
@@ -391,7 +392,13 @@ function messageRichFields(raw) {
   const clientMessageId = sanitizeClientMessageId(raw?.clientMessageId || raw?.optimisticId);
   const dispatchSourceMessageId = sanitizeId(raw?.dispatchSourceMessageId);
   const dispatchDecisionId = sanitizeId(raw?.dispatchDecisionId);
+  const { chiefCallback, scope, highPrivacy, handoffTurnId } = raw?.meta || {};
+  const chiefCard = raw?.role === 'assistant' && chiefCallback === true
+    && (scope === 'readonly' || scope === 'action') && typeof highPrivacy === 'boolean'
+    && handoffTurnId && sanitizeId(handoffTurnId) === handoffTurnId
+    && raw.messageId === callbackMessageId('chief', handoffTurnId);
   return {
+    ...(chiefCard ? { meta: { chiefCallback, scope, highPrivacy, handoffTurnId } } : {}),
     ...(clientMessageId ? { clientMessageId, optimisticId: clientMessageId } : {}),
     ...(citations.length > 0 ? { citations } : {}),
     ...(externalArtifacts.length > 0 ? { externalArtifacts } : {}),

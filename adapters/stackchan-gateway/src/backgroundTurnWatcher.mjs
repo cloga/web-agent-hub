@@ -68,6 +68,17 @@ export function buildBackgroundAnnouncement(rawContent, { maxChars = 160 } = {})
   return `${BACKGROUND_ANNOUNCE_PREFIX}${spoken}`;
 }
 
+function isAnnounceableCallback(msg) {
+  if (msg?.hidden || msg?.meta?.highPrivacy === true || String(msg?.role || '').toLowerCase() !== 'assistant') return false;
+  const id = String(msg.messageId || '');
+  const meta = msg.meta;
+  if (id.startsWith('m_chh_cb_') || meta?.chiefCallback === true) {
+    return id.startsWith('m_chh_cb_') && meta?.chiefCallback === true
+      && meta.scope === 'readonly' && meta.highPrivacy === false;
+  }
+  return id.startsWith('cb_vbr_') || meta?.backgroundResearch === true || String(msg.turnId || '').startsWith('vbr_');
+}
+
 function findTerminalBackgroundReply(messages, turnId) {
   if (!Array.isArray(messages)) return null;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -252,21 +263,24 @@ export function createBackgroundTurnWatcher({
         }
         if (!Array.isArray(messages)) continue;
         for (const msg of messages) {
-          if (!msg || typeof msg !== 'object') continue;
-          if (String(msg.role || '').toLowerCase() !== 'assistant') continue;
-          const isBgResearch = String(msg.messageId || '').startsWith('cb_vbr_')
-            || msg.meta?.backgroundResearch === true
-            || String(msg.turnId || '').startsWith('vbr_');
-          if (!isBgResearch) continue;
+          if (!isAnnounceableCallback(msg)) continue;
           const status = String(msg.status || '').toLowerCase();
-          if (status === 'streaming' || status === 'pending' || status === 'running' || msg.streaming === true) continue;
+          if (['streaming', 'pending', 'pending_approval', 'running'].includes(status) || msg.streaming === true) continue;
           if (msg.createdAt != null) {
             const parsedTs = typeof msg.createdAt === 'number' ? msg.createdAt : Date.parse(String(msg.createdAt));
             if (Number.isFinite(parsedTs) && parsedTs < watch.sinceMs - 2000) continue;
           }
-          const key = String(msg.turnId || msg.messageId || '').trim();
+          const key = String(msg.meta?.handoffTurnId || msg.turnId || msg.messageId || '').trim();
+          // Inline readback can win after a card was queued while the device was busy.
+          if (msg.consumedInline === true) {
+            items.delete(key);
+            announced.add(key);
+            continue;
+          }
           if (!key || announced.has(key) || items.has(key)) continue;
-          const announcement = buildBackgroundAnnouncement(msg.content);
+          // Keep the card heading and request summary out of the spoken answer budget.
+          const body = String(msg.content || '').replace(/^\*\*✅ [^\n]+\n- [^\n]*\n\n/u, '');
+          const announcement = buildBackgroundAnnouncement(body);
           if (!announcement) {
             announced.add(key);
             continue;

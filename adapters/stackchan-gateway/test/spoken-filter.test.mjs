@@ -40,26 +40,29 @@ test('full and compact voice screen requests route explicitly and retain tool di
   }
 });
 
-test('both voice prompts prefer get_quick_summary, forbid serial grep/glob/read loops, and stay within char budget', () => {
+test('both voice prompts separate direct local lookups, async local research and Chief diagnostics within budget', () => {
   for (const [prefix, desk, budget] of [
     [VOICE_TURN_PROMPT_PREFIX, VOICE_FRONT_DESK_HINT, 378 + 594],
     [VOICE_TURN_PROMPT_COMPACT_PREFIX, VOICE_FRONT_DESK_COMPACT_HINT, 130 + 461],
   ]) {
     assert.match(prefix, /get_quick_summary/);
-    assert.match(prefix, /禁串行.*grep\/glob\/read/);
+    assert.match(prefix, /本机代码\/配置.*grep\/glob\/view.*直答.*禁串行/);
     assert.match(prefix, /只读查询同一步并行≤3次/);
-    assert.match(prefix, /start_background_research/);
-    assert.match(prefix, /不盲目重试.*Chief 一次/);
-    assert.match(desk, /重研究.*waitForReply=false.*后台.*(?:不轮询|严禁在同一轮调用)/);
+    assert.match(prefix, /本机多文件深查.*start_background_research.*异步.*结束本轮.*自动播报/);
+    assert.match(prefix, /不盲目重试/);
+    assert.match(desk, /仅跨机.*多节点.*Chief 台账.*Chief 一次.*handoff_to_chief.*慢.*waitForReply=false/);
+    assert.match(desk, /不轮询|严禁在同一轮调用/);
+    assert.doesNotMatch(desk, /重研究.*waitForReply|代码code_config_readonly/);
+    assert.match(desk, /隐私.*网页确认.*不公放/);
     assert.ok(prefix.length + desk.length <= budget);
   }
 });
 
-test('both front desk prompts route five diagnostic categories and keep writes behind approval', () => {
+test('both front desk prompts keep remote diagnostic categories and writes behind their respective gates', () => {
   for (const compact of [true, false]) {
     const prompt = buildVoiceTurnPrompt('查日志', { compact, readonlyFrontDesk: true });
     assert.match(prompt, /scope="readonly".*readonlyCategory/);
-    for (const category of ['log_inspection', 'host_service_diagnostics', 'device_asr_diagnostics', 'work_order_pr_status', 'code_config_readonly']) {
+    for (const category of ['log_inspection', 'host_service_diagnostics', 'device_asr_diagnostics', 'work_order_pr_status']) {
       assert.ok(prompt.includes(category), category);
     }
     assert.match(prompt, /Owner 声纹.*待你拍板.*批准/);

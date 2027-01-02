@@ -339,12 +339,15 @@ export function createHubClient({
     const rolloverRecommendation = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.rolloverRecommendation?.recommended
       ? raw.rolloverRecommendation
       : null;
-    return { messages, rolloverRecommendation };
+    return { messages, rolloverRecommendation, chiefHandoffs: raw?.session?.chiefHandoffs };
   }
 
   async function listMessages(sessionId, { limit = 20, signal } = {}) {
-    const { messages } = await fetchMessagesSnapshot(sessionId, { limit, signal });
-    return messages;
+    const { messages, chiefHandoffs } = await fetchMessagesSnapshot(sessionId, { limit, signal });
+    if (!Array.isArray(chiefHandoffs)) return messages;
+    return messages.map((msg) => msg?.meta?.chiefCallback === true && chiefHandoffs.some((receipt) =>
+      receipt?.consumedAt && receipt.handoffTurnId === msg.meta.handoffTurnId)
+      ? { ...msg, consumedInline: true } : msg);
   }
 
   function createTurnLease({

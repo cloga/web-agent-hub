@@ -203,7 +203,7 @@ export function coalesceSpokenSentences(sentences, {
   return merged;
 }
 
-const VOICE_TOOL_DISCIPLINE = '直接答，不调工具；状态用get_quick_summary，禁串行grep/glob/read，只读查询同一步并行≤3次；深研用start_background_research异步后台跑，报错不盲目重试，代查转Chief 一次。';
+const VOICE_TOOL_DISCIPLINE = '闲聊直接答，不调工具；状态用get_quick_summary。本机代码/配置轻查并行grep/glob/view直答，禁串行；只读查询同一步并行≤3次。本机多文件深查用start_background_research异步提交即结束本轮，完成自动播报。报错不盲目重试。';
 const SCREEN_HINT = '静默 screen_push：image、card、webpage（保留原始公网链接），摄像头/小车第一视角 kind="camera"：小屏快照/刷新 target=stackchan，副屏实时 target=stage，仅明确要求共享电视才 target=tv。屏或源不明先确认，不改投、不泄密；停播清屏原目标 clear=true。';
 
 export const VOICE_TURN_PROMPT_PREFIX =
@@ -215,18 +215,18 @@ export const VOICE_TURN_PROMPT_COMPACT_PREFIX =
   '[StackChan 语音对话] 口语简答无Markdown，只说结论。' + VOICE_TOOL_DISCIPLINE;
 
 const VOICE_CHIEF_ROUTING =
-  '代查调handoff_to_chief(scope="readonly", readonlyCategory=分类)：日志log_inspection、宿主机host_service_diagnostics、设备device_asr_diagnostics、PR/CI work_order_pr_status、代码code_config_readonly。'
+  '仅跨机、多节点或Chief 台账诊断转Chief 一次：handoff_to_chief(scope="readonly", readonlyCategory=分类)，慢查加waitForReply=false。日志log_inspection、宿主机host_service_diagnostics、设备device_asr_diagnostics、PR/CI work_order_pr_status。'
   + '须Owner 声纹和白名单才直转；pending_approval提示去网页「待你拍板」批准即止。'
   + '操作手机、改代码、改配置、部署、重启、提PR、写文件只调handoff_to_chief(scope="action")交「待你拍板」，勿自行执行。';
 
 export const VOICE_FRONT_DESK_HINT =
-  '只读语音前台（已启用 Skill）：非隐私只读查询和只读查询类 Skill 优先直接完成。'
+  '只读语音前台（已启用 Skill）：非隐私轻查和只读查询类 Skill 优先直接完成，不转 Chief。'
   + VOICE_CHIEF_ROUTING
-  + '长时重研究用 waitForReply=false 异步转后台，简报即结束，严禁在同一轮调用 read_chief_handoff_result 轮询。财务实盘、公司机密、个人隐私须网页确认，不公放敏感明细，不向公开仓库传隐私。';
+  + '异步提交后简报即止，严禁在同一轮调用 read_chief_handoff_result 轮询。财务实盘、公司机密、个人隐私须网页确认，不公放敏感明细，不向公开仓库传隐私。';
 
 export const VOICE_FRONT_DESK_COMPACT_HINT =
-  '只读语音前台（已启用 Skill）：非隐私只读直答。' + VOICE_CHIEF_ROUTING
-  + '重研究用 waitForReply=false 转后台即止，不轮询。财务/隐私须网页确认，不公放、不传公开仓库。';
+  '只读语音前台（已启用 Skill）：非隐私轻查直答，不转 Chief。' + VOICE_CHIEF_ROUTING
+  + '异步提交即止，不轮询。财务/机密/隐私须网页确认，不公放、不传公开仓库。';
 
 const PASSIVE_RULE = '仅用户明确要求安静、别插嘴、旁听或暂时休息时，才在开头加 [PASSIVE]；调音量、播放音乐、设备控制和正常问答严禁使用 [PASSIVE]。';
 

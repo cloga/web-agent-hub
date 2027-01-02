@@ -92,10 +92,10 @@ test('completed reads: barriers fence pending reads, evict LRU and retry structu
   assert.equal(await executor.execute(read(65)), 69);
 });
 
-test('A/B: 15-step voice and deep direct chat complete despite warnings, retries and hard host defaults', () => {
-  for (const [advisory, steps, warn, env] of [
-    ['voice', 15, 5, {}], ['direct', 40, 25, {}],
-    ['voice', 15, 6, { HUB_VOICE_TOOL_CALL_WARN: '6' }], ['direct', 40, 9, { HUB_DIRECT_TOOL_CALL_WARN: '9' }],
+test('A/B: voice and deep direct chat complete despite warnings, retries and hard host defaults', () => {
+  for (const [advisory, steps, warn, env, urgent] of [
+    ['voice', 17, 8, {}, 16], ['direct', 40, 25, {}],
+    ['voice', 15, 6, { HUB_VOICE_TOOL_CALL_WARN: '6' }, 14], ['direct', 40, 9, { HUB_DIRECT_TOOL_CALL_WARN: '9' }],
   ]) {
     const guard = createTurnRunawayGuard({ advisory, env: { ...env, HUB_TURN_TOOL_CALL_CAP: '1', HUB_PROGRESS_LEASE_WINDOW: '1' } });
     const notices = [];
@@ -112,11 +112,11 @@ test('A/B: 15-step voice and deep direct chat complete despite warnings, retries
       completed.push(id);
     }
     assert.deepEqual(completed, baseline);
-    const expectedSteps = advisory === 'voice' ? [2, 4, warn, warn * 2] : [2, 4, warn];
+    const expectedSteps = urgent ? [2, 4, warn, urgent] : [2, 4, warn];
     assert.deepEqual(notices.map(([step]) => step), expectedSteps);
     assert.match(notices.find(([step]) => step === warn)[1], /并行独立只读/);
     if (advisory === 'voice') {
-      assert.match(notices.find(([step]) => step === warn * 2)[1], /立即停止继续检索/);
+      assert.match(notices.find(([step]) => step === urgent)[1], /停止串行检索.*start_background_research/);
     }
   }
 });

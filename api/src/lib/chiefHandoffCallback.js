@@ -45,6 +45,7 @@ async function registerChiefHandoffCallback(store, chiefSessionId, {
   memberId,
   summary,
   scope = 'action',
+  highPrivacy = false,
   runId = '',
 } = {}) {
   if (!store || !chiefSessionId || !turnId || !sourceSessionId || !memberId || (scope !== 'action' && scope !== 'readonly')) return false;
@@ -56,6 +57,7 @@ async function registerChiefHandoffCallback(store, chiefSessionId, {
     memberId,
     summary: cleanSingleLine(summary || 'Chief 转交事项', 200),
     scope,
+    highPrivacy: Boolean(highPrivacy),
     ...(runId ? { runId } : {}),
     createdAt: new Date().toISOString(),
   };
@@ -150,6 +152,8 @@ async function publishChiefHandoffCallbacksIfNeeded(store, {
         messageId: cardId,
         role: 'assistant',
         content,
+        // Entries registered before privacy tracking must stay off the speaker.
+        meta: { chiefCallback: true, scope: entry.scope, highPrivacy: entry.highPrivacy !== false, handoffTurnId: entry.turnId },
         senderId: chiefSession.hostId || 'chief',
         senderName: 'Chief (Super Master)',
         hostId: chiefSession.hostId || '',
