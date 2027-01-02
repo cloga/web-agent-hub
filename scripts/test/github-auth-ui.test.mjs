@@ -85,7 +85,7 @@ test('PWA Azure TTS reads prose without ASR, resumes blocked playback, respects 
             messageId: `reply-${adapterType}`,
             role: 'assistant',
             turnId: `turn-${adapterType}`,
-            content: '可读正文 **摘要** 与 [文档](HTTPS://EXAMPLE.TEST/private?k=1)。\n````md\n```js\nprivateCode()\n```\n````\n双反引号 ``secretInline()`` 和未闭合围栏：\n```py\nleakToEof()',
+            content: '可读正文 **摘要**，`StackChan` 与 `Mobile Robot` 在 `showApp()` 后触发，见 [文档](HTTPS://EXAMPLE.TEST/private?k=1)。\n````md\n```js\nprivateCode()\n```\n````\n双反引号调用 ``secretInline(`x`)``、表达式 `const x = a && b;` 和未闭合围栏：\n```py\nleakToEof()',
           }];
           app.renderMessages();
           window.PwaTtsUi.sync();
@@ -103,8 +103,30 @@ test('PWA Azure TTS reads prose without ASR, resumes blocked playback, respects 
         assert.equal(req.provider, 'azure');
         assert.equal(req.fallback, false);
         assert.equal(req.featureTag, 'pwa_tts');
-        assert.match(req.text, /可读正文 摘要 与 文档/);
-        assert.doesNotMatch(req.text, /privateCode|secretInline|leakToEof|EXAMPLE\.TEST/i);
+        assert.match(req.text, /可读正文 摘要，StackChan 与 Mobile Robot 在 showApp 后触发，见 文档/);
+        assert.doesNotMatch(req.text, /privateCode|secretInline|const x|leakToEof|EXAMPLE\.TEST/i);
+
+        // Verify stop/play pill buttons have distinct borders, non-matching backgrounds, SVG icons, touch height, and zero overflow across themes
+        for (const theme of ['tech', 'business', 'playful']) {
+          const btnCheck = await page.evaluate((targetTheme) => {
+            document.documentElement.setAttribute('data-theme', targetTheme);
+            const notice = document.querySelector('.pwa-tts-notice');
+            const hostBg = getComputedStyle(notice.parentElement).backgroundColor;
+            const stop = document.getElementById('pwa-tts-stop');
+            const play = document.getElementById('pwa-tts-play');
+            const sStyle = getComputedStyle(stop);
+            const pStyle = getComputedStyle(play);
+            const nStyle = getComputedStyle(notice);
+            return {
+              overflow: document.documentElement.scrollWidth > window.innerWidth,
+              noticeDistinct: nStyle.backgroundColor !== hostBg && parseFloat(nStyle.borderTopWidth) >= 1,
+              stopDistinct: sStyle.backgroundColor !== hostBg && sStyle.backgroundColor !== nStyle.backgroundColor && parseFloat(sStyle.borderTopWidth) >= 1 && stop.querySelectorAll('svg').length === 1 && stop.getBoundingClientRect().height >= 34,
+              playDistinct: pStyle.backgroundColor !== hostBg && pStyle.backgroundColor !== nStyle.backgroundColor && parseFloat(pStyle.borderTopWidth) >= 1 && play.querySelectorAll('svg').length === 1 && play.getBoundingClientRect().height >= 34,
+            };
+          }, theme);
+          assert.deepEqual(btnCheck, { overflow: false, noticeDistinct: true, stopDistinct: true, playDistinct: true }, `TTS bar contrast/bounds at ${width}px/${theme}`);
+        }
+        await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'tech'));
 
         await page.locator('#pwa-tts-play').click();
         await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'playing');
