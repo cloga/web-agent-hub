@@ -787,6 +787,53 @@ test('Hub heartbeats replace a historical reset-loop warning with the current fu
   assert.notEqual(resolvePrimaryAttribution({ hardwareHealth: { counts24h: hw.counts24h } }).code, 'power_reboot_loop');
 });
 
+test('hardware projection keeps sample clocks independent of newer disconnects and sparse heartbeats', () => {
+  const batteryAt = '2026-12-30T12:00:00.000Z';
+  const sampled = '2026-12-30T12:06:00.000Z';
+  const disconnected = '2026-12-30T12:07:00.000Z';
+  const old = sanitizeHardwareHealth({
+    updatedAt: disconnected, lastDisconnect: { at: disconnected }, batteryLevel: 8,
+    telemetryUpdatedAt: batteryAt, batteryUpdatedAt: '2026-12-30T12:00:00Z', uptimeS: 10,
+  });
+  assert.equal(old.telemetryUpdatedAt, batteryAt);
+  assert.equal(old.batteryUpdatedAt, batteryAt);
+  const sparse = mergeHardwareHealth(old, {
+    updatedAt: disconnected, telemetryUpdatedAt: sampled, batteryUpdatedAt: 'invalid', uptimeS: 370,
+  });
+  assert.equal(sparse.batteryUpdatedAt, batteryAt);
+  assert.equal(sparse.telemetryUpdatedAt, sampled);
+  assert.equal(sparse.batteryLevel, 8);
+  const fresh = { updatedAt: sampled, telemetryUpdatedAt: sampled, batteryUpdatedAt: sampled,
+    battery: { level: 81, voltageMv: 4020 }, uptimeS: 370 };
+  const source = hardwareHealth => ({ diagnostics: { hardwareHealth } });
+  for (const merged of [
+    mergeHardwareHealth(old, fresh), mergeHardwareHealth(fresh, old),
+    resolveLogicalHardwareHealth({ hardwareHealth: old }, [source(fresh)]),
+    resolveLogicalHardwareHealth({ hardwareHealth: fresh }, [source(old)]),
+    resolveLogicalHardwareHealth({ hardwareHealth: sparse }, [source(fresh)]),
+  ]) {
+    assert.equal(merged.updatedAt, disconnected);
+    assert.equal(merged.batteryUpdatedAt, sampled);
+    assert.equal(merged.telemetryUpdatedAt, sampled);
+    assert.equal(merged.batteryLevel, 81);
+    assert.equal(merged.battery.voltageMv, 4020);
+    assert.equal(merged.uptimeS, 370);
+  }
+  const malformed = sanitizeHardwareHealth({ batteryLevel: 0, telemetryUpdatedAt: [], batteryUpdatedAt: 'invalid' });
+  assert.equal(malformed.telemetryUpdatedAt, '');
+  assert.equal(malformed.batteryUpdatedAt, '');
+  const reset = mergeHardwareHealth(fresh, {
+    ...old, telemetryUpdatedAt: disconnected, resetReason: 'brownout',
+    diagnosis: { code: 'power_brownout', status: 'critical' },
+  });
+  assert.equal(reset.batteryLevel, 81);
+  assert.equal(reset.diagnosis?.code, 'power_brownout');
+  const legacy = mergeHardwareHealth({ updatedAt: batteryAt, batteryLevel: 8 },
+    { updatedAt: disconnected, lastDisconnect: { at: disconnected } });
+  assert.equal(legacy.telemetryUpdatedAt, batteryAt);
+  assert.equal(legacy.batteryUpdatedAt, batteryAt);
+});
+
 test('Hub power projection bounds fields and preserves sparse or stale observations without mixing scopes', () => {
   const updatedAt = '2026-12-30T12:00:00.000Z';
   const later = '2026-12-30T12:01:00.000Z';

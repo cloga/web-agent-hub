@@ -6,6 +6,8 @@ const { CATEGORIES } = require('./anomalyInbox');
 const { voiceStats } = require('./quickSummaryStats');
 const { traceCounters } = require('./deviceTraceCounters');
 
+const HARDWARE_TELEMETRY_STALE_MS = 5 * 60 * 1000;
+
 function observed(value, now) {
   const at = Date.parse(value);
   return Number.isFinite(at) ? { observedAt: new Date(at).toISOString(), ageMs: Math.max(0, now - at) }
@@ -14,8 +16,16 @@ function observed(value, now) {
 
 function deviceHealth(d, owner, now) {
   const { hardwareHealth: hw, audioFrontend: audio, voiceprints, asrTelemetry: asr, asrCircuit: circuit } = d.diagnostics || {};
+  const hardware = observed(hw?.telemetryUpdatedAt ?? hw?.updatedAt, now);
+  const hasBattery = hw?.battery || hw?.batteryLevel != null || hw?.batteryCharging != null || hw?.batteryDischarging != null;
+  const battery = observed(hasBattery ? (hw.batteryUpdatedAt ?? hardware.observedAt) : null, now);
   return {
     deviceId: d.deviceId, online: d.online, hardwareReachable: d.hardwareReachable, ...observed(d.lastSeenAt, now),
+    hardwareObservedAt: hardware.observedAt, hardwareAgeMs: hardware.ageMs,
+    hardwareStale: hardware.ageMs !== null && hardware.ageMs > HARDWARE_TELEMETRY_STALE_MS,
+    batteryUpdatedAt: battery.observedAt, batteryAgeMs: battery.ageMs,
+    batteryStale: battery.ageMs !== null && battery.ageMs > HARDWARE_TELEMETRY_STALE_MS,
+    batteryVoltageMv: hw?.battery?.voltageMv ?? null, uptimeS: hw?.uptimeS ?? null,
     batteryLevel: hw?.batteryLevel ?? null, charging: hw?.batteryCharging ?? null, tempC: hw?.tempC ?? null,
     audio: { vad: audio?.vadAvailable ?? null, denoise: audio?.denoiseAvailable ?? null,
       sttErrors: d.telemetry?.sttErrors ?? null, ttsErrors: d.telemetry?.ttsErrors ?? null },

@@ -83,6 +83,15 @@ export function batteryStatusChanged(current, previous) {
     || (voltage !== null && lastVoltage !== null && Math.abs(voltage - lastVoltage) >= 25);
 }
 
+export function staleBatteryDiagnosis(diagnosis, { battery, batteryLevel, batteryAgeMs = null }) {
+  const level = toFiniteInt(batteryLevel ?? battery?.level, 0, 100);
+  const voltage = toFiniteInt(battery?.voltageMv, 2500, 5000);
+  const readings = [level !== null && `${level}%`, voltage !== null && `${voltage} mV`].filter(Boolean);
+  const last = readings.length ? `（上次 ${readings.join('，')}）` : '';
+  const age = Number.isFinite(batteryAgeMs) ? ` ${Math.max(1, Math.round(batteryAgeMs / 60_000))} 分钟` : '';
+  return { ...diagnosis, summary: `${diagnosis.summary} · 电量快照已滞后${age}${last}，待重新采样` };
+}
+
 export function applyBatteryPowerDiagnosis(diagnosis, battery) {
   const full = battery?.level >= 95;
   const vbusMissing = battery?.vbusGood === false;

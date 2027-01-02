@@ -140,6 +140,11 @@ one preset, or comma-separated `sections`: `device_health`, `disconnect_trace`,
 `prNumber` or `prState=open|closed|all`. Voice details require a live device grant and
 a complete Owner match. Stop on `VOICEPRINT_REQUIRED`; check `sectionStatus`, `truncated` and `cache` (10–60 s).
 
+In `device_health`, `observedAt`/`ageMs` describe the gateway heartbeat, not the battery.
+Check `hardwareObservedAt`/`hardwareAgeMs` for telemetry and `batteryUpdatedAt`/`batteryAgeMs`
+for the last battery reading. `hardwareStale` and `batteryStale` flag samples older than five
+minutes; a null age means unknown. `batteryVoltageMv` and `uptimeS` are last reported values.
+
 Heartbeat queue recovery treats an explicit `activeSessionIds` list (including
 older draining workers' sessions) as authoritative over the new worker's idle
 flag and restart timestamp. Idle-only orphan recovery waits for a 60-second turn

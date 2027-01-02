@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   applyAxp2101ResetDiagnosis, applyBatteryPowerDiagnosis, batteryStatusChanged, extractAxp2101ResetStatus,
-  mergeBatterySample, normalizeBattery, toFiniteInt,
+  mergeBatterySample, normalizeBattery, staleBatteryDiagnosis, toFiniteInt,
 } from './deviceHealthFields.mjs';
+import { createStatusSampler } from './deviceHealthSampler.mjs';
 import { createDeviceRebootHealth } from './deviceRebootHealth.mjs';
 
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
@@ -14,7 +15,9 @@ const MAX_PING_SAMPLES = 10;
 const MAX_RECENT_EVENTS = 10;
 const MAX_STORED_EVENTS = 1000;
 const MAX_LOG_LINES = 1500;
-const STATUS_PERSIST_MIN_INTERVAL_MS = 15 * 60 * 1000;
+export const HARDWARE_TELEMETRY_STALE_MS = 5 * 60 * 1000;
+const STATUS_PERSIST_MIN_INTERVAL_MS = HARDWARE_TELEMETRY_STALE_MS;
+const DISK_SYNC_INTERVAL_MS = 10_000;
 
 export const RESET_REASON_BY_CODE = Object.freeze({
   0: 'unknown',
@@ -133,6 +136,10 @@ export function extractMcpDeviceStatus(status, { deviceId = '' } = {}) {
 }
 
 export function classifyHardwareHealthDiagnosis(metrics = {}) {
+  if (metrics.batteryStale === true) {
+    const primary = classifyPrimaryHardwareHealth({ ...metrics, batteryLevel: null });
+    return staleBatteryDiagnosis(primary, metrics);
+  }
   return applyBatteryPowerDiagnosis(classifyPrimaryHardwareHealth(metrics), metrics.battery);
 }
 
@@ -272,6 +279,8 @@ export function createDeviceHealthStore({
   const relayStartedAt = new Date(nowImpl()).toISOString();
   const state = {
     updatedAt: '',
+    telemetryUpdatedAt: '',
+    batteryUpdatedAt: '',
     deviceId: '',
     firmwareVersion: '',
     firmwareDeviceId: '',
@@ -298,6 +307,8 @@ export function createDeviceHealthStore({
   let lastPingRttMs = null;
   let diskLineCount = 0;
   let lastPersistedStatus = null;
+  let nextDiskCheck = 0;
+  let lastDiskStat;
 
   function pruneOld(nowMs) {
     const cutoff = nowMs - safeWindowMs;
@@ -320,6 +331,8 @@ export function createDeviceHealthStore({
   function shouldPersistStatus(entry) {
     if (!lastPersistedStatus) return true;
     if (entry.ts - lastPersistedStatus.ts >= STATUS_PERSIST_MIN_INTERVAL_MS) return true;
+    // A recent status without battery data must not delay the next fresh reading.
+    if (Date.parse(entry.batteryUpdatedAt) - Date.parse(lastPersistedStatus.batteryUpdatedAt) >= STATUS_PERSIST_MIN_INTERVAL_MS) return true;
     if (entry.deviceId !== lastPersistedStatus.deviceId || entry.firmwareVersion !== lastPersistedStatus.firmwareVersion) return true;
     if (entry.resetReason !== lastPersistedStatus.resetReason) return true;
     if (entry.pmicPowerOnStatus !== lastPersistedStatus.pmicPowerOnStatus
@@ -331,13 +344,22 @@ export function createDeviceHealthStore({
     return false;
   }
 
-  function applySampleFields(sample, isoAt) {
-    state.updatedAt = isoAt;
+  function applySampleFields(sample, isoAt, batteryAt = isoAt) {
+    if (isoAt > state.updatedAt) state.updatedAt = isoAt;
+    state.telemetryUpdatedAt = isoAt;
     if (sample.deviceId) state.deviceId = cleanStr(sample.deviceId, 48);
     const firmwareVersion = cleanStr(sample.firmwareVersion, 40);
     const firmwareChanged = firmwareVersion && state.firmwareDeviceId === state.deviceId && firmwareVersion !== state.firmwareVersion;
     const sameSampleScope = state.batteryDeviceId === state.deviceId && !firmwareChanged;
-    state.battery = mergeBatterySample(sameSampleScope ? state.battery : null, sample.battery);
+    if (!sameSampleScope) {
+      state.battery = null;
+      state.batteryUpdatedAt = '';
+    }
+    const battery = mergeBatterySample(state.battery, sample.battery);
+    if (battery !== state.battery && batteryAt >= state.batteryUpdatedAt) {
+      state.battery = battery;
+      state.batteryUpdatedAt = batteryAt;
+    }
     state.batteryDeviceId = state.deviceId;
     if (firmwareVersion) {
       state.firmwareVersion = firmwareVersion;
@@ -396,84 +418,62 @@ export function createDeviceHealthStore({
     }
   }
 
-  if (logFile && fs.existsSync(logFile)) {
+  function syncFromDiskIfUpdated(nowMs, initial = false) {
+    if (!logFile || nowMs < nextDiskCheck) return;
+    nextDiskCheck = nowMs + DISK_SYNC_INTERVAL_MS;
     try {
-      const nowMs = nowImpl();
+      const stat = fs.statSync(logFile, { throwIfNoEntry: false });
+      if (!stat || (stat.size === lastDiskStat?.size && stat.mtimeMs === lastDiskStat.mtimeMs)) return;
       const cutoff = nowMs - safeWindowMs;
+      const watermark = Date.parse(state.telemetryUpdatedAt);
       const lines = fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(Boolean);
       diskLineCount = lines.length;
-      let latestStatusEvent = null;
+      const pending = [];
       for (const line of lines) {
         try {
           const item = JSON.parse(line);
           if (!item || typeof item !== 'object') continue;
           const ts = Number(item.ts) || Date.parse(item.at || '') || 0;
           if (!ts || ts < cutoff) continue;
-          const normalized = { ...item, ts, at: item.at || new Date(ts).toISOString() };
-          if (normalized.kind === 'device_status') {
-            applySampleFields(normalized, normalized.at);
-            latestStatusEvent = { ...normalized, battery: state.battery };
-            recordWifiSample(normalized.deviceId, normalized);
-            continue;
-          }
-          events.push(normalized);
-          if (normalized.kind === 'ota_check') {
-            applySampleFields(normalized, normalized.at);
-            recordWifiSample(normalized.deviceId, normalized);
-          } else if (normalized.kind === 'disconnect') {
-            const ldInitiator = normalizeDisconnectInitiator(normalized.initiator);
-            const ldErrCode = cleanErrorCode(normalized.errorCode);
-            state.lastDisconnect = {
-              at: normalized.at,
-              code: normalized.code ?? null,
-              reason: cleanStr(normalized.reason, 80),
-              bucket: normalized.bucket || 'tcp_abnormal',
-              ...(ldInitiator ? { initiator: ldInitiator } : {}),
-              ...(ldErrCode ? { errorCode: ldErrCode } : {}),
-            };
-          }
+          if (!initial && (ts <= watermark || (item.kind !== 'device_status' && item.kind !== 'ota_check'))) continue;
+          pending.push({ ...item, ts, at: new Date(ts).toISOString() });
         } catch { /* skip malformed line */ }
       }
-      if (latestStatusEvent) {
-        events.push(latestStatusEvent);
-        events.sort((a, b) => a.ts - b.ts);
-        lastPersistedStatus = latestStatusEvent;
+      for (const entry of pending.sort((a, b) => a.ts - b.ts)) {
+        if (entry.kind === 'device_status' || entry.kind === 'ota_check') {
+          // Sparse records carry the last battery through compaction, not a new reading.
+          const batteryMs = Date.parse(entry.batteryUpdatedAt);
+          const batteryAt = Number.isFinite(batteryMs) && batteryMs <= entry.ts
+            ? new Date(batteryMs).toISOString() : entry.at;
+          applySampleFields(entry, entry.at, batteryAt);
+          recordWifiSample(entry.deviceId, entry);
+          if (entry.kind === 'device_status') {
+            entry.battery = state.battery;
+            entry.batteryUpdatedAt = state.batteryUpdatedAt;
+            lastPersistedStatus = entry;
+          }
+        } else if (entry.kind === 'disconnect') {
+          state.updatedAt = entry.at;
+          const initiator = normalizeDisconnectInitiator(entry.initiator);
+          const errorCode = cleanErrorCode(entry.errorCode);
+          state.lastDisconnect = {
+            at: entry.at, code: entry.code ?? null, reason: cleanStr(entry.reason, 80),
+            bucket: entry.bucket || 'tcp_abnormal',
+            ...(initiator ? { initiator } : {}), ...(errorCode ? { errorCode } : {}),
+          };
+        }
+        appendEvent(entry, false);
       }
-      pruneOld(nowMs);
+      if (pending.length && !initial) events.sort((a, b) => a.ts - b.ts);
+      lastDiskStat = stat;
     } catch (err) {
       logger?.warn?.(`[device-health] load failed: ${err?.message || err}`);
     }
   }
 
-  function recordOtaCheck(info = {}) {
-    if (!info || typeof info !== 'object') return getSnapshot();
-    const ts = nowImpl();
-    const at = new Date(ts).toISOString();
-    clearOfflinePingHistory();
-    applySampleFields(info, at);
-    const entry = {
-      ts,
-      at,
-      kind: 'ota_check',
-      deviceId: state.deviceId,
-      firmwareVersion: cleanStr(info.firmwareVersion, 40),
-      rssi: toFiniteInt(info.rssi, -127, -1),
-      signal: deriveWifiSignal(info.rssi, info.signal),
-      channel: toFiniteInt(info.channel, 1, 200),
-      battery: state.battery,
-      ...state.pmicResetStatus,
-      resetReason: normalizeResetReason(info.resetReason, info.resetReasonCode),
-      resetReasonCode: toFiniteInt(info.resetReasonCode, 0, 32),
-      uptimeS: toFiniteInt(info.uptimeS, 0, 365 * 86400),
-      freeHeap: toFiniteInt(info.freeHeap, 0, 64 * 1024 * 1024),
-      minFreeHeap: toFiniteInt(info.minFreeHeap, 0, 64 * 1024 * 1024),
-    };
-    recordWifiSample(info.deviceId, entry);
-    appendEvent(entry);
-    return getSnapshot();
-  }
+  syncFromDiskIfUpdated(nowImpl(), true);
 
-  function recordDeviceStatus(info = {}) {
+  function recordSample(kind, info) {
     if (!info || typeof info !== 'object') return getSnapshot();
     const ts = nowImpl();
     const at = new Date(ts).toISOString();
@@ -482,13 +482,14 @@ export function createDeviceHealthStore({
     const entry = {
       ts,
       at,
-      kind: 'device_status',
+      kind,
       deviceId: state.deviceId,
-      ...(info.firmwareVersion ? { firmwareVersion: cleanStr(info.firmwareVersion, 40) } : {}),
+      ...(kind === 'ota_check' || info.firmwareVersion ? { firmwareVersion: cleanStr(info.firmwareVersion, 40) } : {}),
       rssi: toFiniteInt(info.rssi, -127, -1),
       signal: deriveWifiSignal(info.rssi, info.signal),
       channel: toFiniteInt(info.channel, 1, 200),
       battery: state.battery,
+      batteryUpdatedAt: state.batteryUpdatedAt,
       ...state.pmicResetStatus,
       resetReason: normalizeResetReason(info.resetReason, info.resetReasonCode),
       resetReasonCode: toFiniteInt(info.resetReasonCode, 0, 32),
@@ -496,12 +497,15 @@ export function createDeviceHealthStore({
       freeHeap: toFiniteInt(info.freeHeap, 0, 64 * 1024 * 1024),
       minFreeHeap: toFiniteInt(info.minFreeHeap, 0, 64 * 1024 * 1024),
     };
-    const persist = shouldPersistStatus(entry);
+    const persist = kind === 'ota_check' || shouldPersistStatus(entry);
     recordWifiSample(info.deviceId, entry);
-    if (persist) lastPersistedStatus = entry;
+    if (persist && kind === 'device_status') lastPersistedStatus = entry;
     appendEvent(entry, persist);
     return getSnapshot();
   }
+
+  const recordOtaCheck = (info = {}) => recordSample('ota_check', info);
+  const recordDeviceStatus = (info = {}) => recordSample('device_status', info);
 
   function recordDisconnect({ deviceId = '', code = null, reason = '', initiator = '', errorCode = '', isSleep = false } = {}) {
     const ts = nowImpl();
@@ -595,6 +599,7 @@ export function createDeviceHealthStore({
 
   function getSnapshot({ relayUpdateState = '' } = {}) {
     const now = nowImpl();
+    syncFromDiskIfUpdated(now);
     pruneOld(now);
     const recentCutoff = now - RECENT_POWER_RESET_WINDOW_MINUTES * 60_000;
     const counts24h = {
@@ -637,6 +642,11 @@ export function createDeviceHealthStore({
     counts24h.powerResetBurst10m = computeMaxBurstInWindow(powerResetBootTs, POWER_REBOOT_BURST_WINDOW_MS);
     const recentPowerResetBurst10m = computeMaxBurstInWindow(recentPowerResetBootTs, POWER_REBOOT_BURST_WINDOW_MS);
     const battery = state.batteryDeviceId === state.deviceId ? state.battery : null;
+    const batteryUpdatedAt = battery ? state.batteryUpdatedAt : '';
+    const ageMs = at => at ? Math.max(0, Math.floor(now - Date.parse(at))) : null;
+    const telemetryAgeMs = ageMs(state.telemetryUpdatedAt);
+    const batteryAgeMs = ageMs(batteryUpdatedAt);
+    const batteryStale = batteryAgeMs !== null && batteryAgeMs > HARDWARE_TELEMETRY_STALE_MS;
     const pmicResetStatus = state.batteryDeviceId === state.deviceId ? state.pmicResetStatus : {};
     const lanPingLossPct = pingHistory.length >= 2 && pingHistory.some(Boolean)
       ? Math.round((pingHistory.filter((ok) => !ok).length / pingHistory.length) * 100)
@@ -647,6 +657,8 @@ export function createDeviceHealthStore({
       batteryLevel: battery?.level ?? null,
       batteryCharging: battery?.charging ?? null,
       battery,
+      batteryAgeMs,
+      batteryStale,
       ...pmicResetStatus,
       resetReason: state.resetReason,
       resetReasonCode: state.resetReasonCode,
@@ -683,6 +695,12 @@ export function createDeviceHealthStore({
 
     return {
       updatedAt: state.updatedAt,
+      telemetryUpdatedAt: state.telemetryUpdatedAt,
+      telemetryAgeMs,
+      telemetryStale: telemetryAgeMs !== null && telemetryAgeMs > HARDWARE_TELEMETRY_STALE_MS,
+      batteryUpdatedAt,
+      batteryAgeMs,
+      batteryStale,
       deviceId: state.deviceId,
       firmwareVersion: state.firmwareDeviceId === state.deviceId ? state.firmwareVersion : '',
       wifiRssi: state.wifiRssi,
@@ -719,81 +737,12 @@ export function createDeviceHealthStore({
   return { recordOtaCheck, recordDeviceStatus, recordDisconnect, recordConnect, recordHello, recordDeviceReboot, finishDeviceReboot, recordLanPing, resetLanPing, getSnapshot };
 }
 
-export function createDeviceHealthSampler({
-  deviceHealth,
-  getDeviceStatus,
-  devices,
-  initialDelayMs = 5000,
-  intervalMs = 60_000,
-  timeoutMs = 4000,
-  onSample,
-  logger = console,
-} = {}) {
-  const safeDelayMs = Math.max(10, Math.floor(Number(initialDelayMs) || 5000));
-  const safeIntervalMs = Math.max(5000, Math.floor(Number(intervalMs) || 60_000));
-  const pendingTimers = new Map();
-  let pollTimer = null;
-
-  const isDeviceIdle = (device) => Boolean(
-    device
-    && device.mcpSupported
-    && device.conn?.readyState === 'open'
-    && !device.listening
-    && !device.activeTurnAbort
-    && !device._speakingNow
-    && !device.capturingPhotoCount
-    && !device.sleepTransition,
-  );
-
-  async function sampleDevice(device) {
-    if (!isDeviceIdle(device) || typeof getDeviceStatus !== 'function') return false;
-    try {
-      const res = await getDeviceStatus(device, { timeoutMs });
-      if (!res?.ok || !res.status || devices.get(device.id) !== device || device.conn?.readyState !== 'open') return false;
-      const parsed = extractMcpDeviceStatus(res.status, { deviceId: device.id });
-      if (parsed) {
-        const snapshot = deviceHealth.recordDeviceStatus(parsed);
-        onSample?.(snapshot);
-      }
-      return true;
-    } catch (err) {
-      logger?.debug?.(`[device-health] get_device_status failed: ${err?.message || err}`);
-      return false;
-    }
-  }
-
-  function clearDevice(device) {
-    const key = device?.id || '';
-    const t = pendingTimers.get(key);
-    if (t) { clearTimeout(t); pendingTimers.delete(key); }
-  }
-
-  function scheduleOnHello(device) {
-    if (!device?.mcpSupported) return;
-    clearDevice(device);
-    const t = setTimeout(() => {
-      pendingTimers.delete(device.id);
-      void sampleDevice(device);
-    }, safeDelayMs);
-    t.unref?.();
-    pendingTimers.set(device.id, t);
-  }
-
-  function start() {
-    if (pollTimer) return;
-    pollTimer = setInterval(() => {
-      for (const dev of Array.from(devices?.values?.() || [])) {
-        if (isDeviceIdle(dev)) void sampleDevice(dev);
-      }
-    }, safeIntervalMs);
-    pollTimer.unref?.();
-  }
-
-  function stop() {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    for (const t of pendingTimers.values()) clearTimeout(t);
-    pendingTimers.clear();
-  }
-
-  return { scheduleOnHello, clearDevice, sampleDevice, start, stop };
+export function createDeviceHealthSampler({ deviceHealth, onSample, ...options } = {}) {
+  return createStatusSampler(options, (device, status) => {
+    const parsed = extractMcpDeviceStatus(status, { deviceId: device.id });
+    if (!parsed) return false;
+    const snapshot = deviceHealth.recordDeviceStatus(parsed);
+    onSample?.(snapshot);
+    return true;
+  });
 }
