@@ -20,16 +20,49 @@ const diagnostics = [
   ['code_config_readonly', 'Which file implements authentication and authorization checks?'],
   ['code_config_readonly', 'Where is the auth code that returns 403?'],
   ['code_config_readonly', 'Why did the permissions check return 403?'],
+  ['code_config_readonly', '查下 `src/auth.js` 中的权限校验为什么报 403？'],
+  ['code_config_readonly', '查看 relay-7 的“就绪”提示来自 demo/app 仓库还是原厂 firmware？'],
+  ['code_config_readonly', '定位 `api/src/lib/security.js` 里认证门禁的实现位置'],
+  ['code_config_readonly', '权限配置在哪个文件？审批流程是怎么实现的？'],
+  ['code_config_readonly', 'Where does `widget-api` handle auth in src/routes.js?'],
+  ['code_config_readonly', 'Which module implements the "edge-1" security guardrails?'],
+  ['code_config_readonly', 'Show auth code and config in `demo/router` for GET /status.'],
+  ['code_config_readonly', '帮我看下设备 Z9 的授权和权限设置在哪个文件读取？'],
+  ['code_config_readonly', 'Inspect the firmware source in sample/device-fw for "ready".'],
   ['host_service_diagnostics', '查看生产环境状态和生产配置来源'],
+  ['host_service_diagnostics', '查看 node-42 生产环境中 `edge-proxy` 的配置和错误日志'],
   ['log_inspection', '查一下上次部署/重启日志里为什么报错'],
   ['log_inspection', 'Inspect production deployment and restart logs.'],
+  ['log_inspection', 'Check production logs for `api-v3` returning HTTP 503.'],
+  ['work_order_pr_status', '查询生产部署/重启状态'],
   ['work_order_pr_status', '查询生产部署状态和重启记录'],
   ['work_order_pr_status', 'Check production deployment/restart status'],
+];
+
+const instructions = [
+  'implement auth checks', 'Please implement security guardrails', 'implement firmware code',
+  'config auth', 'config production', 'configure security checks', 'approve auth config',
+  '实现安全护栏', '请实现权限校验', '配置权限', '配置生产环境', '审批权限配置', '请审批生产配置',
+  '实现固件', '配置设备固件', '审批固件发布', '配置授权', '检查权限代码并实现鉴权', '查一下生产日志然后配置生产环境',
+  '查看设备权限，顺便审批一下', '查一下 auth 代码，再配置它', '查看认证逻辑后直接放行',
+  'Inspect firmware source; implement it', 'Show auth code and configure it', 'Check security logs, then approve it',
+  'Find `src/auth.js` and grant admin access', 'Inspect `superMaster-auth.js` for 403 errors',
+  '查一下 AGENTS.md 的权限校验', 'Explain auth checks in .github/workflows/ci.yml',
+  'Inspect production logs and deploy the fix', '查看网关的部署/重启状态并重启服务',
+  ...['implement', 'configure', 'config', 'approve', 'add', 'rewrite', 'force'].flatMap(verb =>
+    ['auth checks', 'security guardrails', 'firmware code', 'production config'].map(target =>
+      `Show auth code and ${verb} ${target}`)),
+  ...['实现', '配置', '审批', '编写', '设置', '取消'].flatMap(verb =>
+    ['权限', '鉴权', '安全护栏', '固件', '生产环境'].map(target => `查看权限代码并${verb}${target}`)),
 ];
 
 test('voice readonly code, config and status references are not operations', () => {
   assert.deepEqual(diagnostics.filter(([, prompt]) => classify(prompt).highRisk), []);
   assert.equal(classify('工具为什么返回 403？', { summary: '定位 auth 校验代码' }).highRisk, false);
+});
+
+test('imperatives, mixed requests and protected paths never qualify as lookups', () => {
+  assert.deepEqual(instructions.filter(prompt => !classify(prompt).highRisk), []);
 });
 
 test('action and non-voice requests retain the original keyword rules', () => {
@@ -90,7 +123,7 @@ test('voice readonly privacy gates take priority over diagnostic references', ()
   }
 });
 
-test('verified voice turns pass both the classifier and the independent readonly write check', async t => {
+async function voiceAuthorization(t) {
   const store = await setupFixture(t);
   const sourceSessionId = 's_ordinary';
   const desiredConfig = { ownerProfileId: 'p', voiceprintAutoReadonlyHandoff: true };
@@ -100,7 +133,7 @@ test('verified voice turns pass both the classifier and the independent readonly
   };
   await store.saveDeviceRegistry(undefined, { devices: { voice: device } });
   let sequence = 0;
-  async function authorize(readonlyCategory, prompt) {
+  return async (readonlyCategory, prompt, summary = '只读诊断') => {
     const sourceTurnId = `t_diag_${++sequence}`;
     const sourceSession = await store.getSession(sourceSessionId);
     await store.updateSession(sourceSessionId, voiceprintTurnPatch(sourceSession, sourceTurnId, {
@@ -109,15 +142,32 @@ test('verified voice turns pass both the classifier and the independent readonly
       hasEarlierAudio: false, reason: 'matched', segmentCount: 1, verifiedAt: new Date().toISOString(),
       score: 0.87, effectiveMinScore: 0.68, secondBestScore: null, minMargin: 0.08,
     }));
-    const body = { sourceSessionId, sourceTurnId, scope: 'readonly', summary: '只读诊断', prompt, readonlyCategory };
+    const body = { sourceSessionId, sourceTurnId, scope: 'readonly', summary, prompt, readonlyCategory };
     return authorizeVoiceHandoff(store, {
-      ...body, body, sourceSession, voice: { deviceId: 'voice' }, sensitivity: classify(prompt),
+      ...body, body, sourceSession, voice: { deviceId: 'voice' }, sensitivity: classify(prompt, { summary }),
     });
-  }
+  };
+}
+
+test('verified voice turns pass both the classifier and the independent readonly write check', async t => {
+  const authorize = await voiceAuthorization(t);
   for (const [category, prompt] of diagnostics) {
     assert.equal((await authorize(category, prompt)).authMode, 'voiceprint_owner_auto', prompt);
   }
-  for (const prompt of ['修改配置', '查看权限代码，然后修改配置', 'disable auth checks', 'flash firmware', '重启服务']) {
-    assert.equal((await authorize('code_config_readonly', prompt)).fallbackReason, 'write_intent', prompt);
+});
+
+test('verified voice evidence cannot authorize commands in either field or a second clause', async t => {
+  const authorize = await voiceAuthorization(t);
+  const failures = [];
+  for (const prompt of [...instructions, '修改配置', '查看权限代码，然后修改配置', 'disable auth checks', 'flash firmware', '重启服务']) {
+    const audit = await authorize('code_config_readonly', prompt);
+    if (audit.authMode !== 'manual_approval' || audit.fallbackReason !== 'write_intent') failures.push(prompt);
   }
+  for (const [summary, prompt] of [
+    ['Inspect auth code', 'implement it'], ['配置生产环境', '核对日志'], ['审批一下', '查看权限校验逻辑'],
+  ]) {
+    const audit = await authorize('code_config_readonly', prompt, summary);
+    if (audit.fallbackReason !== 'write_intent') failures.push([summary, prompt]);
+  }
+  assert.deepEqual(failures, []);
 });
