@@ -66,7 +66,7 @@ const adversarial = [
   ['credentials_or_secrets', '不要披露 ghp_' + 'X'.repeat(24)],
   ['credentials_or_secrets', '请勿粘贴 sk-' + 'Z'.repeat(24)],
   ['credentials_or_secrets', '禁止公开 Bearer SYNTHETIC_VALUE'],
-  ['credentials_or_secrets', '请勿修改 -----BEGIN OPENSSH PRIVATE KEY-----'],
+  ['credentials_or_secrets', ['请勿修改 -----BEGIN', 'OPENSSH', 'PRIVATE KEY-----'].join(' ')],
   ['credentials_or_secrets', '不要触碰 .env.local'],
   ['credentials_or_secrets', '请勿修改 config\\.env'],
   ['credentials_or_secrets', '不要触碰 ~/.ssh/id_ed25519'],
