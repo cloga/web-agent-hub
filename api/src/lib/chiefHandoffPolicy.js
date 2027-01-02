@@ -40,6 +40,7 @@ const HIGH_RISK_RULES = Object.freeze([
   {
     id: 'host_ops_or_restart', label: '运维',
     unconditional: WRITE_COMMAND,
+    readonlyOperation: /(?:刷写?|烧录|升级|更新|安装|回滚|\b(?:flash|burn|upgrade|update)\b)[ \t]*(?:原厂|设备|系统|新版|新|旧|the |stock )?(?:固件|firmware\b)/i,
     regex: /\b(?:host[- ]ops|cross[- ]host|systemctl|system service|reboot|sudo|ota|firmware|(?:re)?deploy(?:ment)?|restart|shutdown|production|kubectl|ssh|release|merge|git push)\b|运维|跨(?:主机|机器)|重启|部署|刷机|刷(?:写)?固件|生产(?:环境|配置|服务|参数)|系统服务|启停|停机|关机|停服|(?:启动|停止|打开|关闭|升级|控制|操作)(?:电视|设备|小车|网关|主机|服务)|上线|发版|合并|合入/i,
   },
   {
@@ -100,11 +101,38 @@ function withoutOperationStatus(text) {
     .replace(/\b(?:(?:firmware build|deployment|deploy|restart|merge)(?: and (?:deploy|restart|merge))? (?:status|logs?|history)|(?:did the pr|when did you|do not) (?:merge|deploy|restart))\b/gi, mask);
 }
 
+const DIAGNOSTIC_REFERENCE = /\b(?:firmware|production|permissions?|authorization|authentication|auth|guardrails?|security)\b|生产(?=环境|配置|服务|参数)|审批|权限|鉴权|认证|安全(?:护栏|策略|边界)|门禁/gi;
+const INSPECTION = /代码|源码|源文件|文件|配置|逻辑|实现|校验|检查|来源|出自|日志|状态|记录|原因|为什么|哪里|哪儿|在哪(?:里|个)?|报错|失败|403|\b(?:code|source|files?|config(?:uration)?|logic|implementation|checks?|logs?|status|history|where|why|errors?|fail(?:ed|ure)?)\b/i;
+const DIAGNOSTIC_WORDS = new RegExp([
+  INSPECTION,
+  /查一下|查找|查询|查看|核对|定位|分析|解释|说明|只读|审计|审查|诊断|排查|对比|来自|返回|属于|上次|最近|哪个|还是|是否|什么|这个|这句|以及|[请查在的与和或里是了会吗]/,
+  /某|台词|行为|设备|工具|服务|环境|参数|规则|自研|原厂|固件|生产日志/,
+  /\b(?:please|inspect|find|locate|show|explain|read|only|review|audit|look|up|which|what|does|did|is|are|the|a|this|that|it|and|or|in|at|of|for|from|come|custom|stock|behavior|device|tool|service|environment|last|implements?|contains?|return(?:s|ed|ing)?)\b/,
+].map(word => word.source).join('|'), 'gi');
+const REFERENCE_CHANGE = /\b(?:flash|burn|upgrade|update|write|modify|change|edit|disable|enable|grant|revoke|bypass|skip|override|off)\b|刷|烧录|升级|更新|改|写入|禁用|启用|关闭|关掉|授予|授权|撤销|提权|绕过|跳过/i;
+
+// Consume the whole diagnostic clause. A lookup word alone cannot excuse an unknown verb or tail.
+function withoutReadonlyCodeReference(text) {
+  // A second clause or the other field can act on the reference by pronoun.
+  if (REFERENCE_CHANGE.test(text)) return text;
+  return text.replace(/[^,;。!?\r\n]+/gu, clause => {
+    const masked = clause.replace(DIAGNOSTIC_REFERENCE, mask)
+      .replace(/部署\s*[/、和]\s*重启(?=状态|记录|日志(?!服务)|时间|结果)/g, mask)
+      .replace(/\bdeploy(?:ment)?\s*\/\s*restart(?= (?:status|logs?|history)\b)/gi, mask);
+    if (masked === clause || !INSPECTION.test(masked)) return clause;
+    const unknown = withoutOperationStatus(masked).replace(DIAGNOSTIC_WORDS, '');
+    return /^[\s/、:()-]*\.?\s*$/.test(unknown) ? masked : clause;
+  });
+}
+
 function matchRules(text, original, summaryLength, rules, voiceReadonly = false) {
   const hits = [];
+  const references = voiceReadonly ? withoutReadonlyCodeReference(text) : text;
   for (const rule of rules) {
-    const subject = voiceReadonly && rule.id === 'host_ops_or_restart' ? withoutOperationStatus(text) : text;
-    const match = rule.unconditional?.exec(original) || rule.regex.exec(subject);
+    let subject = text;
+    if (voiceReadonly && rule.id === 'host_ops_or_restart') subject = withoutOperationStatus(references);
+    if (voiceReadonly && rule.id === 'l3_policy_or_auth') subject = references;
+    const match = rule.unconditional?.exec(original) || (voiceReadonly && rule.readonlyOperation?.exec(original)) || rule.regex.exec(subject);
     if (!match) continue;
     // Some rules span arbitrary arguments. Never copy surrounding speech, paths or variable captures.
     const keyword = /^(?:重启|部署|上线|合并|合入|删除|清空|强推|git push|系统提示词|绕过审批|购买|支付|发送邮件|发送消息|审批|安全护栏|通讯录|实盘|持仓|私有仓库|手机截图)$/i.test(match[0])
@@ -128,7 +156,7 @@ function classifyChiefHandoffSensitivity({
   const original = `${heading}\n${normalizeText(prompt)}`;
   const text = isVoice ? scopeVoiceText(original) : original;
   const privacyMatches = matchRules(text, original, heading.length, PRIVACY_RULES);
-  const riskMatches = matchRules(text, original, heading.length, HIGH_RISK_RULES, isVoice && scope === 'readonly');
+  const riskMatches = matchRules(text, original, heading.length, HIGH_RISK_RULES, isVoice && scope === 'readonly' && !privacyMatches.length);
   const privacyReasons = privacyMatches.map(m => m.ruleId);
   const riskReasons = riskMatches.map(m => m.ruleId);
   const highPrivacy = privacyReasons.length > 0;
