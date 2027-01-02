@@ -140,7 +140,7 @@ function buildHostTelemetrySnapshot(node, hb, now, { anomalies = [], includeAnom
 
 async function resolveTelemetryMember(request, store) {
   const member = authenticateMemberRequest(request);
-  if (member) return { ok: true, member };
+  if (member) return { ok: true, member, viaHost: false };
 
   const hostAuth = await authenticateHostRequestAsync(request, store);
   if (!hostAuth) {
@@ -168,7 +168,7 @@ async function resolveTelemetryMember(request, store) {
     return { ok: false, status: 403, code: 'MEMBER_NOT_FOUND', error: 'Session member is no longer active.' };
   }
 
-  return { ok: true, member: sessionMember };
+  return { ok: true, member: sessionMember, viaHost: true, session };
 }
 
 async function handleGetHostTelemetry(request) {

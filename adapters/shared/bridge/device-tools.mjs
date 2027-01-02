@@ -529,7 +529,7 @@ export function buildGlobalConnectorTools(bridge, {
   };
 
   return [
-    ...(chief?.quickSummaryEnabled && !sharedLookup ? [buildQuickSummaryTool(bridge, { sessionId: sid, signal, onTool })] : []),
+    ...(chief?.quickSummaryEnabled && !sharedLookup ? [buildQuickSummaryTool(bridge, { sessionId: sid, turnId, signal, onTool })] : []),
     ...(turnId && allowDevices && (member || chief)?.role === 'owner'
       ? [buildModelEscalationTool(bridge, { sessionId: sid, turnId, signal, onTool })] : []),
     ...(allowDevices ? [

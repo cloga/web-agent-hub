@@ -491,7 +491,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
     tools.push(...buildHumanDecisionTools(bridge, { sessionId, turnId, onTool }));
   }
   tools.push(buildReadSessionReferenceTool(bridge, { sessionId, onTool }));
-  tools.push(buildQuickSummaryTool(bridge, { sessionId, signal, onTool }));
+  tools.push(buildQuickSummaryTool(bridge, { sessionId, turnId, signal, onTool }));
   tools.push(buildReadA2aPayloadTool(bridge, { sessionId, signal, onTool }));
   if (typeof buildGetHostTelemetryTool === 'function') {
     tools.push(buildGetHostTelemetryTool(bridge, { sessionId, onTool }));
