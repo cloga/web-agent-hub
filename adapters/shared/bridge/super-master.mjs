@@ -10,6 +10,7 @@ import { buildHostReadonlyDiagnosticsTool, runReadonlyHostDiagnostic } from '../
 import { buildToolOutputSlice, createTurnToolContext } from './tool-output-slice.mjs';
 import { executeDirectReadonlyDiagnostic } from '../readonlyFileDiagnostics.mjs';
 import { buildReadA2aPayloadTool, extractA2aPayloadFields } from './a2a-payload.mjs';
+import { resolveBackgroundResearchAsk } from './voice-background-research.mjs';
 
 export function isBackgroundProjectLead(payload) {
   return Boolean(payload?.sessionRole === 'project_coordinator' && !payload.isSuperMaster
@@ -1387,10 +1388,11 @@ export const superMasterMethods = {
       || attempt.workspaceId !== requestedWorkspaceId || attempt.repo !== requestedProjectRepo.toLowerCase()
       || attempt.requiredMcp !== requiredMcp || attempt.toolScope !== 'adapter-readonly-v1'
       || !requestedWorkspaceId || !requestedWorkspacePath || attempt.pathHash !== digest(requestedWorkspacePath))) return;
+    const bgAsk = resolveBackgroundResearchAsk(this, { runId, payload, attempt, askSessionId: payload.superMasterSessionId || '', requiredMcp, signal: null });
     if (!attempt && payload.boundedAsk === true) {
       const expires = Date.parse(payload.deadlineAt);
       const now = Date.now();
-      if (env.hostId !== this.hostId || !(expires > now && expires - now <= 120000)) return;
+      if (env.hostId !== this.hostId || !(expires > now && expires - now <= bgAsk.maxBudgetMs)) return;
       for (const [seen, until] of this._seenBoundedAsks) if (until <= now) this._seenBoundedAsks.delete(seen);
       if (this._seenBoundedAsks.has(runId)) return;
       if (this._seenBoundedAsks.size >= 256) {
@@ -1552,7 +1554,7 @@ export const superMasterMethods = {
     const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(requestedEffort) ? requestedEffort : 'low';
     const now = Date.now();
     const timeoutMs = payload.timeoutMs;
-    const relativeBudget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 120000) : 25000;
+    const relativeBudget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, bgAsk.maxBudgetMs) : 25000;
     const deadlineAt = Date.parse(payload.deadlineAt || '');
     const expiresAt = Math.min(now + relativeBudget, Number.isFinite(deadlineAt) ? deadlineAt : Infinity);
     const abortController = new AbortController();
@@ -1589,18 +1591,16 @@ export const superMasterMethods = {
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, resolvedWorkspaceId, askTurnId);
       if (isExpired()) return;
-      const allowReadonlyDiagnostics = runId.startsWith('hrq_') && payload.purpose === 'direct_readonly_ask' && payload.allowReadonlyDiagnostics === true && !attempt && payload.allowWrite !== true;
+      const allowReadonlyDiagnostics = ((runId.startsWith('hrq_') && payload.purpose === 'direct_readonly_ask') || bgAsk.active) && payload.allowReadonlyDiagnostics === true && !attempt && payload.allowWrite !== true;
       if (allowReadonlyDiagnostics && payload.diagnostic && typeof payload.diagnostic === 'object') { replyBody = await executeDirectReadonlyDiagnostic(payload.diagnostic, { runDiagnostic: runReadonlyHostDiagnostic, workspaceDir, signal: abortController.signal, sourceName: this.displayName || this.hostId }); return; }
-      const hubTools = allowReadonlyDiagnostics ? [buildHostReadonlyDiagnosticsTool({ workspaceDir, signal: abortController.signal })] : [];
-      if (toolContext.spill) hubTools.push(buildToolOutputSlice(toolContext));
+      const hubTools = [...((allowReadonlyDiagnostics || bgAsk.active) ? [buildHostReadonlyDiagnosticsTool({ workspaceDir, signal: abortController.signal })] : []), ...bgAsk.buildExtraTools(abortController.signal, askSessionId), ...(toolContext.spill ? [buildToolOutputSlice(toolContext)] : [])];
       const result = await this.runner.runTurn({
         sessionId: askSessionId, hubSessionId: askSessionId, turnId: askTurnId,
         prompt: annotateGitHubPrompt(annotateAzurePrompt(prompt, payload.azureContext, this.azurePromptOptions), githubContext, { ...this.githubPromptOptions, readOnly: true }),
         ...(githubContext && githubContext.profileId !== 'default' ? { githubConfigDir: githubContext.configDir } : {}),
         ...(payload.azureContext ? { azureConfigDir: resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir } : {}),
         attachments: [], executionMode: 'readonly', autoApprove: false, isSuperMasterAsk: true,
-        ...(allowReadonlyDiagnostics ? { allowReadonlyDiagnostics: true } : {}),
-        ...(requiredMcp ? { requiredMcp } : { disableMcp: true }),
+        ...(allowReadonlyDiagnostics ? { allowReadonlyDiagnostics: true } : {}), ...bgAsk.runnerOpts,
         reasoningEffort, ...(typeof payload.model === 'string' && payload.model.trim() ? { model: payload.model.trim().slice(0, 120) } : {}), member, workspaceDir, signal: abortController.signal,
         ...(witness || reportUnboundStages ? {
           askLifecycle: {

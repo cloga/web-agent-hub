@@ -24,7 +24,7 @@ import { createHubToolRegistry, resolveAgentToolsService } from './hubToolRegist
 import { createDshSubagentCatalogCache, createDshSubagentObserver } from './subagentProgress.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.150';
+export const RUNTIME_VERSION = '0.2.151';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -803,7 +803,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, isHostAction = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, isVoiceTurn = isStackChanVoicePrompt(prompt), systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], toolContext, onDelta, onReset, onTool, onSubagentEvent, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, isBackgroundResearch = false, isHostAction = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, isVoiceTurn = isStackChanVoicePrompt(prompt), systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], toolContext, onDelta, onReset, onTool, onSubagentEvent, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (contextTier === 'long_context') {
         // Upstream DSH Desktop agent.model.select() only supports { provider, model, reasoningEffort };
         // no contextTier seam exists in DSH Cordis runtime yet, so fall back to the host's default window.
@@ -844,9 +844,11 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
       });
       let appliedSettings = { effectiveReasoningEffort: '', permissionResult: null };
       const restricted = isRestrictedToolMode({ executionMode, localEditPolicy });
-      const allowDiagAsk = isSuperMasterAsk && allowReadonlyDiagnostics === true;
+      const isBgResearchAsk = isSuperMasterAsk && isBackgroundResearch === true;
+      const allowDiagAsk = isSuperMasterAsk && (allowReadonlyDiagnostics === true || isBgResearchAsk);
       const allowedDiagnostic = (name) => (allowDiagAsk || name === 'read_tool_output_slice') && isReadonlyDiagnosticTool(name);
       const effectiveHubTools = (executionMode === 'no_tools' || isHostAction) ? []
+        : isBgResearchAsk ? hubTools.filter((spec) => spec && (allowedDiagnostic(spec.name) || isDshReadonlyTool(spec.name)))
         : isSuperMasterAsk ? hubTools.filter((spec) => spec && allowedDiagnostic(spec.name))
         : restricted ? hubTools.filter((spec) => isDshReadonlyTool(spec.name)) : hubTools;
       const boundTools = effectiveHubTools.filter((tool) => tool?.turnBound);
@@ -983,7 +985,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
           const listScopedTools = hasSchemas ? () => scopedTools.schemas(agent) : () => scopedTools.getAll(agent);
           const isAllowedScopedTool = (name) => executionMode !== 'no_tools'
             && (!isReadonlyDiagnosticTool(name) || ownHubNames.has(name))
-            && (isSuperMasterAsk ? (isBuiltinReadTool(name) || allowedDiagnostic(name)) : isDshReadonlyTool(name));
+            && (isSuperMasterAsk && !isBgResearchAsk ? (isBuiltinReadTool(name) || allowedDiagnostic(name)) : (isDshReadonlyTool(name) || (isBgResearchAsk && allowedDiagnostic(name))));
           try {
             if (hasPresentAs) toolDisposers.push(scopedTools.presentAs('native'));
             const allow = listScopedTools().map((spec) => spec.name)
