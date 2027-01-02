@@ -530,7 +530,7 @@ export async function speakToDevice(
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
   const endPhysicalFeedback = physicalFeedback ? startPhysicalFeedback(device, myEpoch, signal) : null;
   // Send tts:start before touching LVGL so firmware can prepare its decoder.
-  if (!physicalFeedback) { setReplyPlayback(device, true); sendTts('start'); }
+  if (!physicalFeedback) { setReplyPlayback(device, true, hasPreAudio ? '' : items[0]); sendTts('start'); }
   const startDelay = createSubtitleDelay(ttsStartSubtitleDelayMs, signal);
   const startDelayPromise = startDelay.promise;
   try {
