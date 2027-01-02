@@ -788,5 +788,25 @@ test('backgroundTurnWatcher.hasPending tracks active background turns and resear
   assert.equal(watcher.hasPending(), true);
   now += 1;
   assert.equal(watcher.hasPending(), false);
+
+  // Disconnected devices must not keep an empty/draining gateway busy, while preserving entries for reconnects
+  const liveDevices = new Map([['sc-live', { id: 'sc-live', conn: { readyState: 'open' } }]]);
+  const liveWatcher = createBackgroundTurnWatcher({
+    devices: liveDevices,
+    hubClient: { listMessages: async () => [] },
+    maxWaitMs: 5_000,
+    pollIntervalMs: 60_000,
+    nowImpl: () => now,
+    logger: {},
+  });
+  t.after(liveWatcher.stop);
+  assert.equal(liveWatcher.track({ deviceId: 'sc-live', sessionId: 's_live', turnId: 't_live' }), true);
+  assert.equal(liveWatcher.watchBackgroundResearch({ deviceId: 'sc-live', sessionId: 's_live', sinceMs: now }), true);
+  assert.equal(liveWatcher.hasPending(), true);
+  liveDevices.delete('sc-live');
+  assert.equal(liveWatcher.hasPending(), false, 'disconnected device must not block empty-child retirement or drain');
+  assert.equal(liveWatcher.getStatus().pendingCount, 1, 'entry remains retained for non-draining reconnects');
+  liveDevices.set('sc-live', { id: 'sc-live', conn: { readyState: 'open' } });
+  assert.equal(liveWatcher.hasPending(), true, 'reconnected device restores pending status');
 });
 

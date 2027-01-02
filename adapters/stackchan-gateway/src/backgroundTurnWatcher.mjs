@@ -334,16 +334,25 @@ export function createBackgroundTurnWatcher({
   }
 
   function hasPending() {
+    const isConnected = (deviceId) => {
+      if (!devices || typeof devices.get !== 'function') return true;
+      const dev = devices.get(deviceId);
+      return Boolean(dev && (!dev.conn || dev.conn.readyState === 'open'));
+    };
+    let active = false;
     for (const item of [...items.values()]) {
-      if (pending(item)) return true;
+      if (pending(item) && isConnected(item.deviceId)) active = true;
     }
     const now = nowImpl();
     for (const watch of [...researchWatches.values()]) {
-      if (now - watch.createdAt < waitCapMs) return true;
-      researchWatches.delete(watch.key);
+      if (now - watch.createdAt >= waitCapMs) {
+        researchWatches.delete(watch.key);
+      } else if (isConnected(watch.deviceId)) {
+        active = true;
+      }
     }
     stopTimerIfEmpty();
-    return false;
+    return active;
   }
 
   function getStatus() {
