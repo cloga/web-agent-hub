@@ -525,6 +525,33 @@ test('token boundaries preserve ordinary IDs, repo names, searchable text and PR
   assert.doesNotMatch(JSON.stringify(detail), /sk-fake|ghp_fake|eyJfake/);
 });
 
+test('compact order IDs use the same token boundary as detailed lists, including warm reads', async t => {
+  const { store, request } = fixture(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]));
+  store.listWorkOrders = async () => ['sk-fake', 'ghp_fake', 'eyJfake.test.value', 'task-42'].map(workOrderId =>
+    ({ workOrderId, status: 'blocked', targetHostId: 'h1' }));
+  for (const hit of [false, true]) {
+    const { jsonBody } = await request({ preset });
+    assert.equal(jsonBody.cache.hit, hit);
+    assert.deepEqual(jsonBody.sections[preset].workOrders.top, [{ id: 'task-42', status: 'blocked' }]);
+    assert.doesNotMatch(JSON.stringify(jsonBody), /sk-fake|ghp_fake|eyJfake/);
+  }
+});
+
+test('repository normalization cannot turn a token into a fetchable or visible name', async t => {
+  const { store, request } = fixture(t);
+  const repo = 'fixture/eyJfake.test.value';
+  const [host] = await store.listHosts();
+  host.workspaceTree[0].git.repo = repo;
+  store.listHosts = async () => [host];
+  store.listWorkOrders = async () => [{ workOrderId: 'task-42', status: 'blocked', projectRepo: repo }];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json([]));
+  const { jsonBody } = await request({ preset, includeDetails: 1 });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.doesNotMatch(JSON.stringify(jsonBody), /eyjfake/i);
+  assert.equal((await request({ preset, repo, includeDetails: 1 })).jsonBody.sections[preset].sectionStatus, 'forbidden');
+});
+
 test('an exact PR hit is cacheable across a sibling PR miss, but not across CI, auth or transport failures', async t => {
   const { store, request } = fixture(t);
   const [host] = await store.listHosts();
@@ -655,6 +682,17 @@ test('voice details reject incomplete, stitched, missing and malformed audio cov
   assert.equal((await get()).cache.hit, true);
   session.queueActiveTurns.t1.completedAt = stamp();
   await denied();
+});
+
+test('a single enrolled voice still requires valid device margin settings before cache access', async t => {
+  const { session, activate, get, denied } = voiceFixture(t);
+  const e = { ...activate('t1'), secondBestScore: null, margin: null };
+  session.turnVoiceprintAttestations.t1 = e;
+  assert.equal((await get()).sections[preset].sectionStatus, 'ok');
+  for (const minMargin of [null, undefined, -1, 3, '0.1']) {
+    session.turnVoiceprintAttestations.t1 = { ...e, minMargin };
+    await denied();
+  }
 });
 
 test('voice checks the current owner turn before any cache access, independent of handoff consent and floor', async t => {

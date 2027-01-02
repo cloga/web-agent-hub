@@ -13,6 +13,8 @@ function redact(value) {
   return redactLedgerText(value.replace(/\p{Cf}/gu, '').replace(/\p{Cc}/gu, ' '))
     .replace(/\b[\w.-]*(?:password|secret|token|api[_-]?key)["']?\s*[:=]\s*\[redacted\]/gi, '[redacted]')
     .replace(/\b(?:gh[pousr]_|github_pat_|sk-|eyJ)[\w.-]+/g, '[redacted]')
+    // GitHub repository normalization lowercases the JWT prefix before this check.
+    .replace(/\beyj[\w-]+\.[\w-]+\.[\w-]+/g, '[redacted]')
     .replace(/\b(?:(?:10|127)\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b|::1\b/g, '[redacted]')
     .replace(/[^\s@]+@[^\s@]+/g, '[redacted]')
     .replace(/\s+/g, ' ').trim();
@@ -80,8 +82,8 @@ async function orderSummary({ sessions, member, store, nodes, canMemberSeeWorkOr
         const scoped = !order.hostId && (order.workspaceId || order.targetWorkspaceId)
           ? { ...order, hostId: order.targetHostId || batch[index].hostId } : order;
         if (isInternalWorkOrder(order) || !canMemberSeeWorkOrder(member, scoped, nodes)) continue;
-        if (query.detailRequested && (typeof order.workOrderId !== 'string' || !/^[\w.-]{1,80}$/.test(order.workOrderId)
-          || redact(order.workOrderId) !== order.workOrderId)) continue;
+        if (typeof order.workOrderId !== 'string' || !/^[\w.-]{1,80}$/.test(order.workOrderId)
+          || redact(order.workOrderId) !== order.workOrderId) continue;
         const { repo, prNumber } = identity(order);
         if (query.detailRequested && repo && (redact(repo) !== repo || (member.role !== 'owner' && !repos.has(repo)))) continue;
         const status = bucket(order);

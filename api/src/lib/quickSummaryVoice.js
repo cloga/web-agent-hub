@@ -13,8 +13,9 @@ function matchedOwner(e, device, now) {
     || e.rejectionReason === 'invalid_competitor' || e.rejectionReason === 'unsafe_audio') return false;
   if (![e.score, e.effectiveMinScore].every(n => Number.isFinite(n) && n >= 0 && n <= 1)
     || e.score < e.effectiveMinScore) return false;
+  if (!Number.isFinite(e.minMargin) || e.minMargin < 0 || e.minMargin > 2) return false;
   if (e.secondBestScore !== null && (!Number.isFinite(e.secondBestScore) || e.secondBestScore < -1 || e.secondBestScore > 1
-    || !Number.isFinite(e.minMargin) || e.minMargin < 0 || !Number.isFinite(e.margin) || e.margin > 2
+    || !Number.isFinite(e.margin) || e.margin > 2
     || e.margin < e.minMargin || e.score - e.secondBestScore + Number.EPSILON < e.minMargin)) return false;
   const age = now - Date.parse(e.verifiedAt);
   return age >= 0 && age <= 300_000;
