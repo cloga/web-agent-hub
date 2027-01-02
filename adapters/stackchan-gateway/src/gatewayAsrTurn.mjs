@@ -307,7 +307,7 @@ export function createGatewayAsrTurnHandler({
     const livenessProbePromise = startInactivityProbe({ device, vadReason, timeoutMs: inactivityProbeTimeoutMs,
       attempts: inactivityProbeAttempts, signal: abortController.signal, logger });
     let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null, audioMetrics = null;
-    let currentTurnSessionId = '', currentTurnHostId = '', currentTurnId = '';
+    let currentTurnSessionId = '', currentTurnHostId = '', currentTurnId = '', turnBackgrounded = false;
     const agentTrace = { dispatched: true, reply: '', spoken: '', spokenChunks: recovery?.enabled ? [] : null, toolCalls: 0 };
     let capturePending;
     let resolvedTranscript = '', transcript = inlineText, asrFinal = '';
@@ -731,9 +731,9 @@ export function createGatewayAsrTurnHandler({
       abortController.signal.removeEventListener('abort', capturePending);
       if (abortController.signal.aborted) return;
       const enterPassive = passiveTag && isUserRequestingPassive(userTranscript);
-      const ignored = passiveTag && !enterPassive;
+      const ignored = passiveTag && !enterPassive; turnBackgrounded = Boolean(turnMetrics?.backgrounded);
       if (enterPassive) listenMode?.enterPassive?.(device.id, 'agent_directive');
-      else if (completed && (!silent || ignored)) listenMode?.markReplied?.(device.id);
+      else if ((completed || turnBackgrounded) && (!silent || ignored)) listenMode?.markReplied?.(device.id);
       const runAutoRollover = () => (!abortController.signal.aborted && reply?.rolloverRecommendation?.recommended
         ? maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger, signal: abortController.signal })
         : null);
@@ -790,7 +790,7 @@ export function createGatewayAsrTurnHandler({
         if (!device.listening) {
           releaseDialogFocus(device, 'turn_end');
           schedulePostTurn('post_turn');
-          if ((device.mode === 'realtime' || (device.mode === 'auto' && device.voiceBargeIn)) && !deferPlaybackListening(device)) resumeAutoListening(device);
+          if ((device.mode === 'realtime' || (device.mode === 'auto' && (device.voiceBargeIn || turnBackgrounded))) && !deferPlaybackListening(device)) resumeAutoListening(device);
         }
         device.onDisplayAvailable?.();
       }

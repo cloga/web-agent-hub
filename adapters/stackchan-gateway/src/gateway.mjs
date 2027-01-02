@@ -287,6 +287,7 @@ export function createStackChanGateway(options = {}) {
 
   const backgroundTurnWatcher = createBackgroundTurnWatcher({
     hubClient, devices, speak, stage: stageFacade, sessionRouter, listenMode, logger,
+    resumeAutoListening: (...args) => { if (!draining) uplink.resumeAutoListening(...args); },
   });
 
   handleListenStop = createGatewayAsrTurnHandler({

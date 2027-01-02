@@ -104,6 +104,7 @@ export function createBackgroundTurnWatcher({
   speak = null,
   stage = null,
   sessionRouter = null,
+  resumeAutoListening = null,
   pollIntervalMs = DEFAULT_BG_POLL_INTERVAL_MS,
   maxWaitMs = DEFAULT_BG_MAX_WAIT_MS,
   maxPendingPerDevice = DEFAULT_BG_MAX_PENDING_PER_DEVICE,
@@ -189,9 +190,15 @@ export function createBackgroundTurnWatcher({
       // Commit audio delivery before the optional Stage update: a failed subtitle must never replay audio.
       announced.add(item.turnId);
       items.delete(item.turnId);
-      if (idle()) await stage?.updateSubtitle?.({
-        author: 'StackChan', text: item.announcement, emotion: 'happy', session: sessionRouter?.getActiveSession?.() ?? null,
-      });
+      if (idle()) {
+        listenMode?.markReplied?.(device.id);
+        if ((device.mode === 'auto' || device.mode === 'realtime') && !device.listening) {
+          resumeAutoListening?.(device);
+        }
+        await stage?.updateSubtitle?.({
+          author: 'StackChan', text: item.announcement, emotion: 'happy', session: sessionRouter?.getActiveSession?.() ?? null,
+        });
+      }
     } catch {
       if (!stopped) logger?.warn?.(announced.has(item.turnId)
         ? '[stackchan-gateway] Background subtitle failed'

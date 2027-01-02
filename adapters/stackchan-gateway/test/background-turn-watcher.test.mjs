@@ -10,6 +10,7 @@ import {
   createBackgroundTurnWatcher,
 } from '../src/backgroundTurnWatcher.mjs';
 import { runStreamingTurnReply } from '../src/streamingSpeaker.mjs';
+import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { waitForVoiceTurnReply } from '../src/streamingTurnWait.mjs';
@@ -483,3 +484,143 @@ test('lease timeout hands off only when no reply audio was sent and the user did
     assert.deepEqual(spoken, handedOff ? [BACKGROUND_HANDOFF_PHRASE] : []);
   }
 });
+
+test('backgroundTurnWatcher refreshes listenMode and resumes continuous auto-listening after announcement (#1625)', async (t) => {
+  const resumed = [];
+  const replied = [];
+  const device = { id: 'sc-bg-resume', mode: 'auto', conn: { readyState: 'open' }, listening: false };
+  const turnId = crypto.randomUUID();
+  const watcher = createBackgroundTurnWatcher({
+    devices: new Map([[device.id, device]]),
+    listenMode: { getState: () => ({ mode: 'ambient' }), markReplied: (id) => replied.push(id) },
+    resumeAutoListening: (dev) => resumed.push(dev.id),
+    hubClient: { listMessages: async () => [{ turnId, role: 'assistant', status: 'completed', content: '查到了，设备都正常。' }] },
+    speak: async () => ({ ok: true, sentPackets: 2 }),
+    logger: {},
+  });
+  t.after(watcher.stop);
+  watcher.track({ deviceId: device.id, sessionId: 's_bg_1', turnId });
+  await watcher.tick();
+  assert.deepEqual(replied, ['sc-bg-resume']);
+  assert.deepEqual(resumed, ['sc-bg-resume']);
+
+  // Manual mode never triggers resumeAutoListening
+  device.mode = 'manual';
+  const turnId2 = crypto.randomUUID();
+  watcher.track({ deviceId: device.id, sessionId: 's_bg_1', turnId: turnId2 });
+  const watcher2 = createBackgroundTurnWatcher({
+    devices: new Map([[device.id, device]]),
+    listenMode: { getState: () => ({ mode: 'ambient' }), markReplied: (id) => replied.push(id) },
+    resumeAutoListening: (dev) => resumed.push(dev.id),
+    hubClient: { listMessages: async () => [{ turnId: turnId2, role: 'assistant', status: 'completed', content: '手动模式结果。' }] },
+    speak: async () => ({ ok: true, sentPackets: 2 }),
+    logger: {},
+  });
+  t.after(watcher2.stop);
+  watcher2.track({ deviceId: device.id, sessionId: 's_bg_1', turnId: turnId2 });
+  await watcher2.tick();
+  assert.deepEqual(resumed, ['sc-bg-resume']);
+
+  // Entering passive/quiet_lock during speak() must NOT call markReplied or resumeAutoListening
+  const quietDevice = { id: 'sc-bg-quiet', mode: 'auto', conn: { readyState: 'open' }, listening: false };
+  const quietReplied = [];
+  const quietResumed = [];
+  let quietState = { mode: 'active', quietUntilWake: false };
+  const turnId3 = crypto.randomUUID();
+  const watcher3 = createBackgroundTurnWatcher({
+    devices: new Map([[quietDevice.id, quietDevice]]),
+    listenMode: {
+      getState: () => quietState,
+      markReplied: (id) => {
+        quietReplied.push(id);
+        quietState = { mode: 'active', quietUntilWake: false };
+      },
+    },
+    resumeAutoListening: (dev) => quietResumed.push(dev.id),
+    hubClient: { listMessages: async () => [{ turnId: turnId3, role: 'assistant', status: 'completed', content: '安静模式测试结果。' }] },
+    speak: async () => {
+      quietState = { mode: 'passive', passiveReason: 'quiet_lock', quietUntilWake: true };
+      return { ok: true, sentPackets: 2 };
+    },
+    logger: {},
+  });
+  t.after(watcher3.stop);
+  watcher3.track({ deviceId: quietDevice.id, sessionId: 's_bg_1', turnId: turnId3 });
+  await watcher3.tick();
+  assert.deepEqual(quietReplied, []);
+  assert.deepEqual(quietResumed, []);
+  assert.equal(quietState.mode, 'passive');
+});
+
+test('gatewayAsrTurn refreshes listenMode and resumes auto-listening after slow turn moves to background (#1625)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 200_000 });
+  const resumed = [];
+  const replied = [];
+  const spoken = [];
+  const tracked = [];
+  const device = {
+    id: 'sc-bg-turn',
+    mode: 'auto',
+    voiceBargeIn: false,
+    conn: { sendJson() {}, readyState: 'open' },
+    audioChunks: [],
+    activeTurnAbort: null,
+    activeTurnId: '',
+    activeTurnSessionId: '',
+    listening: false,
+  };
+  let deltaHandlers;
+  const hubClient = {
+    async sendTurn(sid) { return { turnId: 't_slow_bg', sessionId: sid }; },
+    async subscribeTurnDeltas(_sid, _tid, handlers) { deltaHandlers = handlers; return { close() {} }; },
+    waitForTurnReply(_sid, _tid, { signal }) {
+      return new Promise((resolve) => signal.addEventListener('abort', () => resolve({ status: 'aborted' }), { once: true }));
+    },
+  };
+  const handler = createGatewayAsrTurnHandler({
+    voiceBgHandoffMs: 10,
+    backgroundTurnWatcher: { track: (info) => { tracked.push(info); return true; } },
+    captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
+    downlinkPacing: false, downlinkPrebufferFrames: 0,
+    supportsStackChanFrames: () => true, stopDeviceVad: () => {}, abortDeviceAsr: () => {},
+    createDeferredAsrSession: () => null, releaseDialogFocus: () => {},
+    resumeAutoListening: (dev) => resumed.push(dev.id),
+    startContinuationWatch: () => {}, stopContinuationWatch: () => {}, resetContinuationState: () => {},
+    computePreSttMergePlan: () => ({ savedPrefix: '' }), resumeContinuationListening: () => {},
+    schedulePostTurn: () => {},
+    getDevicePipelineMode: () => 'chat', getSpeechProvider: () => 'volcengine', getAsrProvider: () => 'volcengine',
+    getSpeechVoice: () => '', setSpeechProvider: () => {},
+    getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
+    getVolume: () => 80, setVolume: () => {},
+    speechProvider: { configured: false }, audioCodec: {}, audioFrontend: {}, asrTelemetry: null,
+    e2eTelemetry: null, recordGatewayE2eTurn: null, thinkingCue: null, networkAlert: null,
+    speakerProfiles: null, speakerGaze: null,
+    listenMode: { getState: () => ({ mode: 'ambient' }), markReplied: (id) => replied.push(id) },
+    ambientGate: null, turnTrace: null,
+    hardwareCtrl: { setFeedbackState: () => {}, stopPulse: () => {}, getVolume: () => 80 },
+    stage: { updateSubtitle: () => {} },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's_1' }), getComputeBinding: () => ({ hostId: 'h1', speedPreset: 'fast' }) },
+    hubClient,
+    werewolf: { isActive: () => false }, unbindWerewolf: () => {}, homework: null,
+    clearWerewolfUi: () => {}, clearStaleWerewolfUi: () => {},
+    audioFocus: { release: () => {} }, visionBuffer: { sampleFrames: () => [] },
+    resolveTargetSession: async () => ({ ok: true, sessionId: 's_1' }),
+    speakToDevice: async (_d, text) => { spoken.push(text); return { sentPackets: 1 }; },
+    stopVoiceTurn: async () => {},
+    lastDiagnostics: {}, telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  const run = handler(device, { text: '帮我查一下最近的日志' });
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  deltaHandlers.onTool({ name: 'grep', phase: 'start', totalCount: 3, activeCount: 1 });
+  t.mock.timers.tick(15);
+  await run;
+
+  assert.equal(tracked.length, 1);
+  assert.deepEqual(spoken, [BACKGROUND_HANDOFF_PHRASE]);
+  assert.deepEqual(replied, ['sc-bg-turn']);
+  assert.deepEqual(resumed, ['sc-bg-turn']);
+});
+
