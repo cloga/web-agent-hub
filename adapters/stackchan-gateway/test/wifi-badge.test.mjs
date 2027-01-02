@@ -125,8 +125,10 @@ test('firmware badge stacks with network alert and the optional HUD and is idemp
   const app = patchWifiBadgeApplicationSource(patchNetworkAlertApplicationSource(application).source);
   assert.match(app.source, /protocol_ && protocol_->IsAudioChannelOpened\(\)/);
   assert.match(app.source, /IsStackChanAudioChannelReconnecting\(\) const \{\s*return false;/);
+  assert.match(app.source, /GetStackChanAudioChannelReconnectFailures\(\) const \{\s*return 0;/);
   const appWithReconnect = patchWifiBadgeApplicationSource(`${patchNetworkAlertApplicationSource(application).source}\n/* STACKCHAN_WS_RECONNECT_PATCHED */`);
   assert.match(appWithReconnect.source, /IsStackChanAudioChannelReconnecting\(\) const \{\s*return protocol_ && protocol_->IsAudioChannelReconnecting\(\);/);
+  assert.match(appWithReconnect.source, /GetStackChanAudioChannelReconnectFailures\(\) const \{\s*return protocol_ \? protocol_->GetAudioChannelReconnectFailures\(\) : 0;/);
   assert.match(app.source, /OnAudioChannelOpened[\s\S]*?Schedule\([\s\S]*?UpdateStatusBar\(true\)/);
   assert.match(app.source, /OnAudioChannelClosed[\s\S]*?SetDeviceState\(kDeviceStateIdle\);\s+display->UpdateStatusBar\(true\);/);
   assert.equal(patchWifiBadgeApplicationSource(app.source).changed, false);
@@ -155,19 +157,22 @@ test('idle disconnect and reconnect labels survive the default alert bubble with
     const { source } = patchWifiBadgeDisplaySource(withAlert ? patchNetworkAlertDisplaySource(displayWithHud).source : displayWithHud);
     const compactWhen = source.match(/const bool compact = ([\s\S]+?);/)[1];
     const policy = new Script(compactWhen.replace('bubble->getVisible()', 'bubble.visible'));
-    for (const link of ['online', 'standby', 'unknown', 'offline', 'reconnecting']) {
+    for (const link of ['online', 'standby', 'unknown', 'offline', 'reconnecting', 'gwdown']) {
       for (const active of [false, true]) {
         for (const bubble of [null, { visible: false }, { visible: true }]) {
           const expected = active || (['online', 'standby', 'unknown'].includes(link) && Boolean(bubble?.visible));
           assert.equal(Boolean(policy.runInNewContext({
             wifi_badge_active_: active, wifi_badge_link_: link, bubble,
-            WifiOnline: 'online', WifiStandby: 'standby', WifiUnknown: 'unknown', WifiOffline: 'offline', WifiReconnecting: 'reconnecting',
+            WifiOnline: 'online', WifiStandby: 'standby', WifiUnknown: 'unknown', WifiOffline: 'offline', WifiReconnecting: 'reconnecting', WifiGatewayDown: 'gwdown',
           })), expected, `${link} active=${active} bubble=${Boolean(bubble?.visible)} alert=${withAlert}`);
         }
       }
     }
     assert.match(source, /else if \(app\.IsStackChanAudioChannelReady\(\) \|\| state != kDeviceStateIdle\) link = WifiOnline;/);
-    assert.match(source, /else if \(app\.IsStackChanAudioChannelReconnecting\(\)\) link = WifiReconnecting;\s*else link = WifiStandby;/);
+    assert.match(source, /else if \(app\.IsStackChanAudioChannelReconnecting\(\)\) link = app\.GetStackChanAudioChannelReconnectFailures\(\) >= 2 \? WifiGatewayDown : WifiReconnecting;\s*else link = WifiStandby;/);
+    assert.match(source, /wifi_badge_link_ == WifiOffline[\s\S]*?"No WiFi"/);
+    assert.match(source, /wifi_badge_link_ == WifiGatewayDown[\s\S]*?"No GW"/);
+    assert.match(source, /wifi_badge_link_ == WifiReconnecting[\s\S]*?"Retry"/);
     assert.match(source, /wifi_badge_link_ == WifiStandby[\s\S]*?"Standby"/);
     assert.match(source, /if \(!visible\) \{\s*lv_obj_add_flag\(wifi_badge_, LV_OBJ_FLAG_HIDDEN\);\s*return;/);
     assert.match(source, /StackChanAvatarDisplay::SetChatMessage\([\s\S]*?RenderWifiBadge\(\);\s*\}\s*void StackChanAvatarDisplay::ClearChatMessages/);

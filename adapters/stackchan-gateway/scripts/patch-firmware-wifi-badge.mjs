@@ -21,7 +21,7 @@ export function patchWifiBadgeDisplayHeader(source) {
   return patch(source, (text) => replaceOnce(text, '    void CreateIdleMotionModifier();', (anchor) => `${anchor}
 
     // ${MARKER}
-    enum WifiBadgeLink { WifiUnknown, WifiOffline, WifiReconnecting, WifiStandby, WifiOnline };
+    enum WifiBadgeLink { WifiUnknown, WifiOffline, WifiReconnecting, WifiGatewayDown, WifiStandby, WifiOnline };
     lv_obj_t* wifi_badge_ = nullptr;
     lv_obj_t* wifi_badge_dot_ = nullptr;
     lv_obj_t* wifi_badge_bars_[4] = {};
@@ -107,6 +107,7 @@ void StackChanAvatarDisplay::RenderWifiBadge()
     lv_obj_remove_flag(wifi_badge_, LV_OBJ_FLAG_HIDDEN);
     const uint32_t color = wifi_badge_link_ == WifiOnline ? 0x52DDAB
         : wifi_badge_link_ == WifiOffline ? 0xF47979
+        : wifi_badge_link_ == WifiGatewayDown ? 0xF97316
         : wifi_badge_link_ == WifiStandby ? 0x8FA3B3 : 0xE2B357;
     lv_obj_set_style_bg_color(wifi_badge_dot_, lv_color_hex(color), 0);
     for (int i = 0; i < 4; ++i) {
@@ -118,16 +119,19 @@ void StackChanAvatarDisplay::RenderWifiBadge()
     }
     lv_obj_remove_flag(wifi_badge_label_, LV_OBJ_FLAG_HIDDEN);
     const auto* font = lv_obj_get_style_text_font(wifi_badge_label_, LV_PART_MAIN);
-    auto can_show = [font](uint32_t a, uint32_t b, uint32_t c = 0) {
+    auto can_show = [font](uint32_t a, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0) {
         lv_font_glyph_dsc_t glyph;
         return lv_font_get_glyph_dsc(font, &glyph, a, 0) && !glyph.is_placeholder &&
-               lv_font_get_glyph_dsc(font, &glyph, b, 0) && !glyph.is_placeholder &&
-               (!c || (lv_font_get_glyph_dsc(font, &glyph, c, 0) && !glyph.is_placeholder));
+               (!b || (lv_font_get_glyph_dsc(font, &glyph, b, 0) && !glyph.is_placeholder)) &&
+               (!c || (lv_font_get_glyph_dsc(font, &glyph, c, 0) && !glyph.is_placeholder)) &&
+               (!d || (lv_font_get_glyph_dsc(font, &glyph, d, 0) && !glyph.is_placeholder));
     };
     if (wifi_badge_link_ == WifiOffline) {
-        lv_label_set_text(wifi_badge_label_, can_show(U'\u79bb', U'\u7ebf') ? "\xe7\xa6\xbb\xe7\xba\xbf" : "Offline");
+        lv_label_set_text(wifi_badge_label_, can_show(U'\u65e0') ? "\xe6\x97\xa0WiFi" : "No WiFi");
+    } else if (wifi_badge_link_ == WifiGatewayDown) {
+        lv_label_set_text(wifi_badge_label_, can_show(U'\u7f51', U'\u5173', U'\u5931', U'\u8054') ? "\xe7\xbd\x91\xe5\x85\xb3\xe5\xa4\xb1\xe8\x81\x94" : "No GW");
     } else if (wifi_badge_link_ == WifiReconnecting) {
-        lv_label_set_text(wifi_badge_label_, can_show(U'\u91cd', U'\u8fde', U'\u4e2d') ? "\xe9\x87\x8d\xe8\xbf\x9e\xe4\xb8\xad" : "Retry");
+        lv_label_set_text(wifi_badge_label_, can_show(U'\u8fde', U'\u7f51', U'\u5173') ? "\xe8\xbf\x9e\xe7\xbd\x91\xe5\x85\xb3" : "Retry");
     } else if (wifi_badge_link_ == WifiStandby) {
         lv_label_set_text(wifi_badge_label_, can_show(U'\u5f85', U'\u673a') ? "\xe5\xbe\x85\xe6\x9c\xba" : "Standby");
     } else if (rssi != 0) {
@@ -146,7 +150,7 @@ void StackChanAvatarDisplay::UpdateStatusBar(bool update_all)
 #if defined(CONFIG_ESP_WIFI_ENABLED) && __has_include(<wifi_manager.h>)
     if (!WifiManager::GetInstance().IsConnected()) link = WifiOffline;
     else if (app.IsStackChanAudioChannelReady() || state != kDeviceStateIdle) link = WifiOnline;
-    else if (app.IsStackChanAudioChannelReconnecting()) link = WifiReconnecting;
+    else if (app.IsStackChanAudioChannelReconnecting()) link = app.GetStackChanAudioChannelReconnectFailures() >= 2 ? WifiGatewayDown : WifiReconnecting;
     else link = WifiStandby;
 #endif
     const int64_t now = esp_timer_get_time();
@@ -156,7 +160,7 @@ void StackChanAvatarDisplay::UpdateStatusBar(bool update_all)
 
     int rssi = 0;
 #if defined(CONFIG_ESP_WIFI_ENABLED) && __has_include(<wifi_manager.h>)
-    if ((link == WifiOnline || link == WifiStandby || link == WifiReconnecting) &&
+    if ((link == WifiOnline || link == WifiStandby || link == WifiReconnecting || link == WifiGatewayDown) &&
         (esp_wifi_sta_get_rssi(&rssi) != ESP_OK || rssi >= 0 || rssi < -127)) rssi = 0;
 #endif
     // esp_lvgl_port treats 0 as an infinite timeout. Retry on the existing clock if busy.
@@ -227,7 +231,7 @@ ${anchor}`, 'display destructor preview cleanup');
 
 export function patchWifiBadgeApplicationHeader(source) {
   return patch(source, (text) => replaceOnce(text, '    DeviceState GetDeviceState() const', (line) =>
-    `    // ${MARKER}\n    bool IsStackChanAudioChannelReady() const;\n    bool IsStackChanAudioChannelReconnecting() const;\n${line}`, 'Application::GetDeviceState'));
+    `    // ${MARKER}\n    bool IsStackChanAudioChannelReady() const;\n    bool IsStackChanAudioChannelReconnecting() const;\n    uint32_t GetStackChanAudioChannelReconnectFailures() const;\n${line}`, 'Application::GetDeviceState'));
 }
 
 export function patchWifiBadgeApplicationSource(source) {
@@ -236,6 +240,9 @@ export function patchWifiBadgeApplicationSource(source) {
     const reconnectingBody = hasWsReconnect
       ? 'return protocol_ && protocol_->IsAudioChannelReconnecting();'
       : 'return false;';
+    const failuresBody = hasWsReconnect
+      ? 'return protocol_ ? protocol_->GetAudioChannelReconnectFailures() : 0;'
+      : 'return 0;';
     let updated = replaceOnce(text, 'void Application::HandleNetworkConnectedEvent() {', (line) => `/* ${MARKER} */
 bool Application::IsStackChanAudioChannelReady() const {
     return protocol_ && protocol_->IsAudioChannelOpened();
@@ -243,6 +250,10 @@ bool Application::IsStackChanAudioChannelReady() const {
 
 bool Application::IsStackChanAudioChannelReconnecting() const {
     ${reconnectingBody}
+}
+
+uint32_t Application::GetStackChanAudioChannelReconnectFailures() const {
+    ${failuresBody}
 }
 
 ${line}`, 'Application network-connected handler');

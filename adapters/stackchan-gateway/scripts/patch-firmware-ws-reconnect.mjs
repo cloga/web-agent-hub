@@ -38,7 +38,7 @@ export function patchWsReconnectSource(source, kind) {
     next = replaceOnce(
       next,
       anchor,
-      `${anchor}\n    /* ${WS_RECONNECT_MARKER} */\n    virtual void PollAudioChannelReconnect() {}\n    virtual bool IsAudioChannelReconnecting() const { return false; }`,
+      `${anchor}\n    /* ${WS_RECONNECT_MARKER} */\n    virtual void PollAudioChannelReconnect() {}\n    virtual bool IsAudioChannelReconnecting() const { return false; }\n    virtual uint32_t GetAudioChannelReconnectFailures() const { return 0; }`,
     );
   } else if (kind === 'header') {
     const headerIncludes = ['#include "protocol.h"'];
@@ -50,7 +50,7 @@ export function patchWsReconnectSource(source, kind) {
     next = replaceOnce(
       next,
       anchor,
-      `${anchor}\n    void PollAudioChannelReconnect() override;\n    bool IsAudioChannelReconnecting() const override { return reconnect_enabled_.load() && !IsAudioChannelOpened(); }`,
+      `${anchor}\n    void PollAudioChannelReconnect() override;\n    bool IsAudioChannelReconnecting() const override { return reconnect_enabled_.load() && !IsAudioChannelOpened(); }\n    uint32_t GetAudioChannelReconnectFailures() const override { return reconnect_failures_.load(); }`,
     );
     next = replaceOnce(
       next,
@@ -60,6 +60,7 @@ export function patchWsReconnectSource(source, kind) {
       + '    std::atomic<bool> reconnect_pending_{false};\n'
       + '    std::atomic<int64_t> reconnect_at_ms_{0};\n'
       + '    std::atomic<int32_t> reconnect_delay_ms_{1000};\n'
+      + '    std::atomic<uint32_t> reconnect_failures_{0};\n'
       + '    std::atomic<uint32_t> connection_gen_{0};',
     );
   } else if (kind === 'websocket') {
@@ -73,6 +74,7 @@ export function patchWsReconnectSource(source, kind) {
       + '    // Arm silent background connect after boot or unexpected power reset\n'
       + '    reconnect_enabled_ = true;\n'
       + '    reconnect_delay_ms_ = 1000;\n'
+      + '    reconnect_failures_ = 0;\n'
       + '    reconnect_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(\n'
       + '        std::chrono::steady_clock::now().time_since_epoch()).count() + 1000;\n'
       + '    reconnect_pending_ = true;\n'
@@ -84,6 +86,7 @@ export function patchWsReconnectSource(source, kind) {
       '    websocket_.reset();',
       '    reconnect_enabled_ = false;\n'
       + '    reconnect_pending_ = false;\n'
+      + '    reconnect_failures_ = 0;\n'
       + '    connection_gen_.fetch_add(1);\n'
       + '    websocket_.reset();',
     );
@@ -99,6 +102,7 @@ export function patchWsReconnectSource(source, kind) {
       '                if (strcmp(type->valuestring, "goodbye") == 0) {\n'
       + '                    reconnect_enabled_ = false;\n'
       + '                    reconnect_pending_ = false;\n'
+      + '                    reconnect_failures_ = 0;\n'
       + '                }\n'
       + '                if (strcmp(type->valuestring, "hello") == 0) {',
     );
@@ -121,6 +125,7 @@ export function patchWsReconnectSource(source, kind) {
       '    reconnect_enabled_ = true;\n'
       + '    reconnect_pending_ = false;\n'
       + '    reconnect_delay_ms_ = 1000;\n'
+      + '    reconnect_failures_ = 0;\n'
       + anchor,
     );
     next += `
@@ -142,12 +147,14 @@ void WebsocketProtocol::PollAudioChannelReconnect() {
     on_network_error_ = std::move(saved_error_cb);
     if (opened) {
         reconnect_delay_ms_ = 1000;
+        reconnect_failures_ = 0;
         if (on_connected_ != nullptr) {
             on_connected_();
         }
         return;
     }
     if (reconnect_enabled_.load()) {
+        reconnect_failures_.fetch_add(1);
         const int32_t prev_delay = reconnect_delay_ms_.load();
         const int32_t next_delay = prev_delay < 15000 ? prev_delay * 2 : 30000;
         reconnect_delay_ms_ = next_delay > 30000 ? 30000 : next_delay;

@@ -155,23 +155,27 @@ int main() {
     ws.PollAudioChannelReconnect();
     assert(ws.attempts_ == 1);
 
-    // 2. Background retry failure is SILENT (zero error_alerts_) and applies exponential backoff (2s -> 4s -> 8s -> 16s -> 30s cap)
+    // 2. Background retry failure is SILENT (zero error_alerts_), increments failure counter, and applies exponential backoff (2s -> 4s -> 8s -> 16s -> 30s cap)
     const int expected_delays[] = {2000, 4000, 8000, 16000, 30000, 30000};
     ws.next_success_ = false;
+    uint32_t expected_failures = 0;
     for (int d : expected_delays) {
         ws.reconnect_at_ms_ = 0;
         ws.PollAudioChannelReconnect();
+        expected_failures++;
         assert(ws.error_alerts_ == 0);
         assert(ws.reconnect_pending_);
         assert(ws.reconnect_delay_ms_ == d);
+        assert(ws.GetAudioChannelReconnectFailures() == expected_failures);
     }
 
-    // 3. Recovery resets backoff to 1s, clears pending, and invokes on_connected_ (DismissAlert)
+    // 3. Recovery resets backoff to 1s, clears pending & failure counter, and invokes on_connected_ (DismissAlert)
     ws.reconnect_at_ms_ = 0;
     ws.next_success_ = true;
     ws.PollAudioChannelReconnect();
     assert(!ws.reconnect_pending_);
     assert(ws.reconnect_delay_ms_ == 1000);
+    assert(ws.GetAudioChannelReconnectFailures() == 0);
     assert(ws.connected_callbacks_ == 2);
     assert(ws.error_alerts_ == 0);
 
