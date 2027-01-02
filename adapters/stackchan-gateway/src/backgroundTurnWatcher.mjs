@@ -76,9 +76,10 @@ function isAnnounceableCallback(msg) {
   const meta = msg.meta;
   if (id.startsWith('m_chh_cb_') || meta?.chiefCallback === true) {
     return id.startsWith('m_chh_cb_') && meta?.chiefCallback === true
-      && meta.scope === 'readonly' && meta.highPrivacy === false;
+      && meta.scope === 'readonly' && meta.highPrivacy === false
+      && typeof meta.handoffTurnId === 'string' && Boolean(meta.handoffTurnId.trim());
   }
-  return id.startsWith('cb_vbr_') || meta?.backgroundResearch === true || String(msg.turnId || '').startsWith('vbr_');
+  return id.startsWith('cb_vbr_');
 }
 
 function findTerminalBackgroundReply(messages, turnId) {

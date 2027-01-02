@@ -28,6 +28,8 @@ const sessionQueue = require('../src/functions/sessionQueue');
 const { handleAppendMessage, handleAppendWorkOrder, reconcileWorkOrderLiveness, submitTurnForMember } = require('../src/functions/sessions');
 const { returnVerifierRework } = require('../src/functions/workOrders');
 const { buildSessionCookie, sha256Hex, signSessionToken } = require('../src/lib/auth');
+const { callbackMessageId } = require('../src/lib/callbackReceipts');
+const { messageRichFields } = require('../src/lib/cloudAgentSanitizers');
 const { bindWorkOrderTurn, executionReceiptId, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { shouldDeferBackgroundWake } = require('../src/lib/superMaster');
@@ -497,6 +499,57 @@ test('readonly Azure reasoning page does not backfill an unindexed legacy conver
   const page = await store.listMessagePage('legacy-sm', { readOnly: true });
   assert.equal(page.unavailable, true);
   assert.deepEqual(page.messages, []);
+});
+
+test('callback metadata belongs to storage, never to host message fields', () => {
+  const handoffTurnId = 't_callback';
+  const fields = messageRichFields({
+    role: 'assistant', messageId: callbackMessageId('chief', handoffTurnId), clientMessageId: 'local-id',
+    meta: { chiefCallback: true, handoffTurnId, scope: 'readonly', highPrivacy: false },
+  });
+  assert.equal(fields.meta, undefined);
+  assert.equal(fields.clientMessageId, 'local-id');
+});
+
+test('host writes cannot reserve callback IDs or replace private cards on either store', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    await t.test(name, async () => {
+      const store = create();
+      const sessionId = 'voice';
+      const hostId = 'worker';
+      await store.createSession({ sessionId, hostId, memberId: 'owner', phaseProfile: 'stackchan' });
+      const append = (fields) => handleAppendMessage({
+        params: { sessionId }, json: async () => ({ role: 'assistant', content: 'Host reply', ...fields }),
+      }, { authenticatedHost: { hostId }, store });
+      const handoffTurnId = 't_readonly';
+      const messageId = callbackMessageId('chief', handoffTurnId);
+      const meta = { chiefCallback: true, scope: 'readonly', highPrivacy: true, handoffTurnId };
+      assert.equal((await append({ messageId: [messageId] })).jsonBody.code, 'INVALID_MESSAGE_ID');
+      for (const id of [messageId, callbackMessageId('host', 'ha_task'), 'cb_vbr_vbr_task']) {
+        const denied = await append({ messageId: id });
+        assert.equal(denied.status, 400);
+        assert.equal(denied.jsonBody.code, 'RESERVED_MESSAGE_ID');
+        assert.equal(await store.getMessage(sessionId, id), null);
+      }
+      const card = await store.appendMessage(sessionId, {
+        messageId, role: 'assistant', content: 'Private result', meta: { ...meta, extra: 'not stored' },
+      }, { insertOnly: true });
+      assert.deepEqual(card.meta, meta);
+      for (const fields of [
+        { messageId, meta: { ...meta, highPrivacy: false } },
+        { messageId: ` ${messageId} `, role: 'system' },
+        { messageId: messageId.replace('m_', 'm _'), status: 'interrupted' },
+      ]) {
+        assert.equal((await append(fields)).status, 400);
+        assert.deepEqual(await store.getMessage(sessionId, messageId), card);
+      }
+      const normal = await append({ messageId: 'm_host', meta, clientMessageId: 'client-1' });
+      assert.equal(normal.status, 201);
+      assert.equal(normal.jsonBody.message.meta, undefined);
+      assert.equal(normal.jsonBody.message.clientMessageId, 'client-1');
+      assert.equal((await store.getSession(sessionId)).messageCount, 2);
+    });
+  }
 });
 
 test('restart receipt is annotated in place on both stores, including after a duplicate callback', async (t) => {

@@ -1,7 +1,7 @@
 'use strict';
 
 const { EVENT_TYPES, buildEnvelope, sessionGroup } = require('./protocol');
-const { isVoiceCallbackSession } = require('./callbackReceipts');
+const { isVoiceCallbackSession, RESEARCH_CALLBACK_PREFIX } = require('./callbackReceipts');
 const { publishDispatchSessionMessage } = require('./dispatchSessionLinks');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
 
@@ -41,7 +41,7 @@ async function publishVoiceBackgroundResearchCallback(store, run, { sendToGroup 
     return { posted: false, skipped: true };
   }
 
-  const cardId = `cb_vbr_${run.runId}`;
+  const cardId = `${RESEARCH_CALLBACK_PREFIX}${run.runId}`;
   const sourceSession = await store.getSession(run.sourceSessionId);
   if (!sourceSession || sourceSession.archivedAt || await store.getMessage(run.sourceSessionId, cardId)) {
     return { posted: false, skipped: true, cardId };

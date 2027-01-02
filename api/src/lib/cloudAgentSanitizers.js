@@ -1,5 +1,5 @@
 const { sanitizeId } = require('./protocol');
-const { callbackMessageId } = require('./callbackReceipts');
+const { isReservedCallbackMessageId } = require('./callbackReceipts');
 const { sanitizeModelId } = require('./modelPolicy');
 const { QUEUED_INPUT } = require('./adaptiveModelEscalation');
 
@@ -386,19 +386,26 @@ function sanitizeClientMessageId(raw) {
   return trimmed;
 }
 
+function hostMessageIdentityError({ role, messageId }) {
+  if (role && role !== 'assistant' && role !== 'system') {
+    return { error: 'Host adapters may only persist assistant or system messages.' };
+  }
+  if (messageId != null && typeof messageId !== 'string') {
+    return { error: 'Message ID must be a string.', code: 'INVALID_MESSAGE_ID' };
+  }
+  if (isReservedCallbackMessageId(messageId)) {
+    return { error: 'Callback message IDs are reserved for the Hub.', code: 'RESERVED_MESSAGE_ID' };
+  }
+  return null;
+}
+
 function messageRichFields(raw) {
   const citations = sanitizeMessageCitations(raw?.citations);
   const externalArtifacts = sanitizeExternalArtifacts(raw?.externalArtifacts);
   const clientMessageId = sanitizeClientMessageId(raw?.clientMessageId || raw?.optimisticId);
   const dispatchSourceMessageId = sanitizeId(raw?.dispatchSourceMessageId);
   const dispatchDecisionId = sanitizeId(raw?.dispatchDecisionId);
-  const { chiefCallback, scope, highPrivacy, handoffTurnId } = raw?.meta || {};
-  const chiefCard = raw?.role === 'assistant' && chiefCallback === true
-    && (scope === 'readonly' || scope === 'action') && typeof highPrivacy === 'boolean'
-    && handoffTurnId && sanitizeId(handoffTurnId) === handoffTurnId
-    && raw.messageId === callbackMessageId('chief', handoffTurnId);
   return {
-    ...(chiefCard ? { meta: { chiefCallback, scope, highPrivacy, handoffTurnId } } : {}),
     ...(clientMessageId ? { clientMessageId, optimisticId: clientMessageId } : {}),
     ...(citations.length > 0 ? { citations } : {}),
     ...(externalArtifacts.length > 0 ? { externalArtifacts } : {}),
@@ -629,6 +636,7 @@ module.exports = {
   sanitizeExternalSessionId,
   sanitizeClientMessageId,
   sanitizeHostCapabilities,
+  hostMessageIdentityError,
   messageRichFields,
   sessionCloudFields,
   agentNodeCloudFields,
