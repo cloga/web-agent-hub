@@ -177,6 +177,10 @@ function receiptData(result) {
     'pwm', 'lineNum', 'batteryPct', 'voltage', 'tempC', 'volume', 'fps', 'clients']) {
     if (Number.isFinite(source[key])) data[key] = source[key];
   }
+  for (const key of ['measuredYawDeltaDeg', 'estimatedDistanceCm', 'actualDurationMs']) {
+    const value = source[key] ?? source.lastMotion?.[key];
+    if (Number.isFinite(value)) data[key] = value;
+  }
   for (const key of ['moving', 'reachable', 'stopped', 'streaming', 'privacyMode']) {
     if (typeof source[key] === 'boolean') data[key] = source[key];
   }

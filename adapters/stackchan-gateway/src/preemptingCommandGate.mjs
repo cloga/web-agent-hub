@@ -8,13 +8,14 @@ export function isEnteringPassiveListenMode({ command, action }) {
 function requiresCleanSpeaker({ command, type, action }) {
   return command === 'stop_speaking'
     || isEnteringPassiveListenMode({ command, action })
+    || (command === 'rover' && ['drive', 'speed', 'light'].includes(action))
     || (type === 'power' && (action === 'sleep' || action?.startsWith('power_off_')))
     || (type === 'voiceprint' && ['clear', 'gate'].includes(action));
 }
 
 export function isPreemptingCommand(cmd) {
   const { matched, command, type, action } = cmd;
-  return matched && (requiresCleanSpeaker(cmd) || type === 'power' || ['vision_watch', 'set_volume'].includes(command)
+  return matched && (requiresCleanSpeaker(cmd) || type === 'power' || ['vision_watch', 'set_volume', 'rover'].includes(command)
     || (['werewolf_control', 'game_companion', 'music'].includes(command) && action === 'stop')
     || (command === 'media' && ['pause', 'skip'].includes(action)));
 }
