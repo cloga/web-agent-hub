@@ -361,7 +361,7 @@ export function createGatewayAsrTurnHandler({
           if (abortController.signal.aborted || device.activeTurnAbort !== abortController) return;
           const merge = !attempt && allowMerge && !toolStarted && !mergeLimitReached && !isCompleteLongRequest(resolvedTranscript)
             && Date.now() - turnEntryAt <= mergeWindowMs;
-          if (!merge && resolvedTranscript && (attempt || Date.now() - turnEntryAt > mergeWindowMs)
+          if (!merge && resolvedTranscript
               && bargeInGate?.start(device, carriedChunks, { rearm: () => armWatch(false) })) return;
           const reason = merge ? 'continuation_merge' : 'thinking_barge_in';
           const livePartial = String(device.lastPartialTranscript || '').trim();

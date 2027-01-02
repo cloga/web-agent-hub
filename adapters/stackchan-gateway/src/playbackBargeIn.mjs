@@ -5,6 +5,14 @@ import { createAutoListenVad, DEFAULT_SPEECH_RMS_THRESHOLD } from './vad.mjs';
 
 export const isContinuousListen = (mode) => mode === 'auto' || mode === 'realtime';
 
+// The previous two chunks may still be draining when the next sentence starts.
+export function recordPlaybackSentence(device, text) {
+  const sentence = text.trim().replace(/\s+/gu, ' ');
+  if (!sentence) return;
+  const recent = device.activePlaybackText ? device.activePlaybackText.split('\n').slice(-2) : [];
+  device.activePlaybackText = [...recent, sentence].join('\n').slice(-960);
+}
+
 // Bind interruption evidence to one capture, never to the device's next turn.
 const bargeInCaptures = new WeakMap();
 export const markBargeInCapture = (chunks, detail) => { bargeInCaptures.set(chunks, detail); };

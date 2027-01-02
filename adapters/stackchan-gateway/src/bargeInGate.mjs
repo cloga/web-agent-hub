@@ -2,9 +2,9 @@ import { createHighpassState } from './audioFrontend.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import { classifyAmbientUtterance, isDirectedInterruption } from './ambientGate.mjs';
 import { hasEnrolledSpeakerProfiles } from './asrTurnDiagnostics.mjs';
-import { isExplicitWakeOrDirectCall } from './turnTrace.mjs';
+import { normalizeWakePrefix } from './turnTrace.mjs';
 import { isPendingRecallAlias } from './pendingTurnRecovery.mjs';
-import { evaluatePreemptingCommandGate, isEnteringPassiveListenMode, isPreemptingCommand, requiresFinalShortCommandEvidence } from './preemptingCommandGate.mjs';
+import { evaluatePreemptingCommandGate, isEnteringPassiveListenMode, isPreemptingCommand, isResidualNoise, requiresFinalShortCommandEvidence } from './preemptingCommandGate.mjs';
 import { isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { markBargeInCapture } from './playbackBargeIn.mjs';
 import { parseLayer1VoiceCommand } from './voiceCommands.mjs';
@@ -23,6 +23,12 @@ export function createTurnCommandParser({ musicActive, sessionRouter, homework, 
       gameCompanionActive: gameCompanion?.isActive(device), pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
       pendingPlaceChoice: getPendingPlaceChoice(device), pendingBirthdayBlow: getPendingBirthdayBlow(device),
     });
+}
+
+export function isPlaybackDirectWake(transcript) {
+  const text = normalizeWakePrefix(transcript.trim());
+  return /^(?:(?:你好|嗨|嘿|喂|诶|请|麻烦)[，,\s]*)?(?:小智|栈酱|stack\s*chan|小机器人|小助手|语音助手)(?:$|[，,。！？!?\s])/iu.test(text)
+    || /(?:^|[，,。！？!?\s])(?:小智|栈酱|stack\s*chan)(?:$|[，,。！？!?\s])/iu.test(text);
 }
 
 function isTtsEcho(transcript, playbackText) {
@@ -55,17 +61,33 @@ export function classifyInterruption({ transcript, speakerMatch, sttResult, audi
   const privacyStop = (cmd.command === 'rover' && cmd.action === 'stop')
     || (cmd.command === 'vision_watch' && ['pause', 'stop'].includes(cmd.action))
     || (cmd.command === 'game_companion' && cmd.action === 'stop');
-  if (!privacyStop && (speakerMatch?.shouldDrop || (!speakerMatch && hasEnrolledSpeakerProfiles(speakerProfiles)
-      && (partial || speakerProfiles.getGatePolicy?.() === 'enrolled_only')))) return 'speaker';
+  if (privacyStop) return 'accept';
+  if (speakerMatch?.shouldDrop) return 'speaker';
+  if (speakerMatch?.multiSpeaker || speakerMatch?.reason === 'mixed_speakers'
+      || sttResult?.speakerCount > 1 || sttResult?.multiSpeaker || sttResult?.mixedSpeakers) return 'multi_speaker';
+  if (sttResult?.backgroundNoise || sttResult?.isAmbient || isResidualNoise(audioMetrics)) return 'residual_noise';
+  const directWake = isPlaybackDirectWake(transcript);
+  const info = speakerProfiles?.getInfo?.();
+  const policy = info?.gatePolicy ?? speakerProfiles?.getGatePolicy?.();
+  const enrolled = info ? info.profileCount > 0 : hasEnrolledSpeakerProfiles(speakerProfiles);
+  if (enrolled && policy !== 'off') {
+    // Tag mode can admit an addressed guest, not an unaddressed or provisional fragment.
+    const cleanMatch = speakerMatch?.matched === true && !speakerMatch.sticky
+      && (!speakerMatch.reason || speakerMatch.reason === 'matched');
+    if (partial || (!cleanMatch && (!directWake || policy !== 'tag'))) return 'speaker';
+  }
   if (evaluatePreemptingCommandGate(cmd, {
     transcript, audio: audioMetrics, speakerProfiles, speakerMatch, speakerCount: sttResult?.speakerCount,
   })) return 'command_gate';
   // Short commands require final acoustic evidence, not an unstable ASR prefix.
   if (partial && requiresFinalShortCommandEvidence(cmd, transcript)) return 'short_command';
-  if (isPreemptingCommand(cmd) || isExplicitWakeOrDirectCall(transcript)) return 'accept';
+  if (partial && !directWake && (cmd.command === 'media' || cmd.command === 'set_volume')) return 'short_command';
+  if (isPreemptingCommand(cmd) || directWake) return 'accept';
   if (isTtsEcho(transcript, device.activePlaybackText)
       || (playbackText !== device.activePlaybackText && isTtsEcho(transcript, playbackText))) return 'tts_echo';
-  if (isPendingRecallAlias(transcript, cmd, musicActive())) return 'accept';
+  if (isPendingRecallAlias(transcript, cmd, musicActive())) {
+    return partial && /^(?:继续|接着)说/u.test(transcript) ? 'short_command' : 'accept';
+  }
   if (partial || !isDirectedInterruption(transcript)) return 'ambient';
   const context = { deviceId: device.id, transcript, listenState: 'ambient',
     rawRmsDb: audioMetrics?.rawRmsDb, speakerMatched: speakerMatch?.matched, speakerScore: speakerMatch?.score };
@@ -137,7 +159,7 @@ export function createBargeInGate({
       grant?.partial(partial);
       if (classifyInterruption({ transcript: partial }, { ...context, partial: true }) === 'accept') {
         preempt();
-        if (interrupted && isExplicitWakeOrDirectCall(partial) && !isEnteringPassiveListenMode(context.parseCommand(device, partial))) {
+        if (interrupted && isPlaybackDirectWake(partial) && !isEnteringPassiveListenMode(context.parseCommand(device, partial))) {
           listenMode.enterActive(device.id, 'wake_word');
         }
       }

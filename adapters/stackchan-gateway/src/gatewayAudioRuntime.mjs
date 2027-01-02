@@ -346,14 +346,11 @@ export function createGatewayAudioRuntime({
       const interruption = opts.physicalFeedback && opts.signal ? Promise.withResolvers() : null;
       const onInterrupt = () => interruption.resolve({ spokenSentences: 0, sentPackets: 0, ttsErrors: 0 });
       if (interruption) opts.signal.addEventListener('abort', onInterrupt, { once: true });
-      let playbackEpoch;
       try {
         const delivery = deliverSpeechToDevice(device, text, {
           ...opts, volume: getVolume(), speechProvider, audioCodec, ttsAudioCache, downlinkPacing, downlinkPrebufferFrames,
           hardwareCtrl: getHardwareCtrl(), lastDiagnostics, logger,
         });
-        playbackEpoch = device.audioEpoch;
-        if (!opts.physicalFeedback) device.activePlaybackText = String(text || '').trim();
         const res = await (interruption ? Promise.race([delivery, interruption.promise]) : delivery);
         if (res?.ttsErrors > 0) telemetry.ttsErrors += res.ttsErrors;
         return res;
@@ -362,7 +359,6 @@ export function createGatewayAudioRuntime({
         throw err;
       } finally {
         if (interruption) opts.signal.removeEventListener('abort', onInterrupt);
-        if (device.audioEpoch === playbackEpoch && !opts.physicalFeedback) device.activePlaybackText = '';
         device._speakingNow = false;
       }
     };

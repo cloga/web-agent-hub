@@ -20,7 +20,7 @@ export function isPreemptingCommand(cmd) {
     || (command === 'media' && ['pause', 'skip'].includes(action)));
 }
 
-function isResidualNoise(audio) {
+export function isResidualNoise(audio) {
   const raw = audio?.rawRmsDb ?? audio?.preDenoiseRmsDb;
   const clean = audio?.denoisedRmsDb ?? audio?.postDenoiseRmsDb;
   return (Number.isFinite(raw) && raw <= -34)
