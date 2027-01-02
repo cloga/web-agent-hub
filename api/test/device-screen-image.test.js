@@ -13,10 +13,11 @@ const url = 'https://img.example/p.png';
 
 test('screen image payload accepts only a bounded URL/duration or a boolean clear', () => {
   const check = (input) => sanitizeCommandPayload(action, input);
-  assert.deepEqual(check({ url }).payload, { url, durationSec: 15 });
+  assert.deepEqual(check({ url }).payload, { url, durationSec: 10 });
+  for (const durationSec of [3, 30]) assert.deepEqual(check({ url, durationSec }).payload, { url, durationSec });
   assert.deepEqual(check({ clear: true }).payload, { clear: true });
   for (const payload of [{}, { clear: 'true' }, { clear: true, url }, { url, clear: 1 }, { url, token: 'bad' },
-    ...[2, 121, 4.5, '5', null].map((durationSec) => ({ url, durationSec })),
+    ...[2, 31, 4.5, '5', null].map((durationSec) => ({ url, durationSec })),
     ...['file:///private', 'https://user:pass@host/path', 'http://a/\n', 'https://a/%0d', 'https://a/' + 'a'.repeat(2048),
       '/api/attachments/me/../secret', '/api/attachments/me/%2Ftmp'].map((url) => ({ url })),
     { url: `/api/attachments/me/${'a'.repeat(65)}`, sessionId: 'a' },
@@ -85,7 +86,12 @@ test('screen_push accepts exactly one bounded target and input, with target-spec
   const check = (payload) => sanitizeCommandPayload('screen_push', payload);
   const tv = { target: 'tv', kind: 'image', url };
   assert.deepEqual(check(tv).payload, { ...tv, durationSec: 60 });
-  assert.equal(check({ ...tv, target: 'stackchan' }).payload.durationSec, 15);
+  for (const content of [{ kind: 'image', url }, { kind: 'webpage', url }, { kind: 'card', title: 'Test' }, { kind: 'camera' }]) {
+    const small = { ...content, target: 'stackchan' };
+    assert.equal(check(small).payload.durationSec, 10);
+    assert.equal(check({ ...small, durationSec: 30 }).ok, true);
+    assert.equal(check({ ...small, durationSec: 31 }).ok, false);
+  }
   assert.equal(check({ target: 'stage', kind: 'card', title: 'Summary', bullets: ['Ready'], theme: 'light' }).ok, true);
   assert.equal(check({ target: 'tv', clear: true }).ok, true);
   assert.equal(check({ target: 'tv', kind: 'clear' }).ok, true);
@@ -102,12 +108,27 @@ test('screen_push accepts exactly one bounded target and input, with target-spec
   }
 });
 
+test('gateway and Hub reject stale over-limit small-screen receipts for both tools', async () => {
+  const { screenResult } = require('../src/lib/deviceScreenImage');
+  const { screenPushResult } = require('../src/lib/deviceScreenPush');
+  const { projectConnectorCommandResult } = await import('../../adapters/stackchan-gateway/src/hubConnectorCommands.mjs');
+  for (const durationSec of [2, 3, 30, 31, 120]) {
+    const valid = durationSec === 3 || durationSec === 30;
+    const image = { ok: true, displayed: true, durationSec };
+    const push = { ...image, target: 'stackchan', route: 'rgb565', cleared: false, code: 'OK' };
+    assert.equal(screenResult(image).ok, valid);
+    assert.equal(screenPushResult(push).ok, valid);
+    assert.equal(projectConnectorCommandResult(action, image).displayed === true, valid);
+    assert.equal(projectConnectorCommandResult('screen_push', push).ok, valid);
+  }
+});
+
 test('camera pushes bind target-specific limits, permitted heartbeat metadata and honest playback evidence', async (t) => {
   const check = (payload) => sanitizeCommandPayload('screen_push', payload);
   const tv = { kind: 'camera', target: 'tv', cameraDeviceId: 'rover', streamFormat: 'mpegts' };
   assert.deepEqual(check(tv).payload, { ...tv, durationSec: 300 });
   assert.equal(check({ kind: 'camera', target: 'stage', durationSec: 1800 }).ok, true);
-  assert.equal(check({ kind: 'camera', target: 'stackchan', refreshSec: 3 }).payload.durationSec, 15);
+  assert.equal(check({ kind: 'camera', target: 'stackchan', refreshSec: 3 }).payload.durationSec, 10);
   for (const patch of [{ target: undefined }, { url }, { durationSec: 14 }, { durationSec: 1801 }, { refreshSec: 3 },
     { streamFormat: 'dash' }, { target: 'stage' }, { cameraDeviceId: url }, { cameraSources: [] }]) {
     assert.equal(check({ ...tv, ...patch }).ok, false);

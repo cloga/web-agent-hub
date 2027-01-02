@@ -1,6 +1,7 @@
 import { MAX_HA_ENTITY_ID_LEN } from './homeAssistant.mjs';
 import { phoneDiagnostics, projectPhoneResult } from './androidPhoneConnector.mjs';
 import { screenReceipt } from './screenTargets.mjs';
+import { validScreenDuration } from './screenDuration.mjs';
 
 const connectorHandlers = new Map([
   ['phone_status', { method: 'phoneStatus', withPayload: true }],
@@ -164,7 +165,7 @@ export function projectConnectorCommandResult(action, result) {
   if (action === 'device_show_image') {
     if (result.ok !== true) return { code: /^(IMAGE_[A-Z_]{1,48}|FIRMWARE_SCREEN_IMAGE_UNSUPPORTED)$/.test(result.code) ? result.code : 'IMAGE_DEVICE_FAILED' };
     if (result.cleared === true) return { cleared: true };
-    return result.displayed === true && Number.isInteger(result.durationSec) && result.durationSec >= 3 && result.durationSec <= 120
+    return result.displayed === true && validScreenDuration(result.durationSec)
       ? { displayed: true, durationSec: result.durationSec } : { code: 'IMAGE_DEVICE_FAILED' };
   }
   if (action === 'weather_get') {

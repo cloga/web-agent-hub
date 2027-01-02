@@ -5,6 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { parseMcpJsonResult } from './deviceMcpClient.mjs';
+import { STACKCHAN_SCREEN, STACKCHAN_CAPTURE_PREVIEW_SEC, validScreenDuration } from './screenDuration.mjs';
 import { isDirectPrivateLanRequest, isPrivateOrLoopbackAddress, resolveClientRemoteAddress, resolveDeviceVisionUrl } from './httpSecurity.mjs';
 
 const TOOL = 'self.screen.show_image';
@@ -231,44 +232,162 @@ export function createFrameStore(now = Date.now) {
   return { put, remove, serve, close: () => { for (const id of frames.keys()) remove(id); } };
 }
 
-export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, externalPort, fetchAttachment, load = loadImage, convert = convertImage }) {
+export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, externalPort, fetchAttachment,
+  load = loadImage, convert = convertImage, clearGraceMs = 500, retryDelaysMs = [400, 1000, 2000], logger = console }) {
   const frames = createFrameStore();
-  const busy = new Set();
-  async function showImage({ url, deviceId, durationSec = 15, clear = false, sessionId, ...extra } = {}, render, signal) {
+  const leases = new Map();
+  const busy = new Map();
+  const cancelled = { ok: false, code: 'IMAGE_DEVICE_OFFLINE' };
+  let generation = 0, closed = false;
+  const current = lease => leases.get(lease.device.id)?.gen === lease.gen;
+
+  function drop(lease, result = cancelled) {
+    clearTimeout(lease.expiryTimer);
+    clearTimeout(lease.retryTimer);
+    lease.pendingClear?.resolve(result);
+    leases.delete(lease.device.id);
+  }
+
+  function begin(device) {
+    const previous = leases.get(device.id);
+    if (previous) drop(previous);
+    // A replacement may fail while the last frame is still visible.
+    const shown = previous?.device === device && (previous.shown || previous.sent);
+    const lease = { device, gen: ++generation, shown, sent: false, expiryTimer: null, retryTimer: null, pendingClear: null };
+    leases.set(device.id, lease);
+    return lease;
+  }
+
+  // Never overtake an MCP call already sent to this socket, even across generations.
+  async function serialized(lease, run) {
+    const { device } = lease;
+    while (busy.has(device)) await busy.get(device).promise;
+    if (!current(lease)) return cancelled;
+    const done = Promise.withResolvers();
+    const controller = new AbortController();
+    busy.set(device, { promise: done.promise, controller });
+    try {
+      return await run(controller.signal);
+    } finally {
+      busy.delete(device);
+      done.resolve();
+    }
+  }
+
+  async function send(device, args, signal) {
+    const result = await callDeviceMcp(device, TOOL, args, { timeoutMs: args.clear ? 2000 : 12_000, signal });
+    if (result?.isError || parseMcpJsonResult(result) !== true) fail('IMAGE_DEVICE_FAILED');
+  }
+
+  async function tryClear(lease, attempt) {
+    const { device } = lease;
+    await serialized(lease, async signal => {
+      if (!selectTargetDevices(device.id).includes(device) || !device.mcpTools?.has?.(TOOL)) {
+        drop(lease);
+        return;
+      }
+      try {
+        await send(device, { clear: true, duration_ms: STACKCHAN_SCREEN.defaultSec * 1000 }, signal);
+        if (current(lease)) drop(lease, { ok: true, displayed: false, cleared: true });
+      } catch (err) {
+        if (!current(lease)) return;
+        if (['DEVICE_DISCONNECTED', 'DEVICE_NOT_CONNECTED'].includes(err?.code) || !selectTargetDevices(device.id).includes(device)) {
+          drop(lease);
+        } else if (attempt < retryDelaysMs.length) {
+          lease.retryTimer = setTimeout(() => void tryClear(lease, attempt + 1), retryDelaysMs[attempt]);
+          lease.retryTimer.unref();
+        } else {
+          logger.warn?.('[screen_image] IMAGE_CLEAR_FAILED');
+          drop(lease, { ok: false, code: 'IMAGE_DEVICE_FAILED', error: 'IMAGE_DEVICE_FAILED' });
+        }
+      }
+    });
+  }
+
+  function requestClear(lease) {
+    if (!lease.pendingClear) {
+      clearTimeout(lease.expiryTimer);
+      lease.pendingClear = Promise.withResolvers();
+      void tryClear(lease, 0);
+    }
+    return lease.pendingClear.promise;
+  }
+
+  function arm(lease, durationSec) {
+    lease.shown = true;
+    lease.expiryTimer = setTimeout(() => {
+      if (current(lease)) void requestClear(lease);
+    }, durationSec * 1000 + clearGraceMs);
+    lease.expiryTimer.unref();
+  }
+
+  function trackExternalPreview(device, durationSec = STACKCHAN_CAPTURE_PREVIEW_SEC) {
+    if (!validScreenDuration(durationSec)) fail('IMAGE_INVALID_PARAMS');
+    if (!closed && selectTargetDevices(device.id).includes(device)) arm(begin(device), durationSec);
+  }
+
+  function interrupt(deviceId, clear = true) {
+    const lease = deviceId ? leases.get(deviceId) : leases.values().next().value;
+    if (!lease || (!deviceId && leases.size > 1)) return;
+    if (clear) return requestClear(lease);
+    drop(lease);
+    busy.get(lease.device)?.controller.abort();
+  }
+
+  function close() {
+    closed = true;
+    for (const lease of leases.values()) drop(lease);
+    for (const { controller } of busy.values()) controller.abort();
+    frames.close();
+  }
+
+  async function showImage({ url, deviceId, durationSec = STACKCHAN_SCREEN.defaultSec, clear = false, sessionId, ...extra } = {}, render, signal) {
     if (Object.keys(extra).length || (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim()))
-      || typeof clear !== 'boolean' || !Number.isInteger(durationSec) || durationSec < 3 || durationSec > 120
+      || typeof clear !== 'boolean' || !validScreenDuration(durationSec)
       || (!clear && !render && typeof url !== 'string') || (clear && url !== undefined)) return { ok: false, code: 'IMAGE_INVALID_PARAMS' };
+    if (closed || signal?.aborted) return cancelled;
     const targets = selectTargetDevices(deviceId);
     if (targets.length > 1) return { ok: false, code: 'IMAGE_INVALID_PARAMS', error: 'Specify one deviceId.' };
     const [device] = targets;
     if (!device) return { ok: false, code: 'IMAGE_DEVICE_OFFLINE' };
     if (!device.mcpTools?.has?.(TOOL)) return { ok: false, code: 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED', error: 'Firmware update required.' };
-    if (busy.has(device) || busy.size >= 4) return { ok: false, code: 'IMAGE_BUSY' };
-    busy.add(device);
-    let id;
-    let stage = 'IMAGE_FETCH_FAILED';
-    try {
-      const args = { clear, duration_ms: durationSec * 1000 };
-      if (!clear) {
+    if (clear) {
+      const lease = leases.get(device.id);
+      return requestClear(lease?.device === device ? lease : begin(device));
+    }
+    if (!busy.has(device) && busy.size >= 4) return { ok: false, code: 'IMAGE_BUSY' };
+    const lease = begin(device);
+    const interrupted = () => !current(lease) || lease.pendingClear || signal?.aborted;
+    return serialized(lease, async connection => {
+      let id;
+      let stage = 'IMAGE_FETCH_FAILED';
+      try {
+        if (interrupted()) return cancelled;
         const req = device.conn?.req;
         const origin = frameOrigin(req, lanUrl, externalPort);
         const data = render ? await render() : await load(url, sessionId, { fetchAttachment });
+        if (interrupted()) return cancelled;
         const frame = await convert(data);
-        if (signal?.aborted) return { ok: false, code: 'IMAGE_DEVICE_OFFLINE' };
+        if (interrupted()) return cancelled;
         id = frames.put(frame, peer(req));
-        args.url = `${origin}/screen-image/${id}`;
+        stage = 'IMAGE_DEVICE_FAILED';
+        lease.sent = true;
+        await send(device, { clear: false, duration_ms: durationSec * 1000, url: `${origin}/screen-image/${id}` }, connection);
+        if (interrupted()) return cancelled;
+        arm(lease, durationSec);
+        return { ok: true, displayed: true, cleared: false, durationSec };
+      } catch (err) {
+        if (err?.code === 'MCP_TIMEOUT') lease.shown = true;
+        const code = /^(?:IMAGE|WEBPAGE)_[A-Z_]+$/.test(err?.message) ? err.message : stage;
+        return { ok: false, code, error: code };
+      } finally {
+        if (id) frames.remove(id);
+        if (current(lease) && !lease.expiryTimer && !lease.pendingClear) {
+          if (lease.shown || (lease.sent && signal?.aborted)) void requestClear(lease);
+          else drop(lease);
+        }
       }
-      stage = 'IMAGE_DEVICE_FAILED';
-      const result = await callDeviceMcp(device, TOOL, args, { timeoutMs: 12_000 });
-      if (result?.isError || parseMcpJsonResult(result) !== true) fail(stage);
-      return { ok: true, displayed: !clear, cleared: clear, ...(clear ? {} : { durationSec }) };
-    } catch (err) {
-      const code = /^(?:IMAGE|WEBPAGE)_[A-Z_]+$/.test(err?.message) ? err.message : stage;
-      return { ok: false, code, error: code };
-    } finally {
-      if (id) frames.remove(id);
-      busy.delete(device);
-    }
+    });
   }
-  return { showImage, serve: frames.serve, close: frames.close };
+  return { showImage, trackExternalPreview, interrupt, serve: frames.serve, close };
 }

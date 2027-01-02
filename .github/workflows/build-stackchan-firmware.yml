@@ -10,6 +10,8 @@ on:
       - "adapters/stackchan-gateway/scripts/patch-firmware-voice-barge-in.py"
       - "adapters/stackchan-gateway/scripts/firmware-ws-hardening.mjs"
       - "adapters/stackchan-gateway/scripts/firmware-pmic-reset-cause.mjs"
+      - "adapters/stackchan-gateway/scripts/firmware-screen-image.mjs"
+      - "adapters/stackchan-gateway/src/screenDuration.mjs"
   workflow_dispatch:
     inputs:
       upstream_ref:

@@ -54,7 +54,7 @@ for (const name of ['device_show_image', 'screen_push']) test(`safe_readonly DSH
     if (path.startsWith('/api/devices?')) return { ok: true, data: { ok: true, devices: [{ deviceId: 'sc', supportedCommands: [name] }] } };
     if (method === 'POST') camera = body.payload.kind === 'camera';
     if (method === 'POST') return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd' } } };
-    return { ok: true, data: { ok: true, status: 'completed', result: { ok: true, displayed: true, durationSec: 15,
+    return { ok: true, data: { ok: true, status: 'completed', result: { ok: true, displayed: true, durationSec: 10,
       ...(camera && { mode: 'snapshot_refresh', cameraDeviceId: 'lens' }),
       ...(name === 'screen_push' ? { target: 'stackchan', route: 'rgb565', cleared: false, code: 'OK' } : {}) } } };
   } };

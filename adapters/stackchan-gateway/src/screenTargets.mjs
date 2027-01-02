@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { codec, loadImage, publicUrl } from './screenImage.mjs';
+import { STACKCHAN_SCREEN } from './screenDuration.mjs';
 import { cardBody, renderCard, renderWebpage, validCard } from './screenRenderer.mjs';
 import { checkSharedText, loadWebpage } from './screenWebpage.mjs';
 import { createTvScreenCast } from './tvScreenCast.mjs';
@@ -8,7 +9,7 @@ import { createCameraScreenCast } from './cameraScreenCast.mjs';
 
 const kinds = Object.freeze(['image', 'card', 'webpage', 'camera', 'clear']);
 export const SCREEN_TARGETS = Object.freeze({
-  stackchan: Object.freeze({ route: 'rgb565', kinds, min: 3, max: 120, defaultSec: 15 }),
+  stackchan: Object.freeze({ route: 'rgb565', kinds, ...STACKCHAN_SCREEN }),
   tv: Object.freeze({ route: 'dlna', kinds, min: 5, max: 600, defaultSec: 60 }),
   stage: Object.freeze({ route: 'stage', kinds, min: 5, max: 600, defaultSec: 60 }),
 });
@@ -115,7 +116,7 @@ export function createScreenTargets({ screenImage, showImage, stage, forwardDevi
       || (needsUrl ? typeof url !== 'string' || !url || url.length > 2048 : url !== undefined)
       || (kind !== 'image' && sessionId !== undefined)) return invalid;
     const args = { kind, durationSec: seconds, ...card, ...(needsUrl ? { url, sessionId } : {}) };
-    if (target === 'stackchan' && kind !== 'camera') await camera.interrupt(deviceId, false);
+    if (target === 'stackchan' && kind !== 'camera') camera.interrupt(deviceId, false);
     if (target === 'stage' && kind !== 'camera') camera.stopStage();
     if (kind === 'camera') {
       if (target === 'stage' && stageBusy) return failure('IMAGE_BUSY');
@@ -145,6 +146,15 @@ export function createScreenTargets({ screenImage, showImage, stage, forwardDevi
       return screenReceipt(payload.target, failure(/^(?:(?:IMAGE|WEBPAGE)_[A-Z_]+|SCREEN_SHARED_PRIVACY_BLOCKED)$/.test(err?.message) ? err.message : fallback));
     }
   }
-  return { push, serve: tv.serve, serveStage: camera.serveStage, interrupt: camera.interrupt,
-    close: () => Promise.all([tv.close(), camera.close()]), capabilities: SCREEN_TARGETS, isActive: () => tv.isActive() || camera.isActive() };
+  function interrupt(deviceId, clear = true) {
+    camera.interrupt(deviceId, false);
+    return screenImage.interrupt(deviceId, clear);
+  }
+  function showLocalImage(payload) {
+    camera.interrupt(payload.deviceId, false);
+    return screenImage.showImage(payload);
+  }
+  return { push, showLocalImage, serve: tv.serve, serveStage: camera.serveStage, interrupt,
+    close: () => Promise.all([tv.close(), camera.close(), screenImage?.close?.()]),
+    capabilities: SCREEN_TARGETS, isActive: () => tv.isActive() || camera.isActive() };
 }

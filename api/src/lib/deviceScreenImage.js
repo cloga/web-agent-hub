@@ -1,5 +1,7 @@
 'use strict';
 
+const STACKCHAN_SCREEN = Object.freeze({ min: 3, max: 30, defaultSec: 10 });
+const validScreenDuration = seconds => Number.isInteger(seconds) && seconds >= STACKCHAN_SCREEN.min && seconds <= STACKCHAN_SCREEN.max;
 const attachment = /^\/api\/attachments\/([\w-][\w.-]{0,63})\/([\w-][\w.-]{0,63})$/;
 const validSession = (id) => typeof id === 'string' && /^[\w-][\w.-]{0,63}$/.test(id);
 const failures = new Set([
@@ -16,9 +18,9 @@ function validPublicUrl(raw) {
     && !/(?:^|\.)(?:localhost|local|internal)\.?$/i.test(url.hostname);
 }
 
-function screenPayload({ url, durationSec = 15, clear = false, sessionId, ...extra }) {
-  const bad = { ok: false, error: 'Expected a public image URL or session attachment, durationSec 3..120, or clear: true.' };
-  if (Object.keys(extra).length || !Number.isInteger(durationSec) || durationSec < 3 || durationSec > 120
+function screenPayload({ url, durationSec = STACKCHAN_SCREEN.defaultSec, clear = false, sessionId, ...extra }) {
+  const bad = { ok: false, error: 'Expected a public image URL or session attachment, durationSec 3..30 (default 10), or clear: true.' };
+  if (Object.keys(extra).length || !validScreenDuration(durationSec)
     || typeof clear !== 'boolean') return bad;
   if (clear) return url === undefined && sessionId === undefined ? { ok: true, payload: { clear } } : bad;
   if (typeof url !== 'string' || url.length > 2048 || /[\s\x00-\x1f\x7f-\x9f\\#]|%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(url)) return bad;
@@ -31,8 +33,9 @@ function screenPayload({ url, durationSec = 15, clear = false, sessionId, ...ext
 
 function screenResult(raw) {
   if (raw.ok === true && raw.cleared === true && !raw.displayed) return { ok: true, cleared: true };
-  if (raw.ok === true && raw.displayed === true && !raw.cleared && Number.isInteger(raw.durationSec)
-    && raw.durationSec >= 3 && raw.durationSec <= 120) return { ok: true, displayed: true, durationSec: raw.durationSec };
+  if (raw.ok === true && raw.displayed === true && !raw.cleared && validScreenDuration(raw.durationSec)) {
+    return { ok: true, displayed: true, durationSec: raw.durationSec };
+  }
   const code = failures.has(raw.code) ? raw.code : 'IMAGE_DEVICE_FAILED';
   return { ok: false, code, error: code };
 }
@@ -70,5 +73,5 @@ async function hasScreenGrant(store, hostId, sessionId, memberId, url) {
       && grant.memberId === memberId && Number.isFinite(grant.until) && grant.until > Date.now()));
 }
 
-module.exports = { screenPayload, screenResult, sessionHasImage, screenGrants, hasScreenGrant,
+module.exports = { STACKCHAN_SCREEN, validScreenDuration, screenPayload, screenResult, sessionHasImage, screenGrants, hasScreenGrant,
   isScreenImageFailure: (code) => failures.has(code) };

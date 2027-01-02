@@ -72,7 +72,7 @@ async function fixture(t, token = randomUUID()) {
   const stage = createStageHub();
   const viewer = Object.assign(new EventEmitter(), { readyState: 'open', sendJson() {} });
   stage.attachClient(viewer);
-  const screenImage = { async showImage(args, render) {
+  const screenImage = { interrupt() { shots.push(null); }, async showImage(args, render) {
     shots.push(render ? await render() : null);
     return { ok: true, displayed: !args.clear, cleared: !!args.clear, durationSec: args.durationSec };
   } };
@@ -283,6 +283,24 @@ test('StackChan renders the authenticated single frame; bounded refresh stops on
     await delay(10);
     assert.equal(shots.length, end);
   }
+});
+
+test('slow first camera frame consumes the original deadline and never extends it on refresh', async t => {
+  const { push, screenImage, shots, isActive } = await fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const show = screenImage.showImage;
+  screenImage.showImage = (...args) => {
+    t.mock.timers.tick(4000);
+    return show(...args);
+  };
+  assert.equal((await push({ ...small, refreshSec: 3, durationSec: 9 })).durationSec, 9);
+  t.mock.timers.tick(4999);
+  await delay(10);
+  assert.deepEqual(shots, [jpeg]);
+  t.mock.timers.tick(1);
+  await delay(10);
+  assert.deepEqual(shots, [jpeg, null]);
+  assert.equal(isActive(), false);
 });
 
 test('gateway serves only authenticated Stage MJPEG, revokes the URL and releases the source on viewer loss', async (t) => {
