@@ -1,8 +1,9 @@
 import { safeTokenEqual } from './httpSecurity.mjs';
 import { normalizeAsrCircuitProvider } from './asrCircuitBreaker.mjs';
+import { highpassOnlyPcm16 } from './audioFrontend.mjs';
 import { wrapPcm16AsWav } from './speech.mjs';
-import { isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
-import { resolveAutoRestFallbackProvider } from './streamingAsr.mjs';
+import { classifyEmptyStream, isNonRetriableAsrError } from './speechErrors.mjs';
+import { resolveRestFallbackProvider } from './streamingAsr.mjs';
 import { resolveTurnExecutionOptions } from './speedPresets.mjs';
 import { waitForVoiceTurnReply } from './streamingTurnWait.mjs';
 import {
@@ -61,6 +62,7 @@ async function recognize(turn, speechProvider, audioFrontend) {
       return '';
     }
     let failure = turn.streamFailure;
+    let suspectedEmpty = false;
     if (turn.asr) {
       let result;
       try {
@@ -70,27 +72,33 @@ async function recognize(turn, speechProvider, audioFrontend) {
         if (!signal.aborted) turn.asr.abort();
       }
       signal.throwIfAborted();
-      if (result?.ok || isEmptyStreamSilence(result, failure)) {
+      const empty = classifyEmptyStream(result, failure, { audioDurationMs: turn.bytes * 500 / PCM.sample_rate });
+      if ((result?.ok && result.text?.trim()) || empty === 'silence') {
         const provider = normalizeAsrCircuitProvider(result.provider || turn.asr.backend);
         if (provider) speechProvider.recordAsrSuccess?.(provider);
         return result.ok ? recognizedText(turn, result) : '';
       }
+      suspectedEmpty = empty === 'suspected';
       failure ??= streamFailure(turn.asr, null, result);
     }
     if (failure?.aborted) throw new Error('Recognition ended');
     const mode = speechProvider.getAsrProvider?.() || speechProvider.getProvider?.() || speechProvider.provider;
-    const fallback = mode === 'azure' ? 'azure' : resolveAutoRestFallbackProvider(speechProvider, mode);
+    const fallback = mode === 'azure' && !suspectedEmpty ? 'azure' : resolveRestFallbackProvider(speechProvider, mode);
+    if (suspectedEmpty && (!fallback || failure.recoveryAttempted)) return '';
     // A permanent Volcengine failure forbids replay there, not a separate eligible Azure request.
     const crossProvider = mode === 'auto' && failure?.provider === 'volcengine' && fallback === 'azure';
     const terminal = failure?.recoveryAttempted || (failure?.permanent && !crossProvider);
-    if (failure?.provider && (terminal || failure.provider !== fallback)) {
+    if (!suspectedEmpty && failure?.provider && (terminal || failure.provider !== fallback)) {
       speechProvider.recordAsrFailure?.(failure.provider, new Error('Streaming recognition failed'));
     }
     if (terminal) throw new Error('Recognition failed');
     if (mode === 'volcengine' || (mode === 'auto' && !fallback)) throw new Error('REST unavailable');
     const input = turn.pcm.subarray(0, turn.bytes);
-    const processed = audioFrontend?.processUtterancePcm16(input, { sampleRate: PCM.sample_rate });
-    turn.wav = wrapPcm16AsWav(processed?.pcm ?? input);
+    const opts = { sampleRate: PCM.sample_rate };
+    const processed = suspectedEmpty
+      ? highpassOnlyPcm16(audioFrontend, input, opts)
+      : audioFrontend?.processUtterancePcm16(input, opts)?.pcm;
+    turn.wav = wrapPcm16AsWav(processed ?? input);
     turn.pcm.fill(0, 0, turn.bytes);
     turn.pcm = null;
     try {
@@ -100,7 +108,7 @@ async function recognize(turn, speechProvider, audioFrontend) {
       });
       signal.throwIfAborted();
       const text = recognizedText(turn, transcript);
-      if (fallback) speechProvider.recordAsrSuccess?.(fallback);
+      if (fallback && (!suspectedEmpty || text)) speechProvider.recordAsrSuccess?.(fallback);
       return text;
     } catch (err) {
       if (fallback && !signal.aborted && !isAsrAbort(err)) {

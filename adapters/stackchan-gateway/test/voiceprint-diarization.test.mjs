@@ -51,6 +51,44 @@ async function fixture(t) {
   return { store, storePath, calls };
 }
 
+test('spoken enrollment reports the actual rejection without echoing profile or upstream details', async () => {
+  for (const [failure, expected] of [
+    [{ error: 'Unbind the owner before re-enrollment.' }, /锁定.*网页.*解绑/],
+    [{ code: 'owner_bound' }, /锁定.*网页.*解绑/],
+    [{ error: 'mixed_speakers' }, /多人.*单独/],
+    [{ error: 'speaker_mismatch' }, /已有声纹不匹配/],
+    [{ error: 'Maximum of 20 profiles reached.' }, /20.*上限/],
+    [{ error: 'Name must be 1..32 characters.' }, /名称.*1.*32/],
+    [{ error: 'insufficient_voiced_audio' }, /音频太短或音量偏低，请靠近麦克风再说一遍/],
+    [{ error: 'fixture-detail' }, /录入失败/],
+  ]) {
+    let spoken;
+    await executeLayer1VoiceCommand({ type: 'voiceprint', action: 'enroll', name: 'fixture-id' }, {
+      lastUplinkWav: voice(900, 600), speakerProfiles: { enroll: async () => ({ ok: false, ...failure }) },
+      speakToDevice: async (_, text) => { spoken = text; },
+    });
+    assert.match(spoken, expected);
+    assert.doesNotMatch(spoken, /fixture/);
+    if (failure.error !== 'insufficient_voiced_audio') assert.doesNotMatch(spoken, /麦克风/);
+  }
+});
+
+test('voice enrollment distinguishes a recording beyond 12 seconds from a quiet sample', async () => {
+  const store = createSpeakerProfileStore({
+    externalExtractor: async () => ({ ok: true, embedding: [1, 0], rms: 600, voicedFrames: 16 }),
+  });
+  const audio = (ms) => wrapPcm16AsWav(voice(ms * 2, 600), { sampleRate: 32000 });
+  const spoken = [];
+  for (const ms of [12001, 12000]) {
+    await executeLayer1VoiceCommand({ type: 'voiceprint', action: 'enroll', name: 'sample' }, {
+      lastUplinkWav: audio(ms), speakerProfiles: store,
+      speakToDevice: async (_, text) => spoken.push(text),
+    });
+  }
+  assert.match(spoken[0], /超过.*12.*2.*8/);
+  assert.match(spoken[1], /已记住/);
+});
+
 test('owner binding is explicit, exclusive, durable and never inherited by enrollment or a merge', async (t) => {
   const { store, storePath } = await fixture(t);
   const [a, b] = store.listProfiles();

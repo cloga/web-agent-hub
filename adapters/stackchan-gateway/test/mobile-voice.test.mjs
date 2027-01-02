@@ -459,6 +459,10 @@ test('auto ASR falls back once across providers, never replays cancellation or p
   assert.deepEqual(failures, []);
   await run({ fault: { reason: 'empty_transcript' } }, false, false);
   await run({ fault: { reason: 'no_final_phrase', text: 'discard' } }, false, false);
+  const voicedEmpty = { ok: true, text: '', metrics: { rawAudioDurationMs: 1500, rawRmsDb: -28 } };
+  await run({ fault: voicedEmpty }, true);
+  assert.deepEqual(successes, []);
+  await run({ fault: voicedEmpty, tripped: true }, false, false);
   await run({ fault: { status: 502 }, backend: 'azure' }, true);
   assert.deepEqual(failures, []);
   assert.deepEqual(successes, ['azure']);

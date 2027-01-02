@@ -13,6 +13,7 @@ import {
   createAudioFrontendFromOptions,
 } from '../src/audioFrontend.mjs';
 import { computePcm16Rms, createAutoListenVad } from '../src/vad.mjs';
+import { isOverAttenuated } from '../src/asrAudioMetrics.mjs';
 import { prepareUplinkWav } from '../src/audioCodec.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
@@ -56,6 +57,15 @@ test('applyHighpassPcm16 strongly attenuates 30Hz rumble while preserving 1kHz s
   assert.ok(Math.abs(midLossDb) <= 0.5, `expected <= 0.5dB loss at 1kHz, got ${midLossDb.toFixed(2)}dB`);
 });
 
+test('attenuation guard protects near-field speech without tripping on ambient or short audio', () => {
+  const pcm = (level, bytes = 1600) => Buffer.alloc(bytes, Buffer.from([level & 255, level >> 8]));
+  for (const [input, output, expected] of [
+    [400, 40, true], [399, 0, false], [400, 41, false], [600, 60, false],
+    [1200, 79, true], [1200, 80, false], [2400, 150, true], [1200, 0, true],
+  ]) assert.equal(isOverAttenuated(pcm(input), pcm(output)), expected, `${input} -> ${output}`);
+  assert.equal(isOverAttenuated(pcm(1200, 1598), pcm(0, 1598)), false);
+});
+
 test('over-attenuated speech uses high-pass PCM for both utterance and streaming ASR', (t) => {
   const model = makeTempModelFile('gtcrn.onnx');
   t.after(model.cleanup);
@@ -63,10 +73,10 @@ test('over-attenuated speech uses high-pass PCM for both utterance and streaming
     denoiseModelPath: model.file, sileroVadEnabled: false, logger: { warn() {} },
     loader: () => ({ OfflineSpeechDenoiser: class {
       sampleRate = 16000;
-      run({ samples, sampleRate }) { return { samples: new Float32Array(samples.length), sampleRate }; }
+      run({ samples, sampleRate }) { return { samples: samples.map((s) => s / 12), sampleRate }; }
     } }),
   });
-  const pcm = makeSinePcm16(400, 0.24);
+  const pcm = makeSinePcm16(400, 0.24, { amplitude: 800 });
   const expected = applyHighpassPcm16(pcm);
   const utterance = frontend.processUtterancePcm16(pcm);
   assert.deepEqual(utterance.pcm, expected);
@@ -338,6 +348,10 @@ test('createOnnxSpeechDenoiser supports GTCRN and DPDFNet and falls back cleanly
     assert.equal(denoiser.available, true);
     assert.equal(denoiser.backend, 'sherpa-onnx-dpdfnet');
     assert.equal(capturedConfig.model.dpdfnet.attenuationLimitDb, 12);
+    for (const [limit, expected] of [[6, 6], [100, 20], [0, 12]]) {
+      createOnnxSpeechDenoiser({ modelPath: tmpDpdf.file, attenuationLimitDb: limit, loader: mockLoader });
+      assert.equal(capturedConfig.model.dpdfnet.attenuationLimitDb, expected);
+    }
 
     const pcm = makeSinePcm16(1000, 0.1, { amplitude: 10000 });
     const res = denoiser.denoise(pcm, { sampleRate: 16000 });

@@ -4,6 +4,8 @@ The gateway analyzes up to 12 seconds per turn. It extracts one embedding for a 
 
 A turn with at least one clear match can pass `enrolled_only`. Multi-speaker or uncertain turns do not contribute adaptive samples or refresh the remembered speaker. Record enrollment samples alone. Mixed and clearly mismatched samples are refused before changing the profile.
 
+For voice enrollment, speak alone for 2–8 seconds. Recordings over 12 seconds are rejected, not truncated for enrollment. Spoken feedback distinguishes this from a locked owner profile (unbind in the Web panel first), multiple speakers, a mismatch, an invalid name, the 20-profile limit and insufficient voiced audio. Only insufficient voiced audio after neural denoise can retry once with the same turn's high-pass audio. The retry runs all enrollment checks again and logs only a fixed reason and input type.
+
 The Web voiceprint panel shows the last eight recognition records, including time ranges, scores and the decision reason. It does not show transcript text, audio, or voice vectors.
 
 ## Owner binding and turn evidence — 2027-01-01

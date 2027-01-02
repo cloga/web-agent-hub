@@ -263,7 +263,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       vadSilenceMs: env.STACKCHAN_VOLCENGINE_ASR_VAD_SILENCE_MS,
       maxUncommittedMs: env.STACKCHAN_VOLCENGINE_ASR_MAX_SEGMENT_MS,
       scenario: env.STACKCHAN_VOLCENGINE_ASR_SCENARIO || '',
-      noiseSuppression: env.STACKCHAN_VOLCENGINE_ASR_NOISE_SUPPRESSION,
+      noiseSuppression: env.STACKCHAN_VOLCENGINE_ASR_NOISE_SUPPRESSION ?? env.VOLCENGINE_ASR_NOISE_SUPPRESSION,
       keywords: env.STACKCHAN_VOLCENGINE_ASR_KEYWORDS || '',
     },
     asrTelemetryFile,

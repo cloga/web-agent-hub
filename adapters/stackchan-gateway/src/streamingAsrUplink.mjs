@@ -47,6 +47,7 @@ export function createStreamingAsrUplink({
       return observeOutput(session ? session.process(pcm, { ...pcmOptions, channels }) : pcm);
     },
     get pcmOnly() { return pcmOnly; },
+    get neuralActive() { return channels === 1 && pcmOnly && session?.neuralActive === true; },
     finish: () => released ? null : observeOutput(session?.finish()),
     getMetrics: () => ({ ...session?.getMetrics(), ...levels.metrics(), rawAudioDurationMs: Math.round(audioDurationMs) || undefined }),
     release() {

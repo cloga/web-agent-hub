@@ -3,7 +3,8 @@ import { getBargeInCapture } from './playbackBargeIn.mjs';
 export { markBargeInCapture } from './playbackBargeIn.mjs';
 import { updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { prepareUplinkPcm16, prepareUplinkWav } from './audioCodec.mjs';
-import { formatTurnError } from './speechErrors.mjs';
+import { highpassOnlyPcm16 } from './audioFrontend.mjs';
+import { formatTurnError, wrapPcm16AsWav } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { MAX_DIARIZATION_SEGMENTS, MAX_VOICEPRINT_AUDIO_MS, SHORT_VOICEPRINT_TURN_MS } from './voiceprintDiarization.mjs';
 
@@ -21,15 +22,21 @@ export async function prepareCaptureReplay(chunks, device, { codec, audioFronten
   return audio;
 }
 
-export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFrontend, capture, lastDiagnostics, logger }) {
-  let built, promise, raw, output, durationMs;
+export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFrontend, capture, lastDiagnostics, logger, highpassOnly = false }) {
+  let built, promise, raw, output, durationMs, getHighpassWav;
   let denoise = updateLastDenoiseDiagnostics(lastDiagnostics);
   const channels = Math.max(1, Math.min(2, Math.floor(Number(device.audioChannels) || 1)));
   const ensure = () => (promise ??= prepareUplinkWav(rawChunks, device, {
     codec, logger,
     preprocessPcm16(pcm, opts) {
-      const res = audioFrontend.processUtterancePcm16(pcm, opts);
-      durationMs = Math.round(pcm.length * 500 / (opts.sampleRate * channels));
+      if (highpassOnly && pcm.length % (channels * 2)) return pcm;
+      const highpass = () => highpassOnlyPcm16(audioFrontend, pcm, opts);
+      const started = performance.now();
+      const res = highpassOnly
+        ? { pcm: highpass(), backend: audioFrontend?.highpassHz === 0 ? 'passthrough' : 'highpass', latencyMs: performance.now() - started }
+        : audioFrontend.processUtterancePcm16(pcm, opts);
+      if (res.denoised) getHighpassWav = () => wrapPcm16AsWav(highpass(), { ...opts, channels });
+      durationMs = pcm.length * 500 / (opts.sampleRate * channels);
       const meter = createAsrAudioMeter();
       meter.addRaw(pcm);
       meter.addDenoised(res.pcm);
@@ -42,14 +49,22 @@ export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFronte
       return res.pcm;
     },
   }).then((result) => {
+    // Encoded passthrough (including a failed Opus decode) is not retryable PCM.
+    if (highpassOnly && durationMs == null) return null;
     built = result;
     if (built?.wav?.length) lastDiagnostics.lastSttBytes = built.wav.length;
     return built;
   }));
   return {
     ensure,
+    async ensureEnrollment() {
+      const audio = await ensure();
+      // A neural model may crop the last hop; the store must see the full duration.
+      if (getHighpassWav && durationMs > MAX_VOICEPRINT_AUDIO_MS) return { wav: getHighpassWav() };
+      return { wav: audio?.wav, getHighpassWav };
+    },
     get built() { return built; },
-    get durationMs() { return durationMs ?? null; },
+    get durationMs() { return durationMs == null ? null : Math.round(durationMs); },
     get denoise() { return denoise; },
     recordCapture() {
       if (!capture) return;

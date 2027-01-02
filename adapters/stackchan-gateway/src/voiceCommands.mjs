@@ -1,4 +1,5 @@
 import { normalizeSpeedPreset } from './speedPresets.mjs';
+import { enrollmentErrorCode } from './speakerProfile.mjs';
 import { normalizeWakePrefix, STANDBY_EXIT_RE } from './turnTrace.mjs';
 import { executeListenModeVoiceCommand } from './listenModeVoice.mjs';
 import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
@@ -304,13 +305,28 @@ export function parseLayer1VoiceCommand(transcript, {
   return parsePlaceSceneryVoiceCommand(cleaned, { pendingPlaceChoice });
 }
 
+function enrollmentFeedback(reason) {
+  switch (reason) {
+    case 'owner_bound': return '主人声纹已锁定，请先在网页端解绑，再重新录入。';
+    case 'mixed_speakers': return '检测到多人说话，请单独说一句再试。';
+    case 'speaker_mismatch': return '这次的声音与已有声纹不匹配，请确认声纹名称。';
+    case 'audio_too_long': return '录音超过了12秒，请说一句2到8秒的话。';
+    case 'profile_limit': return '已达到20个声纹的上限，请先删除不用的声纹。';
+    case 'invalid_name': return '声纹名称需要1到32个字符，请换个名称。';
+    case 'missing_audio': return '没有收到录音，请重新录入声纹。';
+    case 'too_short':
+    case 'insufficient_voiced_audio': return '音频太短或音量偏低，请靠近麦克风再说一遍。';
+    default: return '声纹录入失败，请重新录音或查看网关诊断。';
+  }
+}
+
 export async function executeLayer1VoiceCommand(cmd, {
   roverControl,
   device, signal, stage, werewolf, unbindWerewolf, homework, visionWatch, gameCompanion,
   musicOutput = null, homeAssistant = null, audioFocus, sessionRouter, hubClient,
   speakerGaze, speakerProfiles, speakerMatch, requestDeviceReboot,
   listenMode = null, ambientGate = null, hardwareCtrl, resumeAutoListening,
-  timezone, now, sleepDelayMs, lastUplinkWav,
+  timezone, now, sleepDelayMs, lastUplinkWav, getHighpassWav,
   getSpeechProvider, getSpeechVoice, setSpeechProvider,
   getSpeedPreset, setSpeedPreset,
   getVolume, setVolume,
@@ -534,16 +550,17 @@ export async function executeLayer1VoiceCommand(cmd, {
         return true;
       }
       if (cmd.action === 'enroll') {
-        if (!lastUplinkWav || lastUplinkWav.length === 0) {
-          await speakToDevice(device, '刚才的音频太短，请靠近麦克风再说一遍。', { emotion: 'neutral', signal });
-          return true;
+        let res = lastUplinkWav?.length ? await speakerProfiles.enroll(cmd.name, lastUplinkWav) : { error: 'missing_audio' };
+        if (!res?.ok && enrollmentErrorCode(res) === 'insufficient_voiced_audio' && getHighpassWav && !signal?.aborted) {
+          const wav = getHighpassWav();
+          if (wav?.length) {
+            logger?.info?.('[stackchan-gateway] voiceprint_retry reason=insufficient_voiced_audio input=highpass');
+            res = await speakerProfiles.enroll(cmd.name, wav);
+          }
         }
-        const res = await speakerProfiles.enroll(cmd.name, lastUplinkWav);
-        if (res?.ok) {
-          await speakToDevice(device, `已记住${res.profile?.name || cmd.name}的声音啦。`, { emotion: 'happy', signal });
-        } else {
-          await speakToDevice(device, '刚才的音频太短或不够清晰，请靠近麦克风再说一遍。', { emotion: 'neutral', signal });
-        }
+        const ok = res?.ok === true;
+        const text = ok ? `已记住${res.profile?.name || cmd.name}的声音啦。` : enrollmentFeedback(enrollmentErrorCode(res));
+        await speakToDevice(device, text, { emotion: ok ? 'happy' : 'neutral', signal });
         return true;
       }
       if (cmd.action === 'clear') {

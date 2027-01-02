@@ -2,6 +2,7 @@ import fsSync, { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { classifyEmptyStream } from './speechErrors.mjs';
 
 const DEFAULT_MAX_ENTRIES = 100;
 const DEFAULT_MAX_LOG_BYTES = 1024 * 1024;
@@ -126,6 +127,7 @@ export function normalizeAsrTelemetryRecord(raw = {}, nowImpl = Date.now) {
     ...attemptMetrics(raw),
     usedStreaming: Boolean(raw.usedStreaming),
     fallbackUsed: Boolean(raw.fallbackUsed),
+    ...(raw.suspectedEmpty === true ? { suspectedEmpty: true } : {}),
     ok: Boolean(raw.ok),
     ...(raw.reason ? { reason: String(raw.reason).slice(0, 120) } : {}),
     ...(raw.errorCode ? { errorCode: String(raw.errorCode).slice(0, 80) } : {}),
@@ -296,7 +298,7 @@ export function createAsrTelemetryStore({
     let failedCount = 0;
     let fallbackCount = 0;
     let retries = 0, retrySuccesses = 0;
-    let emptyCount = 0;
+    let emptyCount = 0, suspectedEmptyCount = 0;
 
     for (const item of entries) {
       if (item.ok) okCount += 1;
@@ -305,6 +307,7 @@ export function createAsrTelemetryStore({
       retries += item.retryCount;
       if (item.retrySucceeded) retrySuccesses++;
       if (item.ok && item.textChars === 0) emptyCount += 1;
+      if (item.suspectedEmpty) suspectedEmptyCount += 1;
 
       const key = item.model && item.model !== item.provider
         ? `${item.provider}:${item.model}`
@@ -373,6 +376,7 @@ export function createAsrTelemetryStore({
       retrySuccessRate: retries ? retrySuccesses / retries : 0,
       fallbacks: fallbackCount,
       emptyCount,
+      suspectedEmptyCount,
       logFile: resolvedLogFile || null,
       lastAsr: entries.length > 0 ? { ...entries[entries.length - 1] } : null,
       byProvider,
@@ -390,8 +394,6 @@ export function createAsrTelemetryStore({
 
   return { record, getSummary, getRecent, reset, flush: () => writeQueue ?? Promise.resolve() };
 }
-
-const SILENCE_ASR_REASONS = new Set(['empty', 'empty_transcript', 'no_final_phrase']);
 
 /**
  * Helper to record a completed gateway ASR turn (streaming, fallback, or HTTP-only)
@@ -419,10 +421,10 @@ export function recordGatewayAsrTurn(store, {
     sttResult?.provider || base?.provider || speechProvider?.getLastAsrProvider?.() || speechProvider?.getAsrProvider?.() || 'unknown',
   ).trim();
   const model = String(sttResult?.model || base?.model || provider).trim();
-  const errorCode = base?.errorCode || streamRes?.metrics?.errorCode || streamRes?.errorCode || streamRes?.code || '';
-  const hasStreamFault = Boolean(errorCode || streamRes?.error || streamRes?.status != null || streamRes?.upstreamStatus != null);
-  const effectiveSilenceReason = String(base?.reason || streamRes?.reason || 'empty_transcript').trim();
-  const isCleanSilence = !error && !transcript && !usedFallback && !hasStreamFault && SILENCE_ASR_REASONS.has(effectiveSilenceReason);
+  const empty = classifyEmptyStream(streamRes, null, {
+    audioDurationMs, preDenoiseRmsDb: preDenoiseRmsDb ?? denoise?.rawRmsDb, denoiseDegraded: denoise?.denoiseDegraded,
+  });
+  const isCleanSilence = !transcript && !usedFallback && !base?.fallbackUsed && (!streamRes || empty === 'silence');
   const ok = !error && (Boolean(transcript) || isCleanSilence);
   const reason = error
     ? String(error?.message || error).slice(0, 120)
@@ -434,7 +436,8 @@ export function recordGatewayAsrTurn(store, {
   const fallbackUsed = Boolean(usedFallback || base?.fallbackUsed);
   const attempts = attemptMetrics({
     ...streamRes?.metrics, fallbackUsed,
-    fallbackReason: streamRes?.metrics?.fallbackReason || streamRes?.reason || (streamRes ? 'asr_error' : 'stream_unavailable'),
+    fallbackReason: streamRes?.metrics?.fallbackReason || streamRes?.reason || streamRes?.metrics?.reason
+      || (empty ? 'empty_transcript' : streamRes ? 'asr_error' : 'stream_unavailable'),
   });
   const rec = store.record({
     provider,
@@ -445,6 +448,7 @@ export function recordGatewayAsrTurn(store, {
     ...segmentMetrics(streamRes?.metrics ?? {}),
     usedStreaming: Boolean(base && base.usedStreaming !== false),
     fallbackUsed,
+    suspectedEmpty: empty === 'suspected',
     ...attempts,
     ok,
     reason,

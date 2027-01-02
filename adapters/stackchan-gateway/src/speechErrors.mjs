@@ -1,3 +1,5 @@
+import { SPEECH_FLOOR_DB } from './asrAudioMetrics.mjs';
+
 function sanitizeSnippet(value, maxLen = 240) {
   return String(value ?? '')
     .replace(/[\r\n\t]+/g, ' ')
@@ -297,12 +299,22 @@ export function formatTurnError(err, { sessionId = '', hostId = '' } = {}) {
   };
 }
 
+const EMPTY_REASONS = new Set(['empty', 'empty_transcript', 'no_final_phrase']);
+
+export function classifyEmptyStream(res, err, { audioDurationMs, preDenoiseRmsDb, denoiseDegraded } = {}) {
+  if (err || !res || (res.ok && String(res.text || '').trim()) || res.error || res.errorCode || res.code
+    || res.metrics?.errorCode || res.status != null || res.upstreamStatus != null) return null;
+  const metrics = res.metrics ?? {};
+  const reason = String(res.reason || metrics.reason || '').trim();
+  if (!EMPTY_REASONS.has(reason) && !(res.ok && !reason)) return null;
+  const ms = metrics.rawAudioDurationMs ?? metrics.audioDurationMs ?? audioDurationMs;
+  const db = metrics.rawRmsDb ?? metrics.preDenoiseRmsDb ?? preDenoiseRmsDb;
+  const crushed = (metrics.denoiseDegraded || denoiseDegraded) === 'over_attenuated';
+  return crushed || (ms >= 1500 && Number.isFinite(db) && db > SPEECH_FLOOR_DB) ? 'suspected' : 'silence';
+}
+
 export function isEmptyStreamSilence(res, err) {
-  if (err || !res) return false;
-  if (res.ok && !String(res.text || '').trim()) return true;
-  const r = String(res.reason || '').trim();
-  return !res.ok && !res.error && !res.errorCode && !res.code && res.status == null && res.upstreamStatus == null
-    && (r === 'empty' || r === 'empty_transcript' || r === 'no_final_phrase');
+  return classifyEmptyStream(res, err) === 'silence';
 }
 
 export function isNonRetriableAsrError(err, res) {
