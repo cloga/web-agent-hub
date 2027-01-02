@@ -344,7 +344,7 @@ export function createStackChanGateway(options = {}) {
       telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
       asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(), hardwareHealth: getHardwareHealthSnapshot(),
       cloudConnectivity: networkAlert.getState(),
-      turnTrace: turnTrace.getSummary(), ambientGate: ambientGate.getSummary(),
+      turnTrace: turnTrace.getSummary?.(), ambientGate: ambientGate.getSummary?.(),
       werewolf: werewolf.getState(), homework: homework.getState(), music: musicOutput.getStatus(), stage: stageStatus, cameraStream: cameraStream.getState(),
       doa: doaTelemetry.getHealthSnapshot({ devices, speakerGaze }),
       visionWatch: visionWatch.getState(),
