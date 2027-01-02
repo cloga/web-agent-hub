@@ -388,9 +388,9 @@ export function createHomeAssistantClient({
     return entry.promise;
   }
 
-  async function listDevices({ domain = '', query = '', includeSensors = true, includeMediaCapabilities = false, limit = 50 } = {}) {
+  async function listDevices({ domain = '', query = '', includeSensors = true, includeMediaCapabilities = false, limit = 50, forControl = false } = {}) {
     if (!isEnabled()) return { ok: false, error: 'Home Assistant 智能家居控制未启用' };
-    const res = await getStates();
+    const res = await getStates({ forControl });
     if (!res.ok) return res;
     const rawList = Array.isArray(res.data) ? res.data : [];
     const filterDomain = String(domain || '').trim().toLowerCase();

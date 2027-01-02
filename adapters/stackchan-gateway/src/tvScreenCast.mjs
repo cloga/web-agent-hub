@@ -3,12 +3,16 @@ import { isDirectPrivateLanRequest, resolveClientRemoteAddress } from './httpSec
 import { lanIp, loadImage } from './screenImage.mjs';
 import { normalizeTvImage, renderCard, renderWebpage } from './screenRenderer.mjs';
 import { checkSharedText, loadWebpage } from './screenWebpage.mjs';
-import { discoverTvEntities, isUsableEntity, TV_MEDIA_ENTITY_OPTIONS } from './tvPlaybackShared.mjs';
+import { appHomeCommand, discoverTvEntities, isAdbTvEntity, isUsableEntity, matchesOfflineRenderer,
+  sendAcknowledgedAdbCommand, TV_MEDIA_ENTITY_OPTIONS } from './tvPlaybackShared.mjs';
 import { createTvCameraStream } from './tvCameraStream.mjs';
 
 const failure = (code) => ({ ok: false, code, error: code, displayed: false, cleared: false });
 const capacity = 4;
 const ttl = 60_000;
+const defaultWakePackages = ['com.xiaomi.mitv.milinkservice', 'com.milink.service', 'com.xiaomi.mibox.cast', 'com.hpplay.happycast'];
+const packageName = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*){1,12}$/;
+const online = (item) => isUsableEntity(item) && String(item.state).trim().toLowerCase() !== 'off';
 
 function frameOrigin(lanUrl, externalPort) {
   if (!URL.canParse(lanUrl)) return '';
@@ -19,8 +23,17 @@ function frameOrigin(lanUrl, externalPort) {
 }
 
 export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchAttachment, logger = console,
-  normalize = normalizeTvImage, webpage, spawnImpl, verifyDelayMs } = {}) {
+  normalize = normalizeTvImage, webpage, spawnImpl, verifyDelayMs,
+  dlnaWakeEnabled = process.env.STACKCHAN_TV_DLNA_AUTO_WAKE !== 'false',
+  dlnaWakePackages = process.env.STACKCHAN_TV_DLNA_WAKE_PACKAGES ?? defaultWakePackages,
+  dlnaWakeTimeoutMs = 4500, dlnaWakePollMs = 900 } = {}) {
   const origin = frameOrigin(lanUrl, externalPort);
+  const packages = typeof dlnaWakePackages === 'string' ? dlnaWakePackages.split(/ *, */) : dlnaWakePackages;
+  const wakePackages = Array.isArray(packages)
+    ? packages.filter(pkg => typeof pkg === 'string' && pkg.length <= 255 && packageName.test(pkg)).slice(0, 4) : [];
+  const timeoutMs = Number.isFinite(dlnaWakeTimeoutMs) ? Math.min(4500, Math.max(10, dlnaWakeTimeoutMs)) : 4500;
+  const interval = Number.isFinite(dlnaWakePollMs) ? dlnaWakePollMs : 900;
+  const pollMs = Math.max(Math.ceil(timeoutMs / 50), Math.min(timeoutMs / 2, interval));
   const camera = createTvCameraStream({ homeAssistant, origin, logger, spawnImpl, verifyDelayMs });
   const frames = new Map();
   const active = new Map();
@@ -28,6 +41,7 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
   let closed = false;
   let generation = 0;
   let pendingCamera;
+  let cancelWake;
 
   function revoke(path) {
     clearTimeout(frames.get(path)?.timer);
@@ -86,24 +100,64 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
     }
   }
 
-  async function discover(playerEntityId) {
-    if (!homeAssistant?.isEnabled?.()) return failure('TV_DLNA_UNAVAILABLE');
+  async function discover(playerEntityId, forControl) {
+    if (!homeAssistant?.isEnabled?.()) return { code: 'TV_DLNA_UNAVAILABLE' };
     let listed;
     try {
-      listed = await homeAssistant.listDevices(TV_MEDIA_ENTITY_OPTIONS);
+      listed = await homeAssistant.listDevices({ ...TV_MEDIA_ENTITY_OPTIONS, forControl });
     } catch {
-      return failure('TV_OFFLINE');
+      return { code: 'TV_OFFLINE' };
     }
-    if (listed?.ok !== true || closed) return failure('TV_OFFLINE');
-    const devices = Array.isArray(listed.devices) ? listed.devices : [];
-    const online = (item) => isUsableEntity(item) && item.state !== 'off';
-    const { dlnaTarget: player } = discoverTvEntities(devices.filter(online), { playerEntityId }, { strictOverrides: true });
-    if (!player) {
-      const offline = devices.some((item) => item && !online(item)
-        && (playerEntityId ? item.entityId === playerEntityId : /dlna|dmr/i.test(`${item.entityId} ${item.name}`)));
-      return failure(offline ? 'TV_OFFLINE' : 'TV_DLNA_UNAVAILABLE');
+    if (listed?.ok !== true || !Array.isArray(listed.devices) || closed) return { code: 'TV_OFFLINE' };
+    const { devices } = listed;
+    const available = devices.filter(online);
+    const { dlnaTarget: player, adbTarget } = discoverTvEntities(available, { playerEntityId }, { strictOverrides: true });
+    if (player) return { player };
+    const offline = devices.some(item => !online(item) && matchesOfflineRenderer(item, playerEntityId));
+    // Count before excluding protected or pinned players. A capped listing cannot prove uniqueness.
+    const adb = available.filter(isAdbTvEntity);
+    const safe = devices.length < TV_MEDIA_ENTITY_OPTIONS.limit && adb.length === 1 && adb[0].isAdb === true && !adb[0].protected;
+    return { code: offline ? 'TV_OFFLINE' : 'TV_DLNA_UNAVAILABLE', adbTarget: safe ? adbTarget : '' };
+  }
+
+  async function wake(found, playerEntityId, ticket) {
+    const { promise: cancelled, resolve: cancel } = Promise.withResolvers();
+    cancelWake = cancel;
+    const until = Date.now() + timeoutMs;
+    const deadline = setTimeout(cancel, timeoutMs);
+    let poll;
+    const current = () => !closed && ticket === generation && Date.now() < until;
+    try {
+      let launched = false;
+      for (const pkg of wakePackages) {
+        if (!current() || !homeAssistant.isEnabled()) break;
+        const launch = await Promise.race([cancelled,
+          sendAcknowledgedAdbCommand(homeAssistant, found.adbTarget, appHomeCommand(pkg))]);
+        // Only a confirmed rejection permits another app launch.
+        if (launch?.rejected) continue;
+        launched = launch?.ok === true;
+        break;
+      }
+      while (launched && current()) {
+        const delay = new Promise(resolve => { poll = setTimeout(resolve, pollMs, true); });
+        if (!await Promise.race([cancelled, delay]) || !current()) break;
+        const next = await Promise.race([cancelled, discover(playerEntityId, true)]);
+        if (!next || !current()) break;
+        if (next.player) {
+          logger.info?.('[screen_push] TV_DLNA_WOKEN_VIA_ADB');
+          return next;
+        }
+        // Keep the last successful inventory if a refresh fails.
+        if (next.adbTarget !== undefined) found = next;
+      }
+    } catch {
+      logger.warn?.('[screen_push] TV_DLNA_WAKE_FAILED');
+    } finally {
+      clearTimeout(deadline);
+      clearTimeout(poll);
+      if (cancelWake === cancel) cancelWake = undefined;
     }
-    return { ok: true, player };
+    return found;
   }
 
   async function cast({ target, kind, playerEntityId, durationSec = 60, url, sessionId, ...card }) {
@@ -112,6 +166,7 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
         : durationSec < 5 || durationSec > 600)) return failure('SCREEN_INVALID_PARAMS');
     if (closed) return failure('TV_OFFLINE');
     const ticket = ++generation;
+    cancelWake?.();
     if (kind === 'clear' && camera.isActive() && (!playerEntityId || playerEntityId === camera.player())) return camera.stop();
     if (kind === 'clear' && pendingCamera && (!playerEntityId || playerEntityId === pendingCamera.playerEntityId)) {
       pendingCamera = null;
@@ -120,11 +175,18 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
     if (kind === 'camera') pendingCamera = { ticket, playerEntityId };
     // A clear must revoke the known preview even when discovery has since lost its renderer.
     const selected = playerEntityId || (active.size === 1 ? active.keys().next().value : null);
-    const found = kind === 'clear' && active.has(selected) ? { ok: true, player: selected } : await discover(playerEntityId);
+    const canWake = kind !== 'clear' && dlnaWakeEnabled === true && Boolean(origin) && wakePackages.length > 0;
+    let found = kind === 'clear' && active.has(selected) ? { player: selected } : await discover(playerEntityId, canWake);
+    const recovering = canWake && Boolean(found.adbTarget);
+    if (recovering && !closed && ticket === generation) found = await wake(found, playerEntityId, ticket);
     if (pendingCamera?.ticket === ticket) pendingCamera = null;
-    if (!found.ok) return found;
+    if (!found.player) return failure(found.code);
     const { player } = found;
-    if (ticket !== generation && (kind === 'camera' || camera.isActive())) return failure('TV_STREAM_FAILED');
+    if (closed || (ticket !== generation && (recovering || kind === 'camera' || camera.isActive()))) return failure('TV_STREAM_FAILED');
+    if (recovering && kind === 'camera') {
+      const health = card.source.checkRenewal?.();
+      if (health?.ok === false) return health;
+    }
     if (kind !== 'clear' && camera.isActive()) {
       const stopped = await camera.stop();
       if (!stopped.ok) return stopped;
@@ -157,7 +219,7 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
         }
       } else if (kind === 'card') data = await renderCard(card, target);
       else data = await normalize(await loadImage(url, sessionId, { fetchAttachment, checkUrl: checkSharedText }));
-      if (closed) return failure('TV_OFFLINE');
+      if (closed || (recovering && ticket !== generation)) return failure('TV_OFFLINE');
       if (frames.size >= capacity) return failure('IMAGE_BUSY');
       path = `/tv-screen-image/${randomBytes(24).toString('hex')}.jpg`;
       const timer = setTimeout(() => revoke(path), ttl);
@@ -184,10 +246,11 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
 
   function close() {
     closed = true;
+    cancelWake?.();
     for (const player of active.keys()) remove(player);
     for (const path of frames.keys()) revoke(path);
     return camera.stop();
   }
   return { cast, serve, close, renewCamera: camera.renew, releaseCamera: camera.release,
-    isActive: () => camera.isActive() || active.size > 0 || busy.size > 0 };
+    isActive: () => Boolean(cancelWake) || camera.isActive() || active.size > 0 || busy.size > 0 };
 }

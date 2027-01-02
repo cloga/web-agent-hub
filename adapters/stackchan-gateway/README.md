@@ -271,10 +271,14 @@ Both adapters expose the tool on direct sensory turns (including readonly). For 
 | Target | Duration (seconds) | Delivery evidence |
 | --- | --- | --- |
 | `stackchan` | 3–30, default 10 | Firmware acknowledges the same single-use RGB565 frame or clear as `device_show_image`. |
-| `tv` | 5–600, default 60 | Home Assistant accepts JPEG playback on a discovered DLNA renderer, without ADB. Configure a direct HTTP gateway LAN URL with a numeric private IPv4 host and external port. LAN-only HEAD/GET expires after at most 60 seconds. Clear revokes the frame and requests media stop. |
+| `tv` | 5–600, default 60 | Home Assistant accepts JPEG playback on a discovered DLNA renderer. Configure a direct HTTP gateway LAN URL with a numeric private IPv4 host and external port. LAN-only HEAD/GET expires after at most 60 seconds. Clear revokes the frame and requests media stop. |
 | `stage` | 5–600, default 60 | A connected Stage client receives a state broadcast. Images use authenticated temporary media, not the source URL. Cards use the existing Markdown view and its theme. |
 
 TV and Stage receipts do not verify physical display. Rendering uses local ffmpeg with `drawtext`; install a supported system font (Noto Sans CJK, WenQuanYi Zen Hei, Microsoft YaHei, SimHei or PingFang for CJK). No font download or cloud rendering. See [delivery constraints](../../docs/research/2027-01-screen-push.md).
+
+**Sleeping TV renderer.** `TV_OFFLINE` means a matching renderer is off or unavailable, or HA discovery failed. `TV_DLNA_UNAVAILABLE` means HA is disabled or no matching renderer was found. A localized name need not contain “DLNA”. `playerEntityId` remains a strict selector.
+
+When an explicit TV preview cannot find an online renderer, the gateway may open the wireless-display app on the single online, unprotected HA ADB TV. This can change the foreground app. Set `STACKCHAN_TV_DLNA_AUTO_WAKE=false` to disable it. `STACKCHAN_TV_DLNA_WAKE_PACKAGES` replaces the defaults with a comma-separated list of Android package names. The defaults, in order, are `com.xiaomi.mitv.milinkservice`, `com.milink.service`, `com.xiaomi.mibox.cast`, `com.hpplay.happycast`. Invalid entries are ignored; at most four valid packages are tried, advancing only on confirmed rejection. Launch and fresh discovery share 4.5 seconds, polling every 900 ms after acknowledgement. Clear never launches an app. ADB carries neither content nor power commands; playback still requires DLNA.
 
 **Camera casting.** Request `{"target":"tv","kind":"camera","cameraDeviceId":"rover"}` only when the user explicitly selects the shared TV. `deviceId` still selects the gateway; `cameraDeviceId` selects a camera or a robot by ID or unambiguous name. Omit it only for a single online source. On `CAMERA_AMBIGUOUS`, ask which candidate to use. Never retry a private or unavailable source on another screen.
 
