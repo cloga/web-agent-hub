@@ -1,4 +1,5 @@
 import { buildQuickSummaryTool } from './quick-summary.mjs';
+import { buildGitReadonlyTool } from './git-readonly.mjs';
 
 const MAX_SUMMARY_CHARS = 160;
 const MAX_QUESTION_CHARS = 4000;
@@ -114,7 +115,10 @@ export function resolveBackgroundResearchAsk(bridge, { runId, payload, attempt, 
   return {
     active: true,
     maxBudgetMs: 180_000,
-    buildExtraTools: (signal, askSessionId) => [buildQuickSummaryTool(bridge, { sessionId: payload.superMasterSessionId || askSessionId, signal })],
+    buildExtraTools: (signal, askSessionId, workspaceDir) => [
+      buildQuickSummaryTool(bridge, { sessionId: payload.superMasterSessionId || askSessionId, signal }),
+      ...(workspaceDir?.trim() ? [buildGitReadonlyTool({ workspaceDir })] : []),
+    ],
     runnerOpts: { isBackgroundResearch: true, disableSkills: false, disableMcp: false, allowReadonlyDiagnostics: true, ...(requiredMcp ? { requiredMcp } : {}) },
   };
 }

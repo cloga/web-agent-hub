@@ -3,6 +3,7 @@ const MAX_PROMPT_CHARS = 8000;
 const APPROVAL_PREVIEW_CHARS = 360;
 import { buildDeviceSensoryTools } from './device-tools.mjs';
 import { buildQuickSummaryTool } from './quick-summary.mjs';
+import { buildGitReadonlyTool } from './git-readonly.mjs';
 import { observeDirectSchemas } from '../contextFootprint.mjs';
 import { buildBackgroundResearchTool, VOICE_BACKGROUND_MESSAGE } from './voice-background-research.mjs';
 import { buildHumanDecisionTools } from './decision-tools.mjs';
@@ -496,6 +497,9 @@ export function buildOrdinaryDirectChatTools(bridge, {
 } = {}) {
   const tools = [];
   if (!isRelayOnly) {
+    if (executionMode !== 'no_tools' && workspaceDir?.trim() && (!bridge.workspaceMode || bridge.workspaceMode === 'local')) {
+      tools.push(buildGitReadonlyTool({ workspaceDir, onTool }));
+    }
     const submittedTurnIds = new Map();
     tools.push(buildHandoffToChiefTool(bridge, { sessionId, turnId, participantId, member, executionMode, isVoiceTurn, submittedTurnIds, signal, onTool }));
     tools.push(buildReadChiefHandoffResultTool(bridge, { sessionId, isVoiceTurn, submittedTurnIds, signal, onTool }));

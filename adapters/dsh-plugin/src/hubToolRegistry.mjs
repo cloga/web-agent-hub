@@ -1,5 +1,6 @@
 import { prepareToolImageOutput, renderToolImageOutput, supportsToolImages } from './toolImageOutput.mjs';
 import { isHubImageTool } from '../../shared/tool-image-files.mjs';
+import { isTurnReadonlyDiagnostic } from '../../shared/policy.mjs';
 
 export const SHARED_HUB_TOOLS_BY_SERVICE_KEY = Symbol.for('web-agent-hub.dsh.registeredHubToolsByService');
 const CORDIS_ORIGINAL_KEY = Symbol.for('cordis.original');
@@ -155,8 +156,8 @@ export function createHubToolRegistry({
             if (spec.turnBound && !active?.ownsTool?.(spec)) {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound DSH prompt is not active.' });
             }
-            const slice = toolName === 'read_tool_output_slice' && active?.ownsRegisteredHubTool?.(toolName);
-            if (isReadonlyDiagnosticTool(toolName) && (!active || (!slice && active.allowReadonlyDiagnostics !== true) || active.executionMode === 'no_tools')) {
+            if (isReadonlyDiagnosticTool(toolName) && (!active?.ownsRegisteredHubTool?.(toolName)
+              || (!isTurnReadonlyDiagnostic(toolName) && active.allowReadonlyDiagnostics !== true) || active.executionMode === 'no_tools')) {
               return JSON.stringify({ ok: false, code: 'READONLY_POLICY_DENIED', error: 'Read-only policy denied this tool. Continue using read-only tools.' });
             }
             if (active && isRestrictedToolMode(active)

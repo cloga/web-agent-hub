@@ -1423,7 +1423,10 @@ export const superMasterMethods = {
       if (!report.ok) this.logger.warn('[web-agent-hub] Super Master answer receipt telemetry not confirmed.');
     };
     const hasWorkspaceRequest = Boolean(requestedWorkspaceId || requestedWorkspacePath || requestedProjectRepo);
+    const memberWorkspace = () => resolveMemberWorkspace(member?.workspaceKey || member?.memberId || 'owner',
+      this.workspacesMap, this.workspacesBaseRoot);
     let workspaceDir = '';
+    let fallbackWorkspace = false;
     let resolvedWorkspaceId = '';
     if (hasWorkspaceRequest) {
       try {
@@ -1438,11 +1441,7 @@ export const superMasterMethods = {
         }
         const allowedPaths = [];
         try {
-          allowedPaths.push(resolveMemberWorkspace(
-            (member && (member.workspaceKey || member.memberId)) || 'owner',
-            this.workspacesMap,
-            this.workspacesBaseRoot,
-          ));
+          allowedPaths.push(memberWorkspace());
         } catch {}
         for (const ws of registeredTree) allowedPaths.push(ws.path);
         const normPath = (p) => {
@@ -1537,14 +1536,11 @@ export const superMasterMethods = {
       }
     } else {
       try {
-        workspaceDir = resolveMemberWorkspace(
-          (member && (member.workspaceKey || member.memberId)) || 'owner',
-          this.workspacesMap,
-          this.workspacesBaseRoot,
-        );
+        workspaceDir = memberWorkspace();
         if (workspaceDir) ensureWorkspaceDir(workspaceDir);
       } catch {
         workspaceDir = this.workspacesBaseRoot || os.tmpdir();
+        fallbackWorkspace = true;
       }
     }
 
@@ -1593,7 +1589,11 @@ export const superMasterMethods = {
       if (isExpired()) return;
       const allowReadonlyDiagnostics = ((runId.startsWith('hrq_') && payload.purpose === 'direct_readonly_ask') || bgAsk.active) && payload.allowReadonlyDiagnostics === true && !attempt && payload.allowWrite !== true;
       if (allowReadonlyDiagnostics && payload.diagnostic && typeof payload.diagnostic === 'object') { replyBody = await executeDirectReadonlyDiagnostic(payload.diagnostic, { runDiagnostic: runReadonlyHostDiagnostic, workspaceDir, signal: abortController.signal, sourceName: this.displayName || this.hostId }); return; }
-      const hubTools = [...((allowReadonlyDiagnostics || bgAsk.active) ? [buildHostReadonlyDiagnosticsTool({ workspaceDir, signal: abortController.signal })] : []), ...bgAsk.buildExtraTools(abortController.signal, askSessionId), ...(toolContext.spill ? [buildToolOutputSlice(toolContext)] : [])];
+      const hubTools = [
+        ...((allowReadonlyDiagnostics || bgAsk.active) ? [buildHostReadonlyDiagnosticsTool({ workspaceDir, signal: abortController.signal })] : []),
+        ...bgAsk.buildExtraTools(abortController.signal, askSessionId, fallbackWorkspace || this.workspaceMode !== 'local' ? '' : workspaceDir),
+        ...(toolContext.spill ? [buildToolOutputSlice(toolContext)] : []),
+      ];
       const result = await this.runner.runTurn({
         sessionId: askSessionId, hubSessionId: askSessionId, turnId: askTurnId,
         prompt: annotateGitHubPrompt(annotateAzurePrompt(prompt, payload.azureContext, this.azurePromptOptions), githubContext, { ...this.githubPromptOptions, readOnly: true }),

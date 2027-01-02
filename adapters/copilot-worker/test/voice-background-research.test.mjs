@@ -105,6 +105,7 @@ test('_handleSuperMasterAsk handles vbr_ voice_background_research with full rea
   const runTurnCalls = [];
   const postedReplies = [];
   const bridge = new WebAgentHubBridge({
+    workspacesMap: { owner: process.cwd() },
     hubUrl: 'https://hub.example',
     hostId: 'h_local',
     hostToken: 'tok_local',
@@ -154,6 +155,7 @@ test('_handleSuperMasterAsk handles vbr_ voice_background_research with full rea
   assert.equal(call.reasoningEffort, 'high');
   const toolNames = (call.hubTools || []).map((spec) => spec.name);
   assert.ok(toolNames.includes('inspect_host_readonly'));
+  assert.ok(toolNames.includes('git_readonly'));
   assert.ok(toolNames.includes('get_quick_summary'));
   assert.ok(postedReplies.some((r) => String(r.url).includes('/api/super-master/runs/vbr_deep_001/reply') && r.body?.status === 'ok'));
 });
