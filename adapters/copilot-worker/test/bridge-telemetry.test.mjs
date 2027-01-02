@@ -37,6 +37,16 @@ test('normalizeTokenUsage extracts cachedInputTokens, reasoningTokens, and compu
   assert.equal(clamped.contextPct, 100);
 });
 
+test('turn beacon preserves full model identifiers and never aliases an oversized identifier', () => {
+  const model = 'Provider/Model+v1:'.padEnd(120, 'x');
+  for (const adapterType of ['dsh', 'copilot-sdk']) {
+    const payload = buildTurnTelemetryPayload({ adapterType, modelRequested: model, turnTelemetry: { effectiveModel: model } });
+    assert.equal(payload.modelRequested, model);
+    assert.equal(payload.modelObserved, model);
+    assert.equal(buildTurnTelemetryPayload({ adapterType, modelObserved: `${model}a` }).modelObserved, null);
+  }
+});
+
 test('turn beacon retains nested tool latency, sums failure kinds and distinguishes zero from missing timing', () => {
   const payload = (toolBreakdown) => buildTurnTelemetryPayload({ turnTelemetry: { toolBreakdown } });
   const result = payload([

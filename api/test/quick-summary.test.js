@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { AzureStorageStore, MemoryStore, buildWorkOrderListSummary, resetStoreForTest } = require('../src/lib/store');
 const { signSessionToken } = require('../src/lib/auth');
 const { sanitizeTurnTelemetryRecord } = require('../src/lib/turnTelemetryLedger');
 const { sanitizeDeviceDiagnostics } = require('../src/lib/deviceRelayProjection');
@@ -150,6 +150,75 @@ test('six bounded sections: authorized aggregates only, partial PR outage, no ra
   assert.equal((await request({ preset: 'device_health' }, 'm1')).jsonBody.sections.device_health.devices
     .find(d => d.deviceId === 'd1').voiceprints.profileCount, 1);
 });
+
+function azureFixture(orders = []) {
+  const turns = [];
+  const rows = orders.map(order => ({
+    payloadJson: JSON.stringify(order), listSummaryJson: JSON.stringify(buildWorkOrderListSummary(order)),
+  }));
+  return Object.assign(Object.create(AzureStorageStore.prototype), {
+    async _ensureInit() {},
+    sessionsTable: {
+      async upsertEntity(row) { turns.push(row); },
+      async *listEntities({ queryOptions }) { yield* queryOptions.filter.includes('wo_s1') ? rows : turns; },
+    },
+  });
+}
+
+for (const source of ['memory', 'azure']) {
+  test(`${source}: model identities survive ingestion, switches and failure clusters without prefix collisions`, async t => {
+    const { store, request } = fixture(t);
+    if (source === 'azure') {
+      const azure = azureFixture();
+      store.appendTelemetryTurn = azure.appendTelemetryTurn.bind(azure);
+      store.listTelemetryTurns = azure.listTelemetryTurns.bind(azure);
+    }
+    const from = 'provider-a/small-v1';
+    const to = 'Provider-B/Model+V2:'.padEnd(120, 'x');
+    const other = `${to.slice(0, -1)}y`;
+    for (const [i, modelObserved] of [to, other, '', 'unsafe label', `${to}z`, 'scheme://invalid'].entries()) {
+      await store.appendTelemetryTurn({ sessionId: 's1', hostId: 'h1', traceId: `tr-${i}`, modelObserved,
+        modelRequested: i === 2 ? from : '', finishReason: i === 0 ? 'failed' : 'completed',
+        escalationMeta: i === 0 ? { mode: 'automatic', triggered: true, fromModel: from, toModel: to } : null });
+    }
+    const { sections } = (await request({ sections: 'session_stats,model_routing' })).jsonBody;
+    assert.deepEqual(sections.session_stats.models, { [to]: 1, [other]: 1, [from]: 1, unknown: 3 });
+    assert.deepEqual(sections.model_routing.escalation.switches, [{ from, to, count: 1 }]);
+    assert.equal(sections.model_routing.failureClusters[0].model, to);
+  });
+
+  test(`${source}: lifecycle overrides stale status before counts and ranking; internal orders are absent`, async t => {
+    const { store, request } = fixture(t);
+    t.mock.method(globalThis, 'fetch', async () => Response.json([]));
+    const at = stamp();
+    const closed = [
+      { archivedAt: at }, { supersededAt: at }, { supersededBy: 'next' }, { supersededByWorkOrderId: 'next' },
+      { autoArchivedReason: 'superseded' }, { verificationStatus: 'superseded' }, { humanResolvedAt: at },
+      { stoppedAt: at }, { cancelledAt: at }, { revokedAt: at }, { verificationStatus: 'stopped' },
+      { closed: true }, { closedAt: at }, { verificationStatus: 'verified' },
+    ];
+    const orders = ['blocked', 'queued_blocked', 'escalated', 'queued', 'waiting', 'pending'].flatMap(status =>
+      closed.map((patch, i) => ({ workOrderId: `${status}-${i}`, status, updatedAt: at, ...patch })));
+    const retired = orders.length;
+    orders.push(
+      { workOrderId: 'sm_verify_1', status: 'running' },
+      { workOrderId: 'legacy_sm_verify_2', status: 'blocked' },
+      { workOrderId: 'recovered', status: 'queued', recoveredFromSession: true },
+      { workOrderId: 'current', status: 'blocked' },
+      { workOrderId: 'queue', status: 'queued' },
+      { workOrderId: 'retry', status: 'retrying', supersededBy: 'old-link' },
+    );
+    const backend = source === 'azure' ? azureFixture(orders) : store;
+    if (source === 'memory') store.workOrders.set('s1', new Map(orders.map(o => [o.workOrderId, o])));
+    store.listWorkOrders = Object.getPrototypeOf(backend).listWorkOrders.bind(backend);
+    for (const member of ['m1', 'm2']) {
+      const { workOrders } = (await request({ preset: 'work_orders_prs' }, member)).jsonBody.sections.work_orders_prs;
+      assert.deepEqual(workOrders.counts, { active: 1, blocked: 1, pending: 1, closed: retired });
+      assert.equal(workOrders.total, retired + 3);
+      assert.deepEqual(workOrders.top.map(item => item.id), ['current', 'queue', 'retry']);
+    }
+  });
+}
 
 test('LRU, expiry, role isolation and races with committed mutations', async () => {
   const { summaryCache } = require('../src/lib/quickSummaryCache');
