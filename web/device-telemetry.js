@@ -19,6 +19,12 @@
     return PRESET_LABELS[raw] || (String(value || '').trim() || '自定义');
   }
 
+  function formatReasoningEffort(turn) {
+    const effort = turn.effectiveEffort || turn.configuredEffort || turn.reasoningEffort;
+    if (effort === 'auto') return '思考 模型默认';
+    return effort ? `思考 ${effort}` : '';
+  }
+
   function formatEngineLabel(value) {
     const raw = String(value || '').trim().toLowerCase();
     if (!raw || raw === 'auto') return '自动';
@@ -653,7 +659,7 @@
       const metaBadges = [
         lt.speedPreset ? `预设 ${formatPresetLabel(lt.speedPreset)}` : '',
         lt.executionMode ? `模式 ${lt.executionMode}` : '',
-        lt.reasoningEffort ? `思考 ${lt.reasoningEffort}` : '',
+        formatReasoningEffort(lt),
         lt.model || '',
         lt.streamed === true ? '流式播报' : (lt.streamed === false ? '整句回退' : ''),
         playback.label(lt.pauseDiagnosis),
@@ -748,6 +754,7 @@
         const presetTag = r.speedPreset ? `[${formatPresetLabel(r.speedPreset)}] ` : '';
         const left = `${formatShortTime(r.ts)} · ${presetTag}${formatEngineLabel(r.asrProvider)} → ${r.model || 'default'} → ${formatEngineLabel(r.ttsProvider)}`;
         list.appendChild(makeRow(left, [
+          formatReasoningEffort(r),
           ...playback.recentMetrics(r, formatMs),
           `ASR ${formatMs(r.sttMs)}`,
           r.agentTotalMs !== null && r.agentTotalMs !== undefined ? `Agent ${formatMs(r.agentTotalMs)}` : '',

@@ -41,7 +41,7 @@ import {
   normalizeContextTier, isReasoningEffortUnsupportedError,
   planWarmContextTierTransition, switchWarmModelWithFallbacks, openSdkSessionWithOptionFallbacks,
 } from './contextTier.mjs';
-import { runSdkSendWithEffortFallback } from './reasoningFallback.mjs';
+import { applySessionReasoningEffortDowngrade, normalizeReasoningEffortForModel, runSdkSendWithEffortFallback } from './reasoningFallback.mjs';
 import { stripVTControlCharacters } from 'node:util';
 import { expandHomeDir, resolveSkillDirectories, scanSkillBudget } from '../../shared/skillBudget.mjs';
 import { DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS, createFleetLifecycleTracker, createTaskCompleteSettleGuard, hasActiveSdkBackgroundTasks, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
@@ -2033,7 +2033,8 @@ export function createCopilotRunner({
       ? 'autopilot' : policyExecMode;
     const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
     const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
-    const reasoningEffort = normalizeReasoningEffort(ctx.reasoningEffort) || (isAsk ? 'low' : '');
+    const requestedEffort = normalizeReasoningEffort(ctx.reasoningEffort) || (isAsk ? 'low' : '');
+    const { effort: reasoningEffort } = normalizeReasoningEffortForModel(safeModel, requestedEffort);
     const contextTier = normalizeContextTier(ctx.contextTier);
     const isNoTools = execMode === 'no_tools';
     const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || (ctx.isSuperMasterAsk === true && !isBgResearch))
@@ -2161,7 +2162,7 @@ export function createCopilotRunner({
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
     const effectiveStartTimeoutMs = safeStartupTimeoutMs || lifecycleTimeoutMs;
     const telemetry = createTurnTelemetryTracker(Date.now(), {
-      requestedEffort: reasoningEffort,
+      requestedEffort,
       requestedContextTier: contextTier,
       requestedAgentMode: desiredNativeMode,
     });
@@ -2171,6 +2172,11 @@ export function createCopilotRunner({
     let effectiveSdkSid = existingSid || '';
     let usedEffortFallback = false, usedContextTierFallback = false, sessionModeDirty = false;
     let effectiveReasoningEffort = reasoningEffort;
+    const onEffortFallback = (next) => {
+      usedEffortFallback = true;
+      effectiveReasoningEffort = next;
+      telemetry.recordEffortFallback();
+    };
     let nativeContextVerified = false;
     let healthy = false;
     let reconnect = false;
@@ -2564,7 +2570,7 @@ export function createCopilotRunner({
                   isAuthError: isCopilotAuthError,
                   isClientDisconnect: (msg) => Boolean(turnLease?.clientReused && SDK_DISCONNECT_RE.test(msg)),
                   logger,
-                  onEffortFallback: () => { usedEffortFallback = true; telemetry.recordEffortFallback(); },
+                  onEffortFallback,
                   onContextTierFallback: () => { usedContextTierFallback = true; telemetry.recordContextTierFallback(); },
                 });
               }
@@ -2586,9 +2592,12 @@ export function createCopilotRunner({
                   const effortMsg = effortErr?.message || String(effortErr || '');
                   if (isCopilotAuthError(effortMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(effortMsg))) throw effortErr;
                   if (isReasoningEffortUnsupportedError(effortErr, isCopilotAuthError)) {
-                    usedEffortFallback = true;
-                    telemetry.recordEffortFallback();
-                    logger.warn(`[copilot-worker] Warm session effort switch (${reasoningEffort}) rejected; continuing with current effort:`, effortMsg);
+                    const retried = reasoningEffort === 'none' && await applySessionReasoningEffortDowngrade({
+                      session: ws.session, model: safeModel, currentEffort: reasoningEffort, signal: ctx.signal,
+                      lifecycleTimeoutMs, withBoundedTimeout, isAuthError: isCopilotAuthError, logger,
+                    });
+                    onEffortFallback(retried?.ok ? retried.nextEffort : ws.effectiveReasoningEffort || '');
+                    if (!retried?.ok) logger.warn(`[copilot-worker] Warm session effort switch (${reasoningEffort}) rejected; continuing with current effort:`, effortMsg);
                     canKeepInPlace = true;
                   } else {
                     throw effortErr;
@@ -2657,7 +2666,7 @@ export function createCopilotRunner({
             execution: { autopilot: { continuationEnabled: safeAutopilotMaxContinues > 0, maxContinues: safeAutopilotMaxContinues } },
           } : {}),
           ...(safeModel ? { model: safeModel } : {}),
-          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
           ...(contextTier ? { contextTier } : (resetContextTierToDefault ? { contextTier: 'default' } : {})),
           ...(scoped ? {
             configDirectory,
@@ -2723,7 +2732,7 @@ export function createCopilotRunner({
           isStreamingUnsupported: isStreamingUnsupportedError,
           isAutopilotExecutionUnsupported: isAutopilotExecutionUnsupportedError,
           requestedContextTier: contextTier, logger,
-          onEffortFallback: () => { usedEffortFallback = true; telemetry.recordEffortFallback(); },
+          onEffortFallback,
           onContextTierFallback: () => { usedContextTierFallback = true; telemetry.recordContextTierFallback(); },
         });
         const createSdkSessionWithReasoningFallback = (opts) => openSessionWithOptionFallbacks(
@@ -2754,7 +2763,8 @@ export function createCopilotRunner({
             if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
             isResumedSession = false;
             const fallbackCreateOpts = { ...sessionOpts };
-            if (usedEffortFallback) delete fallbackCreateOpts.reasoningEffort;
+            if (effectiveReasoningEffort) fallbackCreateOpts.reasoningEffort = effectiveReasoningEffort;
+            else delete fallbackCreateOpts.reasoningEffort;
             if (usedContextTierFallback) delete fallbackCreateOpts.contextTier;
             session = await createSdkSessionWithReasoningFallback(fallbackCreateOpts);
           }
@@ -3222,9 +3232,7 @@ export function createCopilotRunner({
             signal: ctx.signal, isAborted: () => aborted, hasActivity: () => state.fullText.length > 0 || state.sawToolRound === true || Boolean(state.activeSubagents?.size), lifecycle: fleetLifecycle, onTool: ctx.onTool, logger,
           }),
           guardPromise, settlePromise: taskCompleteSettle.promise, session, model: safeModel,
-          initialEffort: usedEffortFallback
-            ? (effectiveReasoningEffort === reasoningEffort ? '' : effectiveReasoningEffort)
-            : reasoningEffort, state, telemetry,
+          initialEffort: effectiveReasoningEffort, state, telemetry,
           signal: ctx.signal, isAborted: () => aborted, lifecycleTimeoutMs, withBoundedTimeout,
           isAuthError: isCopilotAuthError, logger,
         });

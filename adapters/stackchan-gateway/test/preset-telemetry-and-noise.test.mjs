@@ -18,6 +18,27 @@ import {
 import { encodeWsFrame } from '../src/wsServer.mjs';
 import { parseBenchArgs, runBenchmark } from '../scripts/bench-speed-presets.mjs';
 
+test('fast and balanced map none before dispatch and E2E prefers reply evidence over the preset', () => {
+  for (const speedPreset of ['fast', 'balanced']) {
+    const computeBinding = { model: 'github-copilot/gemini-4-neon', speedPreset, reasoningEffort: 'none' };
+    const opts = resolveTurnExecutionOptions({ computeBinding });
+    assert.equal(opts.reasoningEffort, 'low');
+    assert.equal(opts.adaptiveEscalation.baseEffort, 'low');
+    assert.equal(resolveTurnExecutionOptions({ computeBinding: { ...computeBinding, model: 'deepseek-flash' } }).reasoningEffort, 'none');
+    for (const [message, expected] of [
+      [{ reasoningMeta: { configuredEffort: 'medium', requestedEffort: 'none' } }, 'medium'],
+      [{ turnTelemetry: { effectiveEffort: 'high', configuredEffort: 'low' } }, 'high'],
+      [{ reasoningMeta: { effortFallback: true, requestedEffort: 'none' } }, 'auto'],
+      [{ reasoningMeta: { responseEvidence: { source: 'primary-assistant-response', effort: 'high' }, effectiveEffort: 'low' } }, 'high'],
+      [{}, 'low'],
+    ]) {
+      const { lastTurn, record } = recordGatewayE2eTurn(null, { computeBinding, reasoningEffort: 'none', reply: { message } });
+      assert.equal(lastTurn.reasoningEffort, expected);
+      assert.equal(record.reasoningEffort, expected);
+    }
+  }
+});
+
 test('voice previews respect brief/locked/ambient turns and mark max without changing the baseline', () => {
   const binding = { speedPreset: 'fast', model: 'gemini-4-carbon', reasoningEffort: 'none' };
   const preview = (transcript, opts) => resolveTurnExecutionOptions({ computeBinding: binding, transcript, ...opts });
@@ -26,7 +47,7 @@ test('voice previews respect brief/locked/ambient turns and mark max without cha
   assert.equal(max.reasoningEffort, 'max');
   assert.equal(max.model, 'custom/max');
   assert.equal(max.adaptiveEscalation.baseModel, binding.model);
-  assert.equal(max.adaptiveEscalation.baseEffort, 'none');
+  assert.equal(max.adaptiveEscalation.baseEffort, 'low');
   assert.equal(preview('简单说，认真想想').deepEscalated, false);
   assert.equal(preview('max reasoning', { unsafeAudio: true }).deepEscalated, false);
   assert.equal(preview('max reasoning', { env: { STACKCHAN_ADAPTIVE_MODEL_ESCALATION: 'off' } }).deepEscalated, false);
@@ -46,7 +67,7 @@ test('Hub receives ASR separately from preview; only redacted confirmed routing 
   assert.equal(wire.rawUserUtterance, transcript);
   assert.equal(wire.voiceprintAttestation.multiSpeaker, false);
   assert.equal(wire.model, 'gemini-4-carbon');
-  assert.equal(wire.reasoningEffort, 'none');
+  assert.equal(wire.reasoningEffort, 'low');
   assert.equal(wire.adaptiveEscalation.baseModel, 'gemini-4-carbon');
   for (const mode of ['auto', 'off']) {
     const deep = resolveTurnExecutionOptions({ computeBinding: { model: 'fast', deepModel: 'custom/deep',

@@ -10,6 +10,8 @@ Layer 1 handles explicit requests such as `小车停下`, `小车前进十厘米
 
 ## Voice tool latency
 
+`fast` and `balanced` request `none` where supported (e.g. DeepSeek Flash) and the model minimum otherwise (e.g. `low` on Gemini 4 Neon). This mapping does not count as a retry or pin the turn. E2E telemetry prefers response evidence, then the applied configuration, over the preset. `auto` after a rejected setting means the adapter removed the override, not that thinking was disabled.
+
 `STACKCHAN_VOICE_BG_HANDOFF_MS` defaults to 25000 ms from dispatch (5000–600000 ms). At that threshold, two tool calls or one still running qualify for background follow-up. A turn with no spoken reply started also qualifies after 45 seconds or 20 seconds past the threshold, whichever is later, even without tools. Setting `0` or `false`, requesting synchronous waiting, or starting reply playback prevents both early handoffs. A discarded draft does not count as speech. The gateway gives a short notice without stopping the Hub turn.
 
 The gateway announces a brief result once when idle and out of passive/quiet mode. Preempted, deduplicated or disconnected attempts remain eligible until the ten-minute deadline; the Stage subtitle follows confirmed delivery. The full reply remains in web chat. Local E2E records mark `backgrounded` and `handoffReason` (`heavy_tools` for tool activity or `timeout` for silence and lease expiry). If a foreground turn fails with a runtime disposal, restart or reload message, the gateway asks the user to repeat the request instead of tracking a failed turn.

@@ -17,6 +17,7 @@ const {
 const { coordinatorContextSwitchReason } = require('./coordinatorContext');
 const { sanitizeTurnOptions } = require('./cloudAgentSanitizers');
 const { routeAdmittedTurn } = require('./adaptiveModelEscalation');
+const { resolveHostDefaultModel } = require('./modelPolicy');
 const { admissionPolicy, queuedEscalation } = require('./turnEscalationPolicy');
 const { resolveInteractiveTurnPolicy } = require('./interactiveTurnPolicy');
 const { canUsePhoneTools } = require('./devicePhoneAccess');
@@ -169,6 +170,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
     if (isDirectChatTurn) {
       const directResolved = resolveDirectChatReasoning({
         session,
+        model: model.effectiveModel || resolveHostDefaultModel(host),
         hostAdapterType: turnHostAdapter,
         bodyReasoningEffort: body.reasoningEffort,
       });

@@ -3,6 +3,7 @@
 // Never includes prompt text, assistant replies, or tool arguments/outputs.
 import { safeToolIdentifier } from '../tool-telemetry.mjs';
 import { contextFootprint } from '../contextFootprint.mjs';
+import { reportedReasoningEffort } from '../reasoningFallback.mjs';
 
 const MAX_TOKEN_COUNT = 1e9;
 const DEFAULT_BEACON_TIMEOUT_MS = 5000;
@@ -289,7 +290,8 @@ export function buildTurnTelemetryPayload(ctx = {}) {
     storageMode,
     modelRequested: telemetryModelId(ctx.modelRequested || tel.requestedModel),
     modelObserved: telemetryModelId(ctx.modelObserved || tel.effectiveModel),
-    reasoningEffort: safeStr(ctx.reasoningEffort || tel.effectiveEffort || tel.configuredEffort || tel.requestedEffort, 32),
+    reasoningEffort: safeStr(reportedReasoningEffort(tel) || tel.requestedEffort || ctx.reasoningEffort, 32),
+    ...(tel.effortFallback === true ? { effortFallback: true } : {}),
     agentMode: safeStr(ctx.agentMode || tel.effectiveAgentMode || tel.requestedAgentMode, 40),
     finishReason,
     errorKind: safeToken(ctx.errorKind, 64),

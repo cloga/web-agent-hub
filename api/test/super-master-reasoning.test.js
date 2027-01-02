@@ -379,7 +379,7 @@ test('reply provenance requires primary response evidence and keeps routing and 
       expected: { selectedMode: 'auto', requestedEffort: 'auto', durationMs: 1200 } },
     { input: { routing: { selectedMode: 'adaptive', classifiedTier: 'high', requestedEffort: 'high' },
       turnTelemetry: { configuredEffort: 'high', effortReported: true } },
-      expected: { selectedMode: 'adaptive', classifiedTier: 'high', requestedEffort: 'high', configuredEffort: 'high' } },
+      expected: { selectedMode: 'adaptive', classifiedTier: 'high', requestedEffort: 'high', configuredEffort: 'high', effectiveEffort: 'high' } },
     { input: { routing: { requestedEffort: 'high' },
       turnTelemetry: { responseEvidence: { source: 'primary-assistant-response', effort: 'medium', model: 'gpt-test', extra: 'ignore' } } },
       expected: { requestedEffort: 'high', responseEvidence: { source: 'primary-assistant-response', model: 'gpt-test', effort: 'medium' } } },

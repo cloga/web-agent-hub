@@ -73,7 +73,44 @@ test('shared reasoningFallback detects third-party unsupported reasoningEffort e
   assert.equal(nextFallbackReasoningEffort('high'), '');
   assert.equal(nextFallbackReasoningEffort('medium'), '');
   assert.equal(nextFallbackReasoningEffort('low'), '');
-  assert.equal(nextFallbackReasoningEffort('none'), '');
+  assert.equal(nextFallbackReasoningEffort('none'), 'low');
+});
+
+test('DSH open and select configure the minimum once; unknown models retry none then low then default', async () => {
+  const { selectDshModelWithEffortFallback, openDshAgentWithEffortFallback } = await import('../src/dshReasoningFallback.mjs');
+  for (const model of ['gemini-4-neon', 'unknown-model']) {
+    const selection = Object.freeze({ provider: 'github-copilot', model, reasoningEffort: 'none' });
+    const calls = [];
+    const select = ({ reasoningEffort }) => {
+      calls.push(reasoningEffort);
+      if (model === 'unknown-model' && reasoningEffort) throw new Error('Unsupported reasoning effort');
+    };
+    const mapped = model === 'gemini-4-neon';
+    const expected = { effectiveReasoningEffort: mapped ? 'low' : '', effortFallback: !mapped };
+    const attempts = mapped ? ['low'] : ['none', 'low', undefined];
+    assert.deepEqual(selectDshModelWithEffortFallback({ agent: { model: { select } }, selection }), expected);
+    assert.deepEqual(calls, attempts);
+    calls.length = 0;
+    assert.deepEqual(await openDshAgentWithEffortFallback({
+      effectiveSelection: selection, commonOptions: { agentOptions: selection },
+      runOpen: ({ agentOptions }) => select(agentOptions),
+    }), { ...expected, handle: undefined });
+    assert.deepEqual(calls, attempts);
+  }
+});
+
+test('DSH retries an unsupported none at low before clearing, only while output is untouched', async () => {
+  const { runDshTurnWithEffortFallback } = await import('../src/dshReasoningFallback.mjs');
+  const calls = [];
+  let selection = { provider: 'test', model: 'custom', reasoningEffort: 'none' };
+  const agent = { model: { current: () => selection, select: next => { selection = next; } } };
+  const outcome = await runDshTurnWithEffortFallback({ agent, initialEffort: 'none', runOnce: async () => {
+    calls.push(selection.reasoningEffort);
+    if (selection.reasoningEffort) throw new Error('Unsupported reasoning effort');
+    return 'ok';
+  } });
+  assert.deepEqual(calls, ['none', 'low', undefined]);
+  assert.deepEqual(outcome, { result: 'ok', effectiveReasoningEffort: '', effortFallback: true });
 });
 
 test('DSH runner auto-clears reasoningEffort when model.select rejects unsupported reasoningEffort', async () => {

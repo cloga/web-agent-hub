@@ -53,7 +53,9 @@ export function buildGatewayBundle(repoRoot = DEFAULT_REPO_ROOT) {
   const files = {};
 
   for (const relPath of sortedFiles) {
-    const absPath = path.join(gatewayDir, relPath);
+    const absPath = relPath === 'src/reasoningFallback.mjs'
+      ? path.resolve(gatewayDir, '../shared/reasoningFallback.mjs')
+      : path.join(gatewayDir, relPath);
     const content = fs.readFileSync(absPath, 'utf8').replace(/\r\n/g, '\n');
     files[relPath] = content;
   }

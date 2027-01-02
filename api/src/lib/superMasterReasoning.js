@@ -7,6 +7,38 @@ const SUPER_MASTER_REASONING_EFFORTS = Object.freeze(['adaptive', 'auto', 'low',
 const DEFAULT_SUPER_MASTER_REASONING_EFFORT = 'high';
 const CONCRETE_REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 
+// API deployment does not include adapters/shared/reasoningFallback.mjs; parity tested together.
+const MODEL_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const effortKey = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
+
+function supportedLevels(supportedEfforts) {
+  if (!Array.isArray(supportedEfforts)) return [];
+  const levels = supportedEfforts.map(effortKey);
+  return MODEL_EFFORTS.filter(level => levels.includes(level));
+}
+
+function modelMinReasoningEffort(modelId, { supportedEfforts } = {}) {
+  const [minimum] = supportedLevels(supportedEfforts);
+  if (minimum) return minimum;
+  const name = effortKey(modelId).split('/').pop();
+  return /^(?:gemini-(?:4-(?:neon|carbon)|3|2\.5-pro)|claude-(?:opus|sonnet)-4|gpt-[56]|o[134])\b/.test(name)
+    ? 'low' : 'none';
+}
+
+function normalizeReasoningEffortForModel(modelId, requestedEffort, options = {}) {
+  const requested = effortKey(requestedEffort);
+  const levels = supportedLevels(options.supportedEfforts);
+  const minEffort = levels[0] || modelMinReasoningEffort(modelId);
+  const rank = MODEL_EFFORTS.indexOf(requested);
+  if (rank < 0) return { effort: '', mapped: false, minEffort };
+  let effort = requested;
+  if (requested === 'none') effort = minEffort;
+  else if (levels.length && !levels.includes(requested)) {
+    effort = levels.findLast(level => MODEL_EFFORTS.indexOf(level) <= rank) || minEffort;
+  }
+  return { effort, mapped: effort !== requested, minEffort };
+}
+
 const EFFORT_RANK = Object.freeze({
   low: 1,
   medium: 2,
@@ -293,8 +325,17 @@ function sanitizeReplyModel(value) {
   return /^[\w./:@+-]{1,80}$/.test(model) && model.toLowerCase() !== 'auto' ? model : '';
 }
 
-const normalizeTelemetryEffort = (value) => (String(value || '').trim().toLowerCase() === 'none' ? 'none' : normalizeConcreteEffort(value));
-const normalizeTelemetryRequestedEffort = (value) => (String(value || '').trim().toLowerCase() === 'none' ? 'none' : normalizeSuperMasterEffort(value));
+const normalizeTelemetryEffort = value => MODEL_EFFORTS.includes(effortKey(value)) ? effortKey(value) : '';
+const normalizeTelemetryRequestedEffort = value => normalizeTelemetryEffort(value) || normalizeSuperMasterEffort(value);
+
+// Routing telemetry includes applied settings; only responseEvidence proves a response tier.
+function resolveTelemetryReasoningEffort(tel, meta = {}, fallback = '') {
+  const reported = [sanitizeResponseEvidence(tel.responseEvidence)?.effort, sanitizeResponseEvidence(meta.responseEvidence)?.effort,
+    tel.effectiveEffort, meta.effectiveEffort, tel.configuredEffort, meta.configuredEffort, tel.reasoningEffort];
+  if (tel.effortFallback === true || meta.effortFallback === true) reported.push('auto');
+  reported.push(tel.requestedEffort, meta.requestedEffort, fallback);
+  return reported.map(effortKey).find(value => value === 'auto' || MODEL_EFFORTS.includes(value)) || '';
+}
 
 function sanitizeResponseEvidence(raw) {
   if (raw?.source !== 'primary-assistant-response') return null;
@@ -427,6 +468,8 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
 
   if (safeTelemetry) {
     if (safeTelemetry.requestedEffort && !meta.requestedEffort) meta.requestedEffort = safeTelemetry.requestedEffort;
+    if (safeTelemetry.configuredEffort) meta.effectiveEffort = safeTelemetry.configuredEffort;
+    else if (safeTelemetry.effortFallback === true) meta.effectiveEffort = 'auto';
     if (safeTelemetry.effortFallback === true) meta.effortFallback = true;
     if (safeTelemetry.requestedAgentMode) meta.requestedAgentMode = safeTelemetry.requestedAgentMode;
     if (safeTelemetry.effectiveAgentMode) meta.effectiveAgentMode = safeTelemetry.effectiveAgentMode;
@@ -658,6 +701,9 @@ function compactReasoningTelemetryForDreaming(summary) {
 }
 
 module.exports = {
+  modelMinReasoningEffort,
+  normalizeReasoningEffortForModel,
+  resolveTelemetryReasoningEffort,
   SUPER_MASTER_REASONING_EFFORTS,
   DEFAULT_SUPER_MASTER_REASONING_EFFORT,
   CONCRETE_REASONING_EFFORTS,
