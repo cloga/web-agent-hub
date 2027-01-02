@@ -104,6 +104,44 @@ test('cookie and owning host only; target ACL before cache; member, role and nor
   }
 });
 
+test('device_health distinguishes fresh gateway, hardware telemetry and stale battery observations', async t => {
+  const { store, request } = fixture(t);
+  const registry = await store.getDeviceRegistry();
+  const [row] = Object.values(registry.value.devices);
+  const telemetryUpdatedAt = stamp(60_000);
+  const batteryUpdatedAt = stamp(1_800_000);
+  row.diagnostics = { hardwareHealth: {
+    updatedAt: stamp(), telemetryUpdatedAt, batteryUpdatedAt, batteryAgeMs: 0, batteryStale: false,
+    battery: { level: 8, charging: false, voltageMv: 3560 }, uptimeS: 420,
+  } };
+  store.getDeviceRegistry = async () => registry;
+  const [device] = (await request({ sections: 'device_health' })).jsonBody.sections.device_health.devices;
+  assert.equal(device.observedAt, row.lastSeenAt);
+  assert.equal(device.hardwareObservedAt, telemetryUpdatedAt);
+  assert.equal(device.hardwareAgeMs - device.ageMs, Date.parse(row.lastSeenAt) - Date.parse(telemetryUpdatedAt));
+  assert.equal(device.hardwareStale, false);
+  assert.equal(device.batteryUpdatedAt, batteryUpdatedAt);
+  assert.equal(device.batteryAgeMs - device.hardwareAgeMs, 1_740_000);
+  assert.equal(device.batteryStale, true);
+  assert.deepEqual([device.batteryLevel, device.charging, device.batteryVoltageMv, device.uptimeS], [8, false, 3560, 420]);
+});
+
+test('device_health ages legacy hardware at read time, never from gateway lastSeenAt', () => {
+  const { deviceSection } = require('../src/lib/quickSummaryLive');
+  const now = Date.now();
+  const read = hardwareHealth => deviceSection('device_health', [
+    { lastSeenAt: new Date(now).toISOString(), diagnostics: { hardwareHealth } },
+  ], { member: {}, query: {}, now }).devices[0];
+  const legacy = read({ updatedAt: new Date(now - 300_001).toISOString(), batteryLevel: 0 });
+  assert.equal(legacy.hardwareStale, true);
+  assert.equal(legacy.batteryAgeMs, 300_001);
+  assert.equal(legacy.batteryStale, true);
+  const empty = read(null);
+  assert.equal(empty.hardwareObservedAt, null);
+  assert.equal(empty.batteryAgeMs, null);
+  assert.equal(empty.batteryStale, false);
+});
+
 test('six bounded sections: authorized aggregates only, partial PR outage, no raw labels or history reads', async t => {
   const { store, request } = fixture(t);
   for (let i = 1; i <= 23; i++) {

@@ -10,6 +10,7 @@ import { EventEmitter } from 'node:events';
 import {
   normalizeResetReason,
   classifyHardwareHealthDiagnosis,
+  createDeviceHealthSampler,
   createDeviceHealthStore,
   extractMcpDeviceStatus,
   extractOtaSystemInfo,
@@ -109,6 +110,7 @@ function connectWsClient({ port, path: reqPath = '/ws?deviceId=dc:b4:d9:77:28:7c
 
 test('build-release.mjs includes src/deviceHealth.mjs in GATEWAY_BUNDLE_FILES', () => {
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/deviceHealth.mjs'));
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/deviceHealthSampler.mjs'));
 });
 
 test('normalizeResetReason maps ESP-IDF names and numeric codes including brownout, pwr_glitch, and watchdogs', () => {
@@ -190,6 +192,140 @@ test('classifyHardwareHealthDiagnosis distinguishes power_brownout, firmware_cra
   });
   assert.equal(healthy.code, 'healthy');
   assert.equal(healthy.status, 'ok');
+});
+
+test('continuous listening polls every minute while idle but skips PTT, speech and busy states', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const device = { id: Symbol(), mcpSupported: true, conn: { readyState: 'open' }, listening: true, mode: 'auto' };
+  const deviceHealth = createDeviceHealthStore();
+  let calls = 0;
+  const sampler = createDeviceHealthSampler({
+    devices: new Map([[device.id, device]]), deviceHealth,
+    getDeviceStatus: async () => ({ ok: true, status: { battery: { level: ++calls } } }),
+  });
+  t.after(() => sampler.stop());
+  sampler.start();
+  t.mock.timers.tick(60_000);
+  await Promise.resolve();
+  assert.equal(deviceHealth.getSnapshot().batteryLevel, 1);
+  Object.assign(device, { mode: 'realtime', asrSession: {}, asrDeferred: true, vad: { hasSpeech: () => false } });
+  assert.equal(await sampler.sampleDevice(device), true);
+  for (const busy of [
+    { mode: 'manual' }, { vad: { hasSpeech: () => true } }, { asrDeferred: false },
+    { activeTurnAbort: {} }, { _speakingNow: true }, { replyPlayback: {} },
+    { capturingPhotoCount: 1 }, { sleepTransition: true }, { mcpSupported: false }, { conn: { readyState: 'closed' } },
+  ]) {
+    const saved = { ...device };
+    Object.assign(device, busy);
+    assert.equal(await sampler.sampleDevice(device), false);
+    for (const key of Object.keys(busy)) device[key] = saved[key];
+  }
+  assert.equal(calls, 2);
+});
+
+test('health probes do not overlap and count failures with throttled, redacted warnings', async () => {
+  const device = { id: Symbol(), mcpSupported: true, conn: { readyState: 'open' } };
+  const pending = Promise.withResolvers();
+  const warnings = [];
+  let now = Date.now();
+  let probe = () => pending.promise;
+  const sampler = createDeviceHealthSampler({
+    devices: new Map([[device.id, device]]), deviceHealth: createDeviceHealthStore(),
+    getDeviceStatus: () => probe(), nowImpl: () => now, logger: { warn: message => warnings.push(message) },
+  });
+  const first = sampler.sampleDevice(device);
+  const overlap = sampler.sampleDevice(device);
+  pending.resolve({ ok: true, status: { battery: { level: 60 } } });
+  assert.equal(await first, true);
+  assert.equal(await overlap, false);
+  const successAt = new Date(now).toISOString();
+  probe = () => ({ ok: false, error: 'timeout: PRIVATE_FIXTURE' });
+  assert.equal(await sampler.sampleDevice(device), false);
+  assert.equal(await sampler.sampleDevice(device), false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /timeout/i);
+  now += 300_000;
+  await sampler.sampleDevice(device);
+  probe = () => { throw new Error('disconnected: PRIVATE_FIXTURE'); };
+  assert.equal(await sampler.sampleDevice(device), false);
+  assert.equal(warnings.length, 3);
+  const stats = sampler.getStats();
+  assert.deepEqual([stats.attempts, stats.successes, stats.failures], [5, 1, 4]);
+  assert.equal(stats.lastAttemptAt, new Date(now).toISOString());
+  assert.equal(stats.lastSuccessAt, successAt);
+  assert.ok(stats.lastError);
+  assert.doesNotMatch(JSON.stringify({ warnings, stats }), /PRIVATE_FIXTURE/);
+});
+
+test('rolling drain imports newer status and OTA samples once without regressing in-memory telemetry', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'health-drain-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = Date.parse('2026-12-30T12:00:00Z');
+  const options = { logFile: path.join(dir, 'health.jsonl'), nowImpl: () => now };
+  const draining = createDeviceHealthStore(options);
+  draining.recordDeviceStatus({ battery: { level: 10 }, uptimeS: 10 });
+  const active = createDeviceHealthStore(options);
+  assert.equal(active.getSnapshot().batteryLevel, 10);
+  now += 60_000;
+  draining.recordDeviceStatus({ battery: { level: 80 }, uptimeS: 70 });
+  assert.equal(active.getSnapshot().batteryLevel, 80);
+  now += 300_000;
+  draining.recordDeviceStatus({ battery: { level: 80 }, uptimeS: 370 });
+  assert.equal(active.getSnapshot().uptimeS, 370);
+  now += 60_000;
+  draining.recordOtaCheck({ battery: { level: 90 } });
+  now += 1_000;
+  const disconnected = active.recordDisconnect({ code: 1000 });
+  assert.equal(disconnected.batteryLevel, 90);
+  assert.equal(disconnected.batteryAgeMs, 1_000);
+  assert.equal(disconnected.updatedAt, disconnected.lastDisconnect.at);
+  now += 1_000;
+  draining.recordDeviceStatus({ battery: { level: 70 } });
+  now += 1_000;
+  active.recordDeviceStatus({ battery: { level: 80 }, uptimeS: 430 });
+  now += 10_000;
+  const latest = active.getSnapshot();
+  assert.equal(latest.batteryLevel, 80);
+  assert.equal(latest.uptimeS, 430);
+  assert.equal(latest.counts24h.otaChecks, 1);
+  now += 300_000;
+  active.recordDeviceStatus({ uptimeS: 740 });
+  assert.equal(draining.getSnapshot().batteryStale, true);
+  now += 60_000;
+  active.recordDeviceStatus({ battery: { level: 80 }, uptimeS: 800 });
+  assert.equal(draining.getSnapshot().batteryAgeMs, 0);
+});
+
+test('disconnect and sparse replay never renew a stale battery or mask a real brownout', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'health-clock-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = Date.parse('2026-12-30T12:00:00Z');
+  const options = { logFile: path.join(dir, 'health.jsonl'), nowImpl: () => now };
+  const store = createDeviceHealthStore(options);
+  assert.equal(store.getSnapshot().telemetryAgeMs, null);
+  const initial = store.recordOtaCheck({ battery: { level: 5, charging: false, voltageMv: 3500 } });
+  assert.equal(initial.diagnosis.code, 'battery_low');
+  now += 300_000;
+  assert.equal(store.getSnapshot().batteryStale, false);
+  now += 1;
+  const disconnected = store.recordDisconnect({ code: 1000 });
+  assert.equal(disconnected.telemetryUpdatedAt, initial.updatedAt);
+  assert.equal(disconnected.telemetryAgeMs, 300_001);
+  assert.equal(disconnected.telemetryStale, true);
+  assert.notEqual(disconnected.diagnosis.code, 'battery_low');
+  store.recordOtaCheck({ battery: { level: -1 } });
+  store.recordDeviceStatus({ uptimeS: 400 });
+  for (const snapshot of [store.getSnapshot(), createDeviceHealthStore(options).getSnapshot()]) {
+    assert.equal(snapshot.batteryUpdatedAt, initial.updatedAt);
+    assert.equal(snapshot.batteryAgeMs, 300_001);
+    assert.equal(snapshot.batteryStale, true);
+    assert.equal(snapshot.telemetryAgeMs, 0);
+    assert.equal(snapshot.telemetryStale, false);
+    assert.notEqual(snapshot.diagnosis.code, 'power_brownout');
+    assert.match(snapshot.diagnosis.summary, /电量快照已滞后 5 分钟.*5%.*3500.*待重新采样/);
+  }
+  assert.equal(store.recordDeviceStatus({ resetReason: 'brownout' }).diagnosis.code, 'power_brownout');
+  assert.equal(store.recordDeviceStatus({ battery: { level: 60 } }).batteryStale, false);
 });
 
 test('planned rolling drains retain disconnect/reconnect evidence without inflating unexpected relay failures', () => {
@@ -470,7 +606,7 @@ test('Critic R1 regression: 1,440 60s device_status polls over 24h do not thrash
     assert.equal(beforeRestart.counts24h.otaChecks, 20);
     assert.equal(beforeRestart.counts24h.abnormalDisconnects, 100);
     const persistedLines = fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(Boolean).length;
-    assert.ok(persistedLines < 350, `throttled 24h log should stay compact, got ${persistedLines} lines`);
+    assert.equal(persistedLines, 120 + 1400 / 5, 'one steady status every five minutes plus OTA/disconnects');
 
     // Reload from disk in fresh store (simulates gateway restart) -> zero counter loss
     const store2 = createDeviceHealthStore({ logFile, nowImpl: () => clock + 1000 });
@@ -625,6 +761,8 @@ test('omitted and malformed battery samples preserve the same-scope reading thro
   now += 1_000;
   const updated = reloaded.recordOtaCheck({ deviceId, firmwareVersion: '2' });
   assert.equal(updated.battery, null);
+  assert.equal(updated.batteryAgeMs, null);
+  assert.equal(updated.batteryStale, false);
   assert.equal(updated.batteryLevel, null);
   reloaded.recordOtaCheck({ deviceId, firmwareVersion: '2', battery });
   const other = reloaded.recordDeviceStatus({ deviceId: 'other', rssi: -45 });
@@ -651,6 +789,7 @@ test('JSONL compaction retains the last valid battery from a legacy sparse statu
   store.recordDisconnect({ deviceId: 'desk', code: 1000 });
   assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 2);
   assert.deepEqual(createDeviceHealthStore(options).getSnapshot().battery, battery);
+  assert.equal(createDeviceHealthStore(options).getSnapshot().batteryAgeMs, 2_000);
 });
 
 test('active reboot bursts require the current device and firmware and decay after 60 minutes', () => {

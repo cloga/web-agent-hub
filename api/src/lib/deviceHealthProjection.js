@@ -187,9 +187,14 @@ function sanitizeHardwareHealth(raw) {
     : [];
 
   const updatedAt = sanitizeIso(raw.updatedAt);
+  // Older gateways only timestamped the whole snapshot. A disconnect is not a sample.
+  const legacySample = updatedAt !== lastDisconnect?.at
+    && (battery || wifiRssi !== null || wifiSignal || resetReason || uptimeS !== null || tempC !== null || packVoltageV !== null);
+  const telemetryUpdatedAt = raw.telemetryUpdatedAt == null && legacySample ? updatedAt : sanitizeIso(raw.telemetryUpdatedAt);
+  const batteryUpdatedAt = battery ? sanitizeIso(raw.batteryUpdatedAt ?? telemetryUpdatedAt) : '';
   const relayStartedAt = sanitizeIso(raw.relayStartedAt);
   const hasAny = Boolean(
-    updatedAt || relayStartedAt || wifiRssi !== null || wifiSignal || battery || recentPowerResetBurst10m !== null
+    updatedAt || telemetryUpdatedAt || relayStartedAt || wifiRssi !== null || wifiSignal || battery || recentPowerResetBurst10m !== null
     || resetReason || lanPingRttMs !== null || diagnosis || lastDisconnect
     || reconnects24h !== null || lastDisconnectDurationMs !== null
     || packVoltageV !== null || tempC !== null || moving !== null || imu !== null
@@ -201,6 +206,8 @@ function sanitizeHardwareHealth(raw) {
 
   return {
     updatedAt,
+    telemetryUpdatedAt,
+    batteryUpdatedAt,
     deviceId: cleanText(raw.deviceId, 48),
     firmwareVersion: cleanText(raw.firmwareVersion, 40),
     wifiRssi,
@@ -234,7 +241,7 @@ function sanitizeHardwareHealth(raw) {
 function hasHardwareHealthObservation(hw) {
   if (!hw) return false;
   return Boolean(
-    hw.wifiRssi !== null || hw.wifiSignal || hw.battery || hw.resetReason
+    hw.telemetryUpdatedAt || hw.wifiRssi !== null || hw.wifiSignal || hw.battery || hw.resetReason
     || hw.recentPowerResetBurst10m > 0
     || (hw.updatedAt && (hw.recentPowerResetBurst10m === 0 || hw.deviceId || hw.firmwareVersion))
     || (hw.diagnosis && hw.diagnosis.code !== 'unknown')
@@ -242,6 +249,44 @@ function hasHardwareHealthObservation(hw) {
     || (hw.reconnects24h !== null && hw.reconnects24h > 0) || hw.lastDisconnectDurationMs !== null
     || (hw.counts24h && Object.values(hw.counts24h).some((count) => count > 0)),
   );
+}
+
+function hasNewerSample(existing, incoming) {
+  return incoming.telemetryUpdatedAt > existing.telemetryUpdatedAt
+    || incoming.batteryUpdatedAt > existing.batteryUpdatedAt;
+}
+
+function mergeSamples(existing, incoming, sameScope) {
+  const keepTelemetry = sameScope && existing.telemetryUpdatedAt > incoming.telemetryUpdatedAt;
+  const keepBattery = sameScope && existing.battery
+    && (!incoming.battery || existing.batteryUpdatedAt > incoming.batteryUpdatedAt);
+  const sample = keepTelemetry ? existing : incoming;
+  const battery = keepBattery ? existing.battery : mergeBattery(sameScope ? existing.battery : null, incoming.battery);
+  const resolvedLoop = existing.diagnosis?.code === 'power_reboot_loop'
+    && incoming.recentPowerResetBurst10m !== null && incoming.recentPowerResetBurst10m < 2;
+  const resolvedPowerLoss = existing.diagnosis?.code === EXTERNAL_POWER_LOSS_CODE && !keepBattery && incoming.battery
+    && (incoming.battery.vbusGood === true || (incoming.battery.vbusGood === null && incoming.battery.charging === true)
+      || (incoming.battery.level !== null && incoming.battery.level < 95));
+  const priorDiagnosis = sameScope && !resolvedLoop && !resolvedPowerLoss ? existing.diagnosis : null;
+  const batteryOnly = sample.diagnosis?.code === 'battery_low' || sample.diagnosis?.code === EXTERNAL_POWER_LOSS_CODE
+    || (sample.diagnosis?.code === 'power_brownout' && !['brownout', 'pwr_glitch'].includes(sample.resetReason));
+  const diagnosis = keepBattery && batteryOnly ? existing.diagnosis : sample.diagnosis;
+  return {
+    telemetryUpdatedAt: sample.telemetryUpdatedAt,
+    batteryUpdatedAt: keepBattery ? existing.batteryUpdatedAt : incoming.batteryUpdatedAt,
+    ...batteryProjection(battery),
+    wifiRssi: sample.wifiRssi ?? existing.wifiRssi,
+    wifiSignal: sample.wifiSignal || existing.wifiSignal,
+    wifiChannel: sample.wifiChannel ?? existing.wifiChannel,
+    wifiSsid: sample.wifiSsid || existing.wifiSsid,
+    deviceIp: sample.deviceIp || existing.deviceIp,
+    resetReason: sample.resetReason || (sameScope ? existing.resetReason : ''),
+    resetReasonCode: sample.resetReasonCode ?? (sameScope ? existing.resetReasonCode : null),
+    uptimeS: sample.uptimeS ?? (sameScope ? existing.uptimeS : null),
+    freeHeap: sample.freeHeap ?? existing.freeHeap,
+    minFreeHeap: sample.minFreeHeap ?? existing.minFreeHeap,
+    diagnosis: diagnosis && (diagnosis.code !== 'unknown' || sample.telemetryUpdatedAt) ? diagnosis : (priorDiagnosis || diagnosis),
+  };
 }
 
 function mergeHardwareHealth(existingRaw, incomingRaw) {
@@ -257,12 +302,16 @@ function mergeHardwareHealth(existingRaw, incomingRaw) {
   }
   const existingUpdatedMs = Date.parse(existing.updatedAt || '');
   const incomingUpdatedMs = Date.parse(incoming.updatedAt || '');
+  const deviceChanged = incoming.deviceId && existing.deviceId && incoming.deviceId !== existing.deviceId;
+  const firmwareChanged = incoming.firmwareVersion && existing.firmwareVersion && incoming.firmwareVersion !== existing.firmwareVersion;
+  const sameScope = !deviceChanged && !firmwareChanged;
   if (
     Number.isFinite(existingUpdatedMs) && Number.isFinite(incomingUpdatedMs)
     && incomingUpdatedMs < existingUpdatedMs && hasHardwareHealthObservation(existing)
   ) {
     return {
       ...existing,
+      ...(sameScope && hasNewerSample(existing, incoming) ? mergeSamples(existing, incoming, true) : {}),
       relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
     };
   }
@@ -284,42 +333,21 @@ function mergeHardwareHealth(existingRaw, incomingRaw) {
   const nextLastDisconnectDurationMs = incoming.lastDisconnectDurationMs !== null
     ? incoming.lastDisconnectDurationMs
     : (hasExplicitReconnects && incoming.reconnects24h === 0 ? null : existing.lastDisconnectDurationMs);
-  const deviceChanged = incoming.deviceId && existing.deviceId && incoming.deviceId !== existing.deviceId;
-  const firmwareChanged = incoming.firmwareVersion && existing.firmwareVersion && incoming.firmwareVersion !== existing.firmwareVersion;
-  const sameScope = !deviceChanged && !firmwareChanged;
-  const battery = mergeBattery(sameScope ? existing.battery : null, incoming.battery);
-  const incomingBurst = incoming.recentPowerResetBurst10m;
-  const resolvedLoop = existing.diagnosis?.code === 'power_reboot_loop' && incomingBurst !== null && incomingBurst < 2;
-  const resolvedPowerLoss = existing.diagnosis?.code === EXTERNAL_POWER_LOSS_CODE && incoming.battery
-    && (incoming.battery.vbusGood === true || (incoming.battery.vbusGood === null && incoming.battery.charging === true)
-      || (incoming.battery.level !== null && incoming.battery.level < 95));
-  const priorDiagnosis = sameScope && !resolvedLoop && !resolvedPowerLoss ? existing.diagnosis : null;
   return {
     ...existing,
     ...incoming,
     updatedAt: incoming.updatedAt || existing.updatedAt,
     deviceId: incoming.deviceId || existing.deviceId,
     firmwareVersion: incoming.firmwareVersion || (deviceChanged ? '' : existing.firmwareVersion),
-    wifiRssi: incoming.wifiRssi !== null ? incoming.wifiRssi : existing.wifiRssi,
-    wifiSignal: incoming.wifiSignal || existing.wifiSignal,
-    wifiChannel: incoming.wifiChannel !== null ? incoming.wifiChannel : existing.wifiChannel,
-    wifiSsid: incoming.wifiSsid || existing.wifiSsid,
-    deviceIp: incoming.deviceIp || existing.deviceIp,
-    ...batteryProjection(battery),
-    resetReason: incoming.resetReason || (sameScope ? existing.resetReason : ''),
-    resetReasonCode: incoming.resetReasonCode ?? (sameScope ? existing.resetReasonCode : null),
-    uptimeS: incoming.uptimeS ?? (sameScope ? existing.uptimeS : null),
-    freeHeap: incoming.freeHeap !== null ? incoming.freeHeap : existing.freeHeap,
-    minFreeHeap: incoming.minFreeHeap !== null ? incoming.minFreeHeap : existing.minFreeHeap,
+    ...mergeSamples(existing, incoming, sameScope),
     lanPingRttMs: incoming.lanPingRttMs !== null ? incoming.lanPingRttMs : existing.lanPingRttMs,
     lanPingLossPct: incomingHasLanPingLoss ? incoming.lanPingLossPct : existing.lanPingLossPct,
     relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
     counts24h: nextCounts24h,
-    recentPowerResetBurst10m: incomingBurst ?? (sameScope ? existing.recentPowerResetBurst10m : null),
+    recentPowerResetBurst10m: incoming.recentPowerResetBurst10m ?? (sameScope ? existing.recentPowerResetBurst10m : null),
     reconnects24h: nextReconnects24h,
     lastDisconnectDurationMs: nextLastDisconnectDurationMs,
     lastDisconnect: incoming.lastDisconnect || existing.lastDisconnect,
-    diagnosis: (incoming.diagnosis && incoming.diagnosis.code !== 'unknown') ? incoming.diagnosis : (priorDiagnosis || incoming.diagnosis),
     recentEvents: incoming.recentEvents.length > 0 ? incoming.recentEvents : existing.recentEvents,
   };
 }
@@ -331,7 +359,7 @@ function resolveLogicalHardwareHealth(baseDiag, allSources) {
     if (!candidate) continue;
     if (!best || (!hasHardwareHealthObservation(best) && hasHardwareHealthObservation(candidate))) {
       best = candidate;
-    } else if (hasHardwareHealthObservation(candidate) && candidate.updatedAt > (best.updatedAt || '')) {
+    } else if (hasHardwareHealthObservation(candidate) && (candidate.updatedAt > best.updatedAt || hasNewerSample(best, candidate))) {
       best = mergeHardwareHealth(best, candidate);
     }
   }
