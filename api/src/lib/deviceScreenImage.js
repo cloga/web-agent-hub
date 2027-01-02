@@ -2,7 +2,7 @@
 
 const STACKCHAN_SCREEN = Object.freeze({ min: 3, max: 30, defaultSec: 10 });
 const validScreenDuration = seconds => Number.isInteger(seconds) && seconds >= STACKCHAN_SCREEN.min && seconds <= STACKCHAN_SCREEN.max;
-const attachment = /^\/api\/attachments\/([\w-][\w.-]{0,63})\/([\w-][\w.-]{0,63})$/;
+const attachment = /^\/api\/attachments\/([\w-][\w.-]{0,119})\/([\w-][\w.-]{0,119})$/;
 const validSession = (id) => typeof id === 'string' && /^[\w-][\w.-]{0,63}$/.test(id);
 const failures = new Set([
   'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED', 'IMAGE_INVALID_PARAMS', 'IMAGE_DEVICE_OFFLINE', 'IMAGE_BUSY',
@@ -16,6 +16,15 @@ function validPublicUrl(raw) {
   const url = new URL(raw);
   return !url.username && !url.password && Boolean(url.hostname)
     && !/(?:^|\.)(?:localhost|local|internal)\.?$/i.test(url.hostname);
+}
+
+function normalizeScreenImageUrl(raw, hubUrl) {
+  if (typeof raw !== 'string' || raw.length > 2048 || !/^https?:\/\//i.test(raw) || !URL.canParse(hubUrl) || !URL.canParse(raw)) return raw;
+  const url = new URL(raw);
+  if (url.origin !== new URL(hubUrl).origin || !url.pathname.startsWith('/api/attachments/')) return raw;
+  // Compare the raw path too: URL parsing alone resolves dot segments and backslashes.
+  return !/[\s\x00-\x1f\x7f-\x9f\\@?#]/.test(raw)
+    && raw.replace(/^https?:\/\/[^/]+/i, '') === url.pathname && attachment.test(url.pathname) ? url.pathname : '';
 }
 
 function screenPayload({ url, durationSec = STACKCHAN_SCREEN.defaultSec, clear = false, sessionId, ...extra }) {
@@ -46,7 +55,9 @@ async function sessionHasImage(store, sessionId, url, memberId) {
   const session = await store.getSession(sessionId);
   if (!session || session.archivedAt || session.memberId !== memberId) return false;
   const id = match[2];
-  if (id.startsWith('tv_')) return (await store.getAttachment(memberId, id))?.sessionScope === sessionId;
+  const stored = await store.getAttachment(memberId, id, { metadataOnly: true });
+  if (stored?.sessionScope === sessionId) return true;
+  if (id.startsWith('tv_')) return false;
   const messages = await store.listMessages(sessionId, 200);
   return messages.some((message) => Array.isArray(message.attachments) && message.attachments.some((item) =>
     item && !item.inline && (!item.memberId || item.memberId === memberId)
@@ -73,5 +84,5 @@ async function hasScreenGrant(store, hostId, sessionId, memberId, url) {
       && grant.memberId === memberId && Number.isFinite(grant.until) && grant.until > Date.now()));
 }
 
-module.exports = { STACKCHAN_SCREEN, validScreenDuration, screenPayload, screenResult, sessionHasImage, screenGrants, hasScreenGrant,
+module.exports = { STACKCHAN_SCREEN, validScreenDuration, screenPayload, screenResult, normalizeScreenImageUrl, sessionHasImage, screenGrants, hasScreenGrant,
   isScreenImageFailure: (code) => failures.has(code) };

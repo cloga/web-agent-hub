@@ -1,4 +1,5 @@
 import { createHubPubSubClient } from './hubPubSub.mjs';
+import { screenAttachmentPath } from './screenImage.mjs';
 
 export const DEFAULT_TURN_TIMEOUT_MS = 120_000;
 export const DEFAULT_TURN_MAX_TIMEOUT_MS = 240_000;
@@ -615,7 +616,7 @@ export function createHubClient({
     createSession,
     rolloverSession,
     fetchScreenAttachment(path, sessionId, signal) {
-      if (!base || !/^\/api\/attachments\/[\w-][\w.-]{0,63}\/[\w-][\w.-]{0,63}$/.test(path)) {
+      if (!base || typeof path !== 'string' || !screenAttachmentPath.test(path)) {
         throw new Error('IMAGE_ATTACHMENT_DENIED');
       }
       return fetchImpl(`${base}${path}`, {

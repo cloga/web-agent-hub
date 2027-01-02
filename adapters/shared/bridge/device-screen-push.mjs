@@ -2,12 +2,41 @@ import { redactToolOutputSecrets } from '../toolGuards.mjs';
 import { STACKCHAN_SCREEN } from './device-screen-image.mjs';
 
 const routes = new Map([['stackchan', 'rgb565'], ['tv', 'dlna'], ['stage', 'stage']]);
+const attachment = /^\/api\/attachments\/([\w-][\w.-]{0,119})\/([\w-][\w.-]{0,119})$/;
+const hints = {
+  IMAGE_INVALID_URL: 'Use a public HTTP(S) image URL (max 2048) or the current session attachment URL, not a local file path.',
+  IMAGE_BLOCKED_ADDRESS: 'Use a public image URL or a session attachment. Localhost and private network addresses are blocked.',
+  IMAGE_ATTACHMENT_DENIED: 'Use attachments[0].url from device_take_photo in this session, not localPath or another session.',
+  WEBPAGE_BLOCKED_ADDRESS: 'Use a public webpage URL, not a local or private network address.',
+  SCREEN_SHARED_PRIVACY_BLOCKED: 'Remove sensitive content from the URL and title before sharing on TV.',
+  SCREEN_INVALID_PARAMS: 'Check target, kind, content fields, selectors and durationSec against the screen_push schema.',
+};
 const text = (maxLength) => ({ type: 'string', minLength: 1, maxLength });
 const card = {
   title: text(120), subtitle: text(160), markdown: text(4096), body: text(4096), footer: text(160),
   bullets: { type: 'array', items: text(200), minItems: 1, maxItems: 12 },
   theme: { type: 'string', enum: ['dark', 'light'] },
 };
+
+function privateHost(host) {
+  return !/[.:]/.test(host) || /(?:^|\.)(?:localhost|local|internal|lan|home|corp)\.?$/i.test(host)
+    || /^(?:0|10|127|169\.254|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(host)
+    || (host.startsWith('[') && !/^\[[23][a-f0-9]{3}:/i.test(host));
+}
+
+function imageSource(raw, hubUrl) {
+  const invalid = { code: 'IMAGE_INVALID_URL' };
+  const badPath = { ...invalid, hint: 'Use a session attachment /api/attachments/member/id (1..120 characters per segment, no query or fragment).' };
+  if (typeof raw !== 'string' || raw.length > 2048) return invalid;
+  if (raw.startsWith('/api/attachments/')) return attachment.test(raw) ? { url: raw } : badPath;
+  if (!/^https?:\/\/[^/?#]+/i.test(raw) || !URL.canParse(raw) || /^https?:\/\/[^/?#]*@/i.test(raw)
+    || /[\s\x00-\x1f\x7f-\x9f\\#]|%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(raw)) return invalid;
+  const url = new URL(raw);
+  if (URL.canParse(hubUrl) && url.origin === new URL(hubUrl).origin && url.pathname.startsWith('/api/attachments/')) {
+    return raw.replace(/^https?:\/\/[^/]+/i, '') === url.pathname && attachment.test(url.pathname) ? { url: url.pathname } : badPath;
+  }
+  return privateHost(url.hostname) ? { code: 'IMAGE_BLOCKED_ADDRESS' } : { url: raw };
+}
 
 function validContent(kind, content, target) {
   const keys = Object.keys(content);
@@ -20,7 +49,6 @@ function validContent(kind, content, target) {
       && (streamFormat === undefined || (target === 'tv' && ['hls', 'mpegts'].includes(streamFormat)));
   }
   if (kind === 'clear') return !keys.length;
-  if (kind === 'image') return keys.length === 1 && typeof content.url === 'string' && content.url.trim() && content.url.length <= 2048;
   if (kind === 'webpage') {
     const { url, title } = content;
     return keys.every((key) => ['url', 'title'].includes(key))
@@ -48,10 +76,7 @@ function sensitive(value) {
   for (const [link] of text.matchAll(/https?:\/\/[^\s<>"'()，。]+/gi)) {
     if (!URL.canParse(link)) return true;
     const url = new URL(link);
-    const host = url.hostname;
-    if (url.username || url.password || !/[.:]/.test(host) || /(?:^|\.)(?:localhost|local|internal|lan|home|corp)\.?$/i.test(host)
-      || /^(?:0|10|127|169\.254|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(host)
-      || (host.startsWith('[') && !/^\[[23][a-f0-9]{3}:/i.test(host))) return true;
+    if (url.username || url.password || privateHost(url.hostname)) return true;
   }
   return false;
 }
@@ -73,7 +98,7 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
       renew: { type: 'boolean', description: 'TV/Stage camera only. Extend a matching active cast in place before expiry; does not start a new cast.' },
       refreshSec: { type: 'integer', minimum: 3, maximum: 15, description: 'StackChan camera snapshots only.' },
       streamFormat: { type: 'string', enum: ['hls', 'mpegts'], description: 'TV camera only; defaults to hls.' },
-      url: text(2048), ...card,
+      url: { ...text(2048), description: 'Image: public HTTP(S) or current-session attachments[0].url, never localPath. Optional title. Webpage: public HTTP(S) only.' }, ...card,
       clear: { type: 'boolean' },
       durationSec: { type: 'integer', minimum: STACKCHAN_SCREEN.min, maximum: 1800, description: 'StackChan: 3–30 (10); TV and Stage: 5–600 (60); camera: TV 15–1800, Stage 5–1800 (300).' },
       deviceId: { ...text(128), description: 'Optional gateway device selector.' },
@@ -84,15 +109,39 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
       const { target, playerEntityId, kind = payload.clear === true ? 'clear' : undefined, clear = kind === 'clear',
         durationSec = target === 'stackchan' ? STACKCHAN_SCREEN.defaultSec : kind === 'camera' ? 300 : 60, ...content } = payload;
       const route = routes.get(target);
-      const fail = (code) => ({ ok: false, target: route ? target : '', route: route || '', displayed: false, cleared: false,
-        durationSec: 0, code, error: code, hint: '未确认执行成功，请说明原因，不要自动改投其他屏幕。' });
-      if (!route || clear !== (kind === 'clear') || !validContent(kind, content, target)
-        || (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId || deviceId !== deviceId.trim() || deviceId.length > 128))
-        || (playerEntityId !== undefined && (target !== 'tv' || typeof playerEntityId !== 'string'
-          || playerEntityId.length > 255 || !/^media_player\.[a-z0-9_]+$/.test(playerEntityId)))
-        || !Number.isInteger(durationSec) || (target === 'stackchan' ? durationSec < STACKCHAN_SCREEN.min || durationSec > STACKCHAN_SCREEN.max
-          : durationSec < (kind === 'camera' && target === 'tv' ? 15 : 5) || durationSec > (kind === 'camera' ? 1800 : 600))) {
-        return fail('SCREEN_INVALID_PARAMS');
+      const fail = (code, reason = hints[code]) => ({ ok: false, target: route ? target : '', route: route || '', displayed: false, cleared: false,
+        durationSec: 0, code, error: reason || code, hint: `${reason ? `${reason} ` : ''}未确认执行成功，请说明原因，不要自动改投其他屏幕。` });
+      const invalid = reason => fail('SCREEN_INVALID_PARAMS', reason);
+      if (!route) return invalid('Select one target: stackchan, stage or tv.');
+      if (clear !== (kind === 'clear')) return invalid('clear must be boolean and match kind=clear.');
+      if (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId || deviceId !== deviceId.trim() || deviceId.length > 128)) {
+        return invalid('deviceId must be a gateway ID (1..128 characters).');
+      }
+      if (playerEntityId !== undefined && (target !== 'tv' || typeof playerEntityId !== 'string'
+        || playerEntityId.length > 255 || !/^media_player\.[a-z0-9_]+$/.test(playerEntityId))) {
+        return invalid('Only tv accepts playerEntityId in media_player.name format.');
+      }
+      const min = target === 'stackchan' ? STACKCHAN_SCREEN.min : kind === 'camera' && target === 'tv' ? 15 : 5;
+      const max = target === 'stackchan' ? STACKCHAN_SCREEN.max : kind === 'camera' ? 1800 : 600;
+      if (!Number.isInteger(durationSec) || durationSec < min || durationSec > max) {
+        return invalid(`durationSec must be an integer in ${min}..${max} for this target and kind.`);
+      }
+      if (kind === 'image') {
+        if (Object.keys(content).some(key => !['url', 'title'].includes(key))) return invalid('Image content accepts only url and optional title.');
+        const { title } = content;
+        if (title !== undefined && (typeof title !== 'string' || !title.trim() || title.length > card.title.maxLength || /[\x00-\x1f\x7f-\x9f]/.test(title))) {
+          return invalid('title must contain 1..120 characters without controls.');
+        }
+        const source = imageSource(content.url, bridge.hubUrl);
+        if (source.code) return fail(source.code, source.hint);
+        payload.url = source.url;
+        content.url = source.url;
+      } else if (!validContent(kind, content, target)) {
+        if (kind === 'clear') return invalid('Do not include content when clearing a screen.');
+        if (kind === 'webpage') return invalid('Use a public HTTP(S) url (max 2048) and optional title only.');
+        if (kind === 'card') return invalid('Use a title, bullets, body or markdown. Do not combine body and markdown.');
+        if (kind === 'camera') return invalid('Use a registered cameraDeviceId, refreshSec only on StackChan, streamFormat only on TV and renew only on TV or Stage.');
+        return invalid('Select kind: image, card, webpage, camera or clear.');
       }
       if (target === 'tv' && Object.values(content).flat().some(value => typeof value === 'string' && sensitive(value))) {
         return fail('SCREEN_SHARED_PRIVACY_BLOCKED');
@@ -104,7 +153,10 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
         if (receipt.code === 'CAMERA_AMBIGUOUS') return { ...fail(receipt.code), hint: '请先向用户确认摄像头，不要自动选择。',
           candidates: Array.isArray(receipt.candidates) ? receipt.candidates.filter(id => typeof id === 'string' && /^[\w.-]{1,80}$/.test(id)) : [] };
         if (receipt.deviceOnline === false) return fail('GATEWAY_OFFLINE');
-        if (receipt.httpStatus === 400) return fail(receipt.code === 'SCREEN_SHARED_PRIVACY_BLOCKED' ? receipt.code : 'SCREEN_INVALID_PARAMS');
+        if (receipt.httpStatus === 400) {
+          const code = Object.hasOwn(hints, receipt.code) ? receipt.code : 'SCREEN_INVALID_PARAMS';
+          return fail(code, `Hub HTTP 400: ${hints[code]}`);
+        }
         if (receipt.httpStatus === 403 && content.url?.startsWith('/api/attachments/')) return fail('IMAGE_ATTACHMENT_DENIED');
         return fail(receipt.code || 'SCREEN_UNCONFIRMED');
       }

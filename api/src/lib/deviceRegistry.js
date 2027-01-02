@@ -328,8 +328,7 @@ function projectDevice(record, now) {
   if (diagnostics?.voiceprints) diagnostics.voiceprints = projectOwnerSettings(diagnostics.voiceprints, record);
   const supportedCommands = sanitizeSupportedCommands(record.supportedCommands);
   const projected = {
-    deviceId: record.deviceId,
-    hostId: record.hostId || record.deviceId,
+    deviceId: record.deviceId, hostId: record.hostId || record.deviceId,
     displayName: record.displayName || record.deviceId,
     kind: record.kind || 'stackchan',
     ...recentRoverTraces(record, now),
@@ -363,6 +362,7 @@ function projectDevice(record, now) {
     offlineAgeMs,
   };
   if (storedHistory.length > 0) Object.defineProperty(projected, '_e2eHistory', { value: storedHistory, enumerable: false });
+  if (record.camera) Object.defineProperty(projected, '_camera', { value: record.camera });
   Object.defineProperty(projected, '_commandStatus', { value: liveTraces(record, now).at(-1)?.status });
   if (typeof record.egressIp === 'string' && record.egressIp) Object.defineProperty(projected, '_egressIp', { value: record.egressIp, enumerable: false });
   return projected;

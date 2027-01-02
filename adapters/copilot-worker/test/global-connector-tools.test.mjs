@@ -21,6 +21,71 @@ test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and all
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) assert.ok(names.has(name));
 });
 
+test('image push prefers the capable gateway, normalizes only strict Hub paths and gives safe diagnostics', async () => {
+  const posts = [];
+  const bound = { online: true, activeSession: { sessionId: 's' } };
+  const bridge = { hubUrl: 'https://hub.example/', async _hubApiRequest(method, path, body) {
+    if (method === 'GET') return { ok: true, data: { ok: true, devices: [
+      { ...bound, kind: 'camera', deviceId: 'cam', supportedCommands: ['capture_photo'] },
+      { ...bound, kind: 'stackchan', deviceId: 'old', supportedCommands: ['weather_get'] },
+      { online: true, kind: 'stackchan', deviceId: 'gateway', supportedCommands: ['screen_push'] },
+    ] } };
+    assert.equal(path, '/api/devices/gateway/command');
+    posts.push(body.payload);
+    return { ok: false, httpStatus: 400, data: { code: 'IMAGE_BLOCKED_ADDRESS', error: 'secret: fixture' } };
+  } };
+  const tool = buildGlobalConnectorTools(bridge, { sessionId: 's' }).find(t => t.name === 'screen_push');
+  const path = `/api/attachments/me/${'a'.repeat(120)}`;
+  const args = { target: 'stage', kind: 'image', url: `https://hub.example${path}`, title: 'Preview' };
+  const denied = await tool.execute(args);
+  assert.equal(denied.code, 'IMAGE_BLOCKED_ADDRESS');
+  assert.match(denied.hint, /公网|public/i);
+  assert.doesNotMatch(JSON.stringify(denied), /fixture/);
+  assert.equal(posts[0].url, path);
+  const foreign = `https://hub.example.org${path}`;
+  await tool.execute({ ...args, url: foreign });
+  assert.equal(posts[1].url, foreign);
+  for (const [patch, hint] of [
+    [{ url: 'file:///fixture' }, /本地|local/i], [{ url: 'C:\\fixture\\one.jpg' }, /本地|local/i],
+    [{ url: '/tmp/fixture' }, /本地|local/i], [{ url: 'http://localhost/fixture' }, /公网|public/i],
+    [{ url: `https://${[192, 168, 0, 1].join('.')}/fixture` }, /公网|public/i],
+    [{ url: 'http://[::1]/fixture' }, /公网|public/i], [{ url: 'x'.repeat(2049) }, /2048/],
+    [{ url: `${path}x` }, /120/], [{ url: args.url + '?token=fixture' }, /附件|attachment/i],
+    [{ url: 'https://hub.example/api/attachments/me/../me/fixture' }, /附件|attachment/i],
+    [{ title: '\nfixture' }, /title/], [{ durationSec: 2 }, /durationSec.*5.*600/],
+    [{ body: 'fixture' }, /url.*title/],
+  ]) {
+    const result = await tool.execute({ ...args, ...patch });
+    assert.equal(result.ok, false);
+    assert.match(result.hint, hint);
+    assert.doesNotMatch(JSON.stringify(result), /fixture/);
+  }
+  assert.equal((await tool.execute({ ...args, target: 'tv', title: 'password: fixture' })).code, 'SCREEN_SHARED_PRIVACY_BLOCKED');
+  assert.equal((await tool.execute({ ...args, deviceId: 'cam' })).code, 'GATEWAY_COMMAND_UNSUPPORTED');
+  assert.equal(posts.length, 2);
+});
+
+test('mounted capture requires an accessible, online, non-private camera and never substitutes another lens', async () => {
+  const rover = { kind: 'mobile_robot', deviceId: 'rover', online: true, mountedCameraId: 'lens' };
+  const lens = { kind: 'camera', deviceId: 'lens', online: true, supportedCommands: ['capture_photo'] };
+  const devices = [rover, { ...lens, deviceId: 'other' }];
+  const bridge = { async _hubApiRequest(method) {
+    assert.equal(method, 'GET');
+    return { ok: true, data: { ok: true, devices } };
+  } };
+  const capture = () => buildDeviceSensoryTools(bridge, { sessionId: 's' }).find(t => t.name === 'device_take_photo').execute({ deviceId: 'rover' });
+  assert.equal((await capture()).ok, false);
+  devices.push(lens);
+  for (const device of [lens, rover]) {
+    device.privacyMode = true;
+    assert.equal((await capture()).code, 'CAMERA_PRIVACY_BLOCKED');
+    device.privacyMode = false;
+    device.online = false;
+    assert.equal((await capture()).code, 'CAMERA_OFFLINE');
+    device.online = true;
+  }
+});
+
 test('readonly screen_push requires an advertised command, an explicit target and matching evidence', async () => {
   const name = 'screen_push';
   assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName: name, registeredHubTool: true }, 'readonly'), true);

@@ -5,14 +5,15 @@ const { test } = require('node:test');
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { recordDeviceHeartbeat, sanitizeCommandPayload, dispatchDeviceCommand } = require('../src/lib/deviceRegistry');
 const { indexedTable } = require('./helpers/indexed-table');
-const { handleDownloadAttachment } = require('../src/functions/attachments');
-const { handlePostDeviceCommand, handleGetDeviceCommandResult } = require('../src/functions/devices');
+const { handleDownloadAttachment, handleUploadAttachment } = require('../src/functions/attachments');
+const { handleGetDevices, handlePostDeviceCommand, handleGetDeviceCommandResult } = require('../src/functions/devices');
 
 const action = 'device_show_image';
 const url = 'https://img.example/p.png';
 
 test('screen image payload accepts only a bounded URL/duration or a boolean clear', () => {
   const check = (input) => sanitizeCommandPayload(action, input);
+  assert.equal(check({ url: `/api/attachments/${'m'.repeat(120)}/${'a'.repeat(120)}`, sessionId: 'a' }).ok, true);
   assert.deepEqual(check({ url }).payload, { url, durationSec: 10 });
   for (const durationSec of [3, 30]) assert.deepEqual(check({ url, durationSec }).payload, { url, durationSec });
   assert.deepEqual(check({ clear: true }).payload, { clear: true });
@@ -20,7 +21,7 @@ test('screen image payload accepts only a bounded URL/duration or a boolean clea
     ...[2, 31, 4.5, '5', null].map((durationSec) => ({ url, durationSec })),
     ...['file:///private', 'https://user:pass@host/path', 'http://a/\n', 'https://a/%0d', 'https://a/' + 'a'.repeat(2048),
       '/api/attachments/me/../secret', '/api/attachments/me/%2Ftmp'].map((url) => ({ url })),
-    { url: `/api/attachments/me/${'a'.repeat(65)}`, sessionId: 'a' },
+    { url: `/api/attachments/me/${'a'.repeat(121)}`, sessionId: 'a' },
     { url: '/api/attachments/me/file', sessionId: 'a:b' }]) {
     assert.equal(check(payload).ok, false);
   }
@@ -95,7 +96,12 @@ test('screen_push accepts exactly one bounded target and input, with target-spec
   assert.equal(check({ target: 'stage', kind: 'card', title: 'Summary', bullets: ['Ready'], theme: 'light' }).ok, true);
   assert.equal(check({ target: 'tv', clear: true }).ok, true);
   assert.equal(check({ target: 'tv', kind: 'clear' }).ok, true);
-  for (const bad of [{ url }, { ...tv, target: ['tv'] }, { ...tv, title: 'Extra' }, { ...tv, sessionId: 'other' },
+  for (const target of ['stackchan', 'stage', 'tv']) {
+    const title = 'a'.repeat(120);
+    assert.equal(check({ ...tv, target, title }).payload.title, title);
+    for (const bad of [null, ' ', 'a\nb', 'a\x80b', title + 'b']) assert.equal(check({ ...tv, target, title: bad }).ok, false);
+  }
+  for (const bad of [{ url }, { ...tv, target: ['tv'] }, { ...tv, subtitle: 'Extra' }, { ...tv, sessionId: 'other' },
     { ...tv, kind: 'clear' }, { ...tv, clear: true }, { ...tv, __drainForwarded: true },
     { ...tv, playerEntityId: 'all' }, { ...tv, target: 'stage', playerEntityId: `media_player.${'a'.repeat(8)}` },
     { ...tv, target: 'stackchan', durationSec: 121 }, { ...tv, url: 'file:///image' },
@@ -213,6 +219,107 @@ test('webpage sanitizer allows only an explicit public preview and protects shar
     assert.doesNotMatch(JSON.stringify(result.jsonBody), /fixture/);
   }
   assert.equal((await heartbeat()).commands.length, 0);
+});
+
+test('same-turn device_take_photo on a rover grants only its session image to each screen before turn.done', async (t) => {
+  const { buildDeviceSensoryTools } = await import('../../adapters/shared/bridge/device-tools.mjs');
+  const { store, headers, heartbeat, download, deviceId: gateway } = await fixture(t, 'screen_push');
+  const lens = (commandResults = []) => recordDeviceHeartbeat(store, { hostId: 'other', body: {
+    deviceId: 'lens', kind: 'camera', activeSession: { sessionId: 'a' }, supportedCommands: ['capture_photo'], commandResults,
+  } });
+  await lens();
+  await recordDeviceHeartbeat(store, { hostId: 'other', body: { kind: 'mobile_robot', deviceId: 'rover', mountedCameraId: 'lens' } });
+  const hubUrl = 'https://hub.example';
+  const routes = { stackchan: 'rgb565', stage: 'stage', tv: 'dlna' };
+  let uploaded;
+  const bridge = { hubUrl, async _hubApiRequest(method, path, body) {
+    const url = new URL(path, hubUrl);
+    const [, , , deviceId, , commandId] = url.pathname.split('/');
+    const req = { headers: headers('compute', 'a'), params: { deviceId, commandId }, query: url.searchParams, json: async () => body };
+    const res = method === 'POST' ? await handlePostDeviceCommand(req)
+      : deviceId ? await handleGetDeviceCommandResult(req) : await handleGetDevices(req);
+    if (method === 'POST') {
+      assert.equal(res.status, 202);
+      const { commandId, action } = res.jsonBody.command;
+      if (action === 'capture_photo') {
+        assert.equal(deviceId, 'lens');
+        assert.equal((await lens()).commands[0].commandId, commandId);
+        const upload = await handleUploadAttachment({ headers: headers('other', 'a'), params: { sessionId: 'a' },
+          json: async () => ({ memberId: 'me', filename: 'photo.jpg', mime: 'image/jpeg', dataBase64: '/9j/4AAQ/9k=' }) });
+        assert.equal(upload.status, 201);
+        uploaded = upload.jsonBody;
+        assert.match(uploaded.attachmentId, /^[a-f0-9]{24}\.jpg$/);
+        assert.equal((await store.getAttachment('me', uploaded.attachmentId)).sessionScope, 'a');
+        await lens([{ action, commandId, ok: true, frameCount: 1, sessionId: 'a', attachments: [uploaded] }]);
+      } else {
+        assert.equal(deviceId, gateway);
+        const { payload } = (await heartbeat()).commands[0];
+        assert.equal(payload.url, uploaded.url);
+        assert.equal(payload.sessionId, 'a');
+        assert.equal(payload.title, 'Preview');
+        assert.equal((await download('robot', 'a', uploaded.attachmentId)).status, 200);
+        assert.equal((await download('robot', 'b', uploaded.attachmentId)).status, 403);
+        await heartbeat([{ action, commandId, ok: true, code: 'OK', target: payload.target, route: routes[payload.target],
+          displayed: true, cleared: false, durationSec: payload.durationSec }]);
+      }
+    }
+    return { ok: res.status < 300, httpStatus: res.status, data: res.jsonBody };
+  } };
+  const tools = buildDeviceSensoryTools(bridge, { sessionId: 'a', memberId: 'me' });
+  const photo = await tools.find(t => t.name === 'device_take_photo').execute({ deviceId: 'rover' });
+  assert.equal(photo.ok, true);
+  for (const target of Object.keys(routes)) {
+    const url = (target === 'stage' ? hubUrl : '') + photo.attachments[0].url;
+    const result = await tools.find(t => t.name === 'screen_push').execute({ target, kind: 'image', url, title: 'Preview' });
+    assert.equal(result.ok, true, result.hint);
+  }
+  assert.deepEqual(await store.listMessages('a', 200), []);
+});
+
+test('ordinary uploads bind only authorized route sessions; TV never inherits message fallback', async (t) => {
+  const { store, headers, send } = await fixture(t, 'screen_push', { HUB_PUBLIC_URL: 'https://hub.example' });
+  const upload = (host, params) => handleUploadAttachment({ params, headers: headers(host, 'a'),
+    json: async () => ({ memberId: 'me', sessionId: 'a', filename: 'chat.jpg', mime: 'image/jpeg', dataBase64: '/9j/4AAQ/9k=' }) });
+  const direct = await upload('compute', { sessionId: 'a' });
+  assert.equal(direct.status, 201);
+  assert.equal((await store.getAttachment('me', direct.jsonBody.attachmentId)).sessionScope, 'a');
+  const plain = await upload('compute', {});
+  assert.equal(plain.status, 201);
+  assert.equal((await store.getAttachment('me', plain.jsonBody.attachmentId)).sessionScope, undefined);
+  assert.equal((await upload('other', { sessionId: 'a' })).status, 403);
+  assert.equal((await upload('compute', { sessionId: 'b' })).status, 403);
+  const image = { kind: 'image', target: 'tv', url: `https://hub.example${direct.jsonBody.url}` };
+  assert.equal((await send('b', image)).status, 403);
+  const denied = await send('a', { ...image, title: 'password: fixture' });
+  assert.equal(denied.jsonBody.code, 'SCREEN_SHARED_PRIVACY_BLOCKED');
+  assert.doesNotMatch(JSON.stringify(denied), /fixture/);
+  for (const url of [`${image.url}?x=1`, `${image.url}#fragment`, image.url.replace('me/', 'me/../me/'),
+    image.url.replace('https://', 'https://user@')]) assert.equal((await send('a', { ...image, url })).status, 400);
+  assert.equal((await send('a', image)).jsonBody.command.payload.url, direct.jsonBody.url);
+  const tv = await store.saveAttachment({ memberId: 'me', sessionScope: 'a', tvScoped: true,
+    filename: 'tv.jpg', mime: 'image/jpeg', buffer: Buffer.from('/9j/4AAQ/9k=', 'base64') });
+  await store.appendMessage('b', { role: 'user', attachments: [tv, direct.jsonBody] });
+  assert.equal((await send('b', { ...image, url: `/api/attachments/me/${tv.attachmentId}` })).status, 403);
+  assert.equal((await send('b', image)).status, 202);
+});
+
+test('Azure stores session scope independently of the TV-only prefix', async () => {
+  let metadata;
+  const buffer = Buffer.from('/9j/4AAQ/9k=', 'base64');
+  const { StorageSharedKeyCredential } = require('@azure/storage-blob');
+  const azure = Object.assign(Object.create(AzureStorageStore.prototype), { _ensureInit: async () => {},
+    storageCredential: new StorageSharedKeyCredential('fixture', require('node:crypto').randomBytes(32).toString('base64')),
+    blobContainer: { getBlockBlobClient: () => ({
+      uploadData: async (_, options) => { metadata = options.metadata; },
+      getProperties: async () => ({ metadata }), downloadToBuffer: async () => buffer,
+    }) } });
+  for (const tvScoped of [false, true]) {
+    const saved = await azure.saveAttachment({ memberId: 'me', filename: 'test.jpg', mime: 'image/jpeg', buffer, sessionScope: 'a', tvScoped });
+    assert.equal(saved.attachmentId.startsWith('tv_'), tvScoped);
+    assert.equal((await azure.getAttachment('me', saved.attachmentId)).sessionScope, 'a');
+    delete metadata.scopeproof;
+    assert.equal((await azure.getAttachment('me', saved.attachmentId, { metadataOnly: true })).sessionScope, tvScoped ? 'a' : undefined);
+  }
 });
 
 test('screen_push grants only the session attachment and rejects mismatched or unconfirmed receipts', async (t) => {

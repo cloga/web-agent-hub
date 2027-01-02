@@ -70,7 +70,7 @@ test('download bounds both advertised and streamed bytes and validates magic', a
 });
 
 test('attachment downloads stay at the Hub and require a matching acknowledged session', async () => {
-  const path = '/api/attachments/me/abc.png';
+  const path = `/api/attachments/${'m'.repeat(120)}/${'a'.repeat(120)}`;
   let session = 'other';
   const { fetchScreenAttachment } = createHubClient({ hubUrl: 'https://hub.example', hostToken: 'test', fetchImpl: async (target, opts) => {
     assert.equal(target, `https://hub.example${path}`);
@@ -84,7 +84,8 @@ test('attachment downloads stay at the Hub and require a matching acknowledged s
   await assert.rejects(load(path, 'current'), /DENIED/);
   await assert.rejects(load('/api/attachments/me/..', 'current'), /INVALID_URL/);
   await assert.rejects(load('/api/attachments/me/abc:123/file', 'current'), /INVALID_URL/);
-  await assert.rejects(load(`/api/attachments/me/${'a'.repeat(65)}`, 'current'), /INVALID_URL/);
+  await assert.rejects(load(`/api/attachments/me/${'a'.repeat(121)}`, 'current'), /INVALID_URL/);
+  assert.throws(() => fetchScreenAttachment(`${path}a`, 'current'), /DENIED/);
   session = 'current';
   assert.deepEqual(await load(path, 'current'), png);
 });

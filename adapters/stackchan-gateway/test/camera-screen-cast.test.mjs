@@ -201,6 +201,29 @@ test('gateway installer preserves mappings and opt-out, never imports a Hub toke
   assert.equal(source.streamPort, 19100);
 });
 
+test('gateway installer appends isolated camera instances without replacing mappings or importing Hub credentials', t => {
+  const { install, write } = installers(t);
+  const run = () => install('stackchan-gateway', '--lan-ip', lan(1));
+  const local = { CAMERA_DEVICE_ID: 'lens', CAMERA_STREAM_TOKEN: randomUUID() };
+  const eye = { CAMERA_DEVICE_ID: 'eye', CAMERA_STREAM_PORT: '19006', CAMERA_STREAM_TOKEN: randomUUID(), HUB_HOST_TOKEN: randomUUID() };
+  write('camera-device', local);
+  const initial = run();
+  write('camera-device-rover-eye', eye);
+  write('camera-device-unsafe', { ...eye, CAMERA_DEVICE_ID: 'unsafe', CAMERA_STREAM_TOKEN: eye.HUB_HOST_TOKEN });
+  write('camera-device-wan', { ...eye, CAMERA_DEVICE_ID: 'wan', CAMERA_STREAM_HOST: 'example.org' });
+  const env = run();
+  const rows = loadCameraSources(env);
+  assert.deepEqual(rows.map(r => [r.deviceId, r.streamPort]), [['lens', 18792], ['eye', 19006]]);
+  assert.ok(rows[0].token === local.CAMERA_STREAM_TOKEN && rows[1].token === eye.CAMERA_STREAM_TOKEN);
+  assert.ok(!env.STACKCHAN_CAMERA_SOURCES_JSON.includes(eye.CAMERA_STREAM_TOKEN));
+  assert.ok(env.HUB_HOST_TOKEN !== eye.HUB_HOST_TOKEN);
+  const again = run();
+  assert.equal(again.STACKCHAN_CAMERA_SOURCES_JSON, env.STACKCHAN_CAMERA_SOURCES_JSON);
+  assert.ok(loadCameraSources(again)[1].token === eye.CAMERA_STREAM_TOKEN);
+  write('stackchan-gateway', { ...initial, STACKCHAN_CAMERA_SOURCES_JSON: '[]' });
+  assert.equal(run().STACKCHAN_CAMERA_SOURCES_JSON, '[]');
+});
+
 test('installed loopback mapping feeds distinct live camera frames through screen_push to TV', async t => {
   const { install, write } = installers(t);
   const env = install('camera-device', '--host-token', randomUUID(), '--device-id', 'lens');

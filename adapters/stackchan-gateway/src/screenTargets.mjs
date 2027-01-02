@@ -38,6 +38,9 @@ function validFields(kind, card, target) {
   }
   if (kind === 'card') return validCard(card);
   const keys = Object.keys(card);
+  if (kind === 'image' && keys.length) {
+    return keys.length === 1 && keys[0] === 'title' && validCard(card) && !/[\x00-\x1f\x7f-\x9f]/.test(card.title);
+  }
   return !keys.length || (kind === 'webpage' && keys.length === 1 && keys[0] === 'title' && validCard(card));
 }
 

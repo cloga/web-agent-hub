@@ -18,6 +18,7 @@ const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { compareMessages, queuedMessageCreatedAt, queuedMessageFields } = require('./messageTableIndex');
 const { toolTelemetryProjection } = require('./toolTelemetry');
+const { attachmentSegment } = require('./attachmentScope');
 const { queuedClaimHostIds, claimFence } = require('./workOrderClaim');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
@@ -1279,10 +1280,10 @@ class MemoryStore {
     return this.blobs.get(blobKey) || null;
   }
 
-  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '', sessionScope = '' }) {
+  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '', sessionScope = '', tvScoped = false }) {
     const { mime: safeMime, ext } = validateAttachmentBuffer(buffer, mime, filename);
-    const id = `${sessionScope ? 'tv_' : ''}${crypto.randomBytes(12).toString('hex')}.${ext}`;
-    const blobKey = `attachments/${sanitizeId(memberId)}/${id}`;
+    const id = `${tvScoped === true ? 'tv_' : ''}${crypto.randomBytes(12).toString('hex')}.${ext}`;
+    const blobKey = `attachments/${attachmentSegment(memberId)}/${id}`;
     const safeName = String(filename || id).slice(0, 120);
     const safeRelPath = sanitizeRelativePath(relativePath);
     this.blobs.set(blobKey, {
@@ -1329,8 +1330,7 @@ class MemoryStore {
   }
 
   async getAttachment(memberId, attachmentId) {
-    const safeId = sanitizeId(attachmentId);
-    const blobKey = `attachments/${sanitizeId(memberId)}/${safeId}`;
+    const blobKey = `attachments/${attachmentSegment(memberId)}/${attachmentSegment(attachmentId)}`;
     return this.blobs.get(blobKey) || null;
   }
 
