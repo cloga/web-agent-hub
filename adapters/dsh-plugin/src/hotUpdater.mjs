@@ -12,6 +12,7 @@ import {
 import { http1Fetch } from '../../shared/http1Fetch.mjs';
 import { normalizeShaSet, resolveReleaseManifestUrl } from '../../shared/updateManifest.mjs';
 import { classifyUpgradeError, createUpgradeHealthTracker } from '../../shared/upgradeHealth.mjs';
+import { disposeAgentHandles } from './agentHandles.mjs';
 import {
   DSH_PLUGIN_BUNDLE_FORMAT, DSH_PLUGIN_MANIFEST_FORMAT,
   compareSemver, parseSemverTuple, readBaselineBundle, resolveBundleUrl, verifyAndExtractDshBundle,
@@ -108,7 +109,9 @@ export class DshHotUpdater {
     this.env = env;
 
     this.dshToHubSession = new Map();
+    this.sharedHandles = new Map(); // Persistent Cordis agents outlive individual runtimes.
     this.drainingRuntimes = new Map();
+    this.stoppingRuntimes = new Map();
     this.drainingTimers = new Map();
     this.drainingSessions = new Set();
     this.currentRuntime = null;
@@ -228,12 +231,22 @@ export class DshHotUpdater {
     this._syncDrainingSessionsToCurrentRuntime();
   }
 
+  async _stopRuntime(runtime, preserveSharedHandles = true) {
+    // A timeout can remove a drainer while it is still awaiting a Cordis create/resume.
+    // Plugin shutdown must join that teardown before taking the final handle snapshot.
+    if (this.stoppingRuntimes.has(runtime)) return this.stoppingRuntimes.get(runtime);
+    const pending = runtime.stop({ preserveSharedHandles });
+    this.stoppingRuntimes.set(runtime, pending);
+    try { await pending; } finally { this.stoppingRuntimes.delete(runtime); }
+  }
+
   _makeRuntimeOpts({ version, onBridgeStartError, onActiveSessions }) {
     const baseOpts = typeof this.buildRuntimeOptions === 'function' ? this.buildRuntimeOptions() : {};
     return {
       ...baseOpts,
       version,
       dshToHubSession: this.dshToHubSession,
+      sharedHandles: this.sharedHandles,
       externalDrainingSessions: new Set(this.drainingSessions),
       getUpdateStatus: () => ({ ...this.updateStatus, upgradeHealth: this.upgradeHealth.getSnapshot(), drainingCount: this.drainingRuntimes.size }),
       onUpdateRequested: () => {
@@ -274,6 +287,7 @@ export class DshHotUpdater {
   async _startExternalRelease({ releaseDir, entryRel, entryPath, version, sha256 }) {
     const resolvedEntry = entryPath || path.join(releaseDir, entryRel);
     const mod = await this.importModule(pathToFileURL(resolvedEntry).href);
+    if (this.stopped) throw new Error('DSH hot updater stopped during import.');
     if (!mod || typeof mod.startRuntime !== 'function') {
       throw new Error(`Release entry ${resolvedEntry} does not export startRuntime()`);
     }
@@ -301,7 +315,7 @@ export class DshHotUpdater {
     runtimeRef = runtime;
     if (!runtime || typeof runtime.stop !== 'function' || typeof runtime.isBusy !== 'function') {
       if (runtime && typeof runtime.stop === 'function') {
-        await runtime.stop().catch(() => {});
+        await this._stopRuntime(runtime).catch(() => {});
       }
       throw new Error(`Release v${version} startRuntime() returned invalid handle`);
     }
@@ -383,6 +397,7 @@ export class DshHotUpdater {
         this._armUpgradeCommitTimer(this.currentRuntime);
       }
     } catch (err) {
+      if (this.stopped) return;
       this.logger.error?.(`[dsh-hot-updater] failed to load cached release v${ptr.version || '?'}; falling back to built-in baseline:`, err?.message || err);
       this._recordFailedSha(ptr.sha256);
       const prevState = {
@@ -573,6 +588,7 @@ export class DshHotUpdater {
     try {
       // Pre-validate candidate ESM import before tearing down or draining the live runtime
       const mod = await this.importModule(pathToFileURL(candidate.entryPath).href);
+      if (this.stopped) return { updated: false, reason: 'stopped' };
       if (!mod || typeof mod.startRuntime !== 'function') {
         throw new Error(`Release v${candidate.version} does not export startRuntime()`);
       }
@@ -606,7 +622,7 @@ export class DshHotUpdater {
         drained = true;
         let finishDrainingOnce = false;
         const finishDrainingRuntime = async (timedOut = false) => {
-          if (finishDrainingOnce) return;
+          if (finishDrainingOnce || this.stopped) return;
           finishDrainingOnce = true;
           const timer = this.drainingTimers.get(oldRuntime);
           if (timer) {
@@ -620,7 +636,10 @@ export class DshHotUpdater {
               `[dsh-hot-updater] draining runtime exceeded ${this.drainTimeoutMs}ms; force-stopping legacy runtime.`,
             );
           }
-          await oldRuntime.stop().catch(() => {});
+          // Rollback can temporarily leave currentRuntime empty while importing its replacement.
+          const preserveSharedHandles = this.swapping || this.drainingRuntimes.size > 0
+            || Boolean(this.currentRuntime && this.currentRuntime !== oldRuntime);
+          await this._stopRuntime(oldRuntime, preserveSharedHandles).catch(() => {});
         };
         if (this.drainTimeoutMs > 0) {
           const timer = setTimeout(() => {
@@ -632,7 +651,8 @@ export class DshHotUpdater {
         oldRuntime.drain(() => finishDrainingRuntime(false));
       } else {
         if (oldRuntime) {
-          await oldRuntime.stop();
+          await this._stopRuntime(oldRuntime);
+          this.currentRuntime = null;
         }
         await this._startExternalRelease(candidate);
       }
@@ -669,6 +689,7 @@ export class DshHotUpdater {
       this.logger.info?.(`[dsh-hot-updater] hot-swapped DSH runtime to v${candidate.version} (${candidate.sha256.slice(0, 8)})${drained ? ' (old runtime draining in-flight turns)' : ''}`);
       return { updated: true, drained, version: candidate.version, sha256: candidate.sha256 };
     } catch (err) {
+      if (this.stopped) return { updated: false, reason: 'stopped' };
       this.pendingUpdate = null; this._clearIdlePoll(); this._recordFailedSha(candidate.sha256);
       const errMsg = String(err && err.message ? err.message : err);
       const classified = classifyUpgradeError(err);
@@ -697,7 +718,7 @@ export class DshHotUpdater {
         entryRel: (ptr && ptr.previousEntry) || '',
       };
       if (this.currentRuntime) {
-        await this.currentRuntime.stop().catch(() => {});
+        await this._stopRuntime(this.currentRuntime).catch(() => {});
         this.currentRuntime = null;
       }
       await this._restorePreviousOrBaseline(prevState, version, reason);
@@ -720,12 +741,15 @@ export class DshHotUpdater {
       fs.existsSync(path.join(prevState.releaseDir, prevState.entryRel))
     ) {
       try {
-        await this._startExternalRelease({
-          releaseDir: prevState.releaseDir,
-          entryRel: prevState.entryRel,
-          version: prevState.version,
-          sha256: prevState.sha256,
-        });
+        // A rejected candidate may never have displaced the previous release.
+        if (!this.currentRuntime || this.activeSha256 !== prevState.sha256) {
+          await this._startExternalRelease({
+            releaseDir: prevState.releaseDir,
+            entryRel: prevState.entryRel,
+            version: prevState.version,
+            sha256: prevState.sha256,
+          });
+        }
         this.activeSeq = restoredSeq;
         this.acceptedSeq = restoredAcceptedSeq;
         this.updateStatus.currentSeq = restoredAcceptedSeq;
@@ -744,7 +768,18 @@ export class DshHotUpdater {
         return;
       } catch {}
     }
-    if (!this.currentRuntime || (this.currentRuntime.bridge && this.currentRuntime.bridge.stopped)) this._startBaselineSync();
+    if (this.stopped) return;
+    if (!this.currentRuntime || this.currentRuntime.bridge?.stopped) {
+      try {
+        this._startBaselineSync();
+      } catch (err) {
+        if (!this.drainingRuntimes.size) {
+          await Promise.allSettled(this.stoppingRuntimes.values());
+          await disposeAgentHandles(this.sharedHandles);
+        }
+        throw err;
+      }
+    }
     this.activeSeq = 0; this.acceptedSeq = restoredAcceptedSeq; this.updateStatus.currentSeq = restoredAcceptedSeq;
     try { this._writePointer({ version: this.shellVersion, sha256: '', seq: 0, acceptedSeq: restoredAcceptedSeq, activeReleaseDir: '', entry: '', rolledBackFrom: failedVersion || '' }); } catch {}
     this.upgradeHealth.recordRollback({ stage, errorCode, restoredVersion: this.activeVersion });
@@ -761,22 +796,15 @@ export class DshHotUpdater {
     this._clearIdlePoll();
     if (this.pruneHandle) { this.pruneHandle.cancel(); this.pruneHandle = null; }
     this.pendingUpdate = null;
-    const rt = this.currentRuntime;
+    const runtimes = new Set([...this.drainingRuntimes.keys(), ...this.stoppingRuntimes.keys()]);
+    if (this.currentRuntime) runtimes.add(this.currentRuntime);
     this.currentRuntime = null;
-    if (rt && typeof rt.stop === 'function') {
-      await rt.stop().catch(() => {});
-    }
-    if (this.drainingTimers.size > 0) {
-      for (const timer of this.drainingTimers.values()) {
-        clearTimeout(timer);
-      }
-      this.drainingTimers.clear();
-    }
-    if (this.drainingRuntimes.size > 0) {
-      const draining = Array.from(this.drainingRuntimes.keys());
-      this.drainingRuntimes.clear();
-      await Promise.allSettled(draining.map((d) => (d && typeof d.stop === 'function' ? d.stop().catch(() => {}) : Promise.resolve())));
-    }
+    this.drainingRuntimes.clear();
+    for (const timer of this.drainingTimers.values()) clearTimeout(timer);
+    this.drainingTimers.clear();
+    // Stop all listeners, asks and tool registrations before disposing the shared agents once.
+    await Promise.allSettled([...runtimes].map((rt) => this._stopRuntime(rt)));
+    await disposeAgentHandles(this.sharedHandles);
     this.drainingSessions.clear();
     this.dshToHubSession.clear();
   }
