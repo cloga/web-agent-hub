@@ -46,7 +46,7 @@ test('firmware idle-only feedback owns neither conversation packets nor a future
   if (process.platform !== 'win32' || hasCompiler) compileAndRun(dir, physicalAudioProgram(patched('application.h'), source));
 });
 
-test('compiled firmware enforces IMU safety, balanced fall visuals, stable tips and shared streak limits', {
+test('compiled firmware enforces IMU safety, persistent crying tips and independent balanced shakes', {
   skip: process.platform === 'win32' && !hasCompiler ? 'runs with the host C++ compiler in Linux CI' : false,
 }, (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-physical-state-'));
@@ -65,7 +65,7 @@ int main()
     using V = FallVisual;
     PhysicalInteractionState s;
     const auto sample = [&](uint32_t t, float y, float z, bool valid = true) {
-        return s.sample(t, {0, y, z, t, valid}, t == 450);
+        return s.sample(t, {0, y, z, t, valid});
     };
     for (uint32_t t : {0u, 100u, 200u, 300u, 400u}) assert(sample(t, 0, 9.8f) == E::None);
     assert(sample(449, 0, 9.8f) == E::None);
@@ -73,7 +73,7 @@ int main()
     assert(!s.shake(450, false) && !s.poke(450));
     for (uint32_t t : {550u, 650u, 750u, 850u, 950u, 1050u}) {
         assert(sample(t, 7, 7) == E::None && s.tipped);
-        assert(s.fall_visual == V::Dizzy && !strcmp(s.fallEmotionName(), "fall_dizzy"));
+        assert(s.fall_visual == V::Cry && !strcmp(s.fallEmotionName(), "fall_cry"));
     }
     for (uint32_t t : {1150u, 1250u, 1350u, 1450u, 1550u}) assert(sample(t, 9.8f, 0) == E::None);
     assert(sample(1649, 9.8f, 0) == E::None);
@@ -83,7 +83,7 @@ int main()
     assert(sample(1750, 0, 9.8f) == E::None);
     assert(sample(1850, 0, 9.8f) == E::None);
     for (uint32_t t : {1950u, 2050u, 2150u, 2250u}) {
-        assert(s.sample(t, {0, 0, 9.8f, 1850, true}, true) == E::None);
+        assert(s.sample(t, {0, 0, 9.8f, 1850, true}) == E::None);
     }
     assert(sample(2350, 0, 9.8f) == E::None);
     assert(sample(2450, 0, 0) == E::None);
@@ -106,7 +106,7 @@ int main()
     s.expire(9200);
     assert(s.reaction == E::None && !s.fallEmotionName() && !s.shake(11199, true) && s.shake(11200, true));
 
-    // Exhaust all fair eight-flip histories, alternating triggers across the same streak.
+    // Exhaust all eight-shake histories with a tip between shakes. Tips must not affect the streak.
     int dizzy[8] = {};
     for (int bits = 0; bits < 256; ++bits) {
         PhysicalInteractionState state;
@@ -114,18 +114,9 @@ int main()
         for (int i = 0; i < 8; ++i) {
             const bool pick = (bits & (1 << i)) != 0;
             const uint32_t t = i * 10000;
-            if (i % 2 == 0) {
-                assert(state.shake(t, pick));
-                assert(!state.shake(t + 1, !pick));
-                state.expire(t + 3999);
-            } else {
-                for (uint32_t dt : {0u, 225u, 450u}) {
-                    assert(state.sample(t + dt, {0, 0, 9.8f, t + dt, true}, pick)
-                           == (dt == 450 ? E::FallTipped : E::None));
-                }
-                state.expire(t + 5000);
-                assert(!state.shake(t + 5000, !pick));
-            }
+            assert(state.shake(t, pick));
+            assert(!state.shake(t + 1, !pick));
+            state.expire(t + 3999);
             const V chosen = state.fall_visual;
             if (previous != V::None && previous == before) assert(chosen != previous);
             else assert(chosen == (pick ? V::Dizzy : V::Cry));
@@ -133,12 +124,17 @@ int main()
             dizzy[i] += chosen == V::Dizzy;
             before = previous;
             previous = chosen;
-            if (state.tipped) {
-                for (uint32_t dt : {5100u, 5350u, 5600u}) {
-                    assert(state.sample(t + dt, {0, 9.8f, 0, t + dt, true}, !pick)
-                           == (dt == 5600 ? E::FallRecovered : E::None));
-                }
-            } else state.expire(t + 4000);
+            for (uint32_t dt : {4000u, 4225u, 4450u}) {
+                assert(state.sample(t + dt, {0, 0, 9.8f, t + dt, true})
+                       == (dt == 4450 ? E::FallTipped : E::None));
+            }
+            state.expire(t + 9000);
+            assert(!state.shake(t + 9000, !pick));
+            assert(state.fall_visual == V::Cry && !strcmp(state.fallEmotionName(), "fall_cry"));
+            for (uint32_t dt : {9100u, 9350u, 9600u}) {
+                assert(state.sample(t + dt, {0, 9.8f, 0, t + dt, true})
+                       == (dt == 9600 ? E::FallRecovered : E::None));
+            }
             assert(state.fall_visual == V::None && !state.fallEmotionName());
         }
     }

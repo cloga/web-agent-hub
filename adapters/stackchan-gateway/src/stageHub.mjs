@@ -337,14 +337,23 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     return { ok: true, action, state: snapshot };
   }
 
-  function updateSubtitle({ author = '', text = '', emotion = 'neutral', seatNumber = 0, session = null } = {}) {
+  let subtitleOwner = null;
+  function updateSubtitle(
+    { author = '', text = '', emotion = 'neutral', seatNumber = 0, session = null } = {},
+    { transientOwner = null } = {},
+  ) {
+    // A late clear must not replace a newer speaker or another device's subtitle.
+    if (transientOwner && !text && subtitleOwner !== transientOwner) return { ok: true, state: getState() };
+    subtitleOwner = text ? transientOwner : null;
     const nextSubtitle = {
       author: String(author || ''), text: String(text || ''),
       emotion: String(emotion || 'neutral'), seatNumber: Number(seatNumber || 0) || 0,
     };
     state.subtitle = nextSubtitle;
     if (session !== null && session !== undefined) state.session = session;
-    if ((state.kind === 'idle' || (state.kind === 'werewolf' && (!state.werewolf || state.werewolf.phase === 'finished'))) && nextSubtitle.text) {
+    const finishedGame = state.kind === 'werewolf' && (!state.werewolf || state.werewolf.phase === 'finished');
+    if (transientOwner && !nextSubtitle.text && state.kind === 'subtitle') state.kind = 'idle';
+    if ((state.kind === 'idle' || (!transientOwner && finishedGame)) && nextSubtitle.text) {
       if (state.kind === 'werewolf') state.werewolf = null;
       state.kind = 'subtitle';
     }
@@ -374,6 +383,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     if (preview?.onRevoke) revokePreview();
     state.kind = 'werewolf';
     if (speakerInfo?.subtitle) {
+      subtitleOwner = null;
       state.subtitle = {
         author: String(speakerInfo.speakingAuthor || ''), text: String(speakerInfo.subtitle),
         emotion: String(speakerInfo.emotion || 'neutral'), seatNumber: Number(speakerInfo.speakingSeatNumber || 0) || 0,
