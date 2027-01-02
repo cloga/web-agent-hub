@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { STACKCHAN_SCREEN, STACKCHAN_CAPTURE_PREVIEW_SEC } from '../src/screenDuration.mjs';
 
 const marker = 'STACKCHAN_SCREEN_IMAGE_V1';
 const method = 'void StackChanAvatarDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image)';
 
 const preview = `${method}
 {
-    SetTimedPreview(std::move(image), 6000);
+    SetTimedPreview(std::move(image), ${STACKCHAN_CAPTURE_PREVIEW_SEC * 1000});
 }
 
 bool StackChanAvatarDisplay::SetTimedPreview(std::unique_ptr<LvglImage> image, int duration_ms, bool expiry)
@@ -14,7 +15,7 @@ bool StackChanAvatarDisplay::SetTimedPreview(std::unique_ptr<LvglImage> image, i
     DisplayLockGuard lock(this);
     if (!preview_image_ || !preview_timer_) return false;
     // An old timer callback can already be waiting on the display lock.
-    if (expiry && esp_timer_is_active(preview_timer_)) return true;
+    if (expiry && (esp_timer_is_active(preview_timer_) || esp_timer_get_time() < preview_deadline_us_)) return true;
     if (!image) {
         esp_timer_stop(preview_timer_);
         preview_deadline_us_ = 0;
@@ -23,14 +24,15 @@ bool StackChanAvatarDisplay::SetTimedPreview(std::unique_ptr<LvglImage> image, i
         preview_image_cached_.reset();
         return true;
     }
-    const int64_t timeout = std::clamp(duration_ms, 3000, 120000) * 1000LL;
+    const int64_t timeout = std::clamp(duration_ms, ${STACKCHAN_SCREEN.min * 1000}, ${STACKCHAN_SCREEN.max * 1000}) * 1000LL;
     esp_timer_stop(preview_timer_);
+    const int64_t deadline = esp_timer_get_time() + timeout;
     if (esp_timer_start_once(preview_timer_, timeout) != ESP_OK) {
         if (preview_deadline_us_) esp_timer_start_once(preview_timer_,
             std::max<int64_t>(1, preview_deadline_us_ - esp_timer_get_time()));
         return false;
     }
-    preview_deadline_us_ = esp_timer_get_time() + timeout;
+    preview_deadline_us_ = deadline;
     auto img_dsc = image->image_dsc();
     lv_image_set_src(preview_image_, img_dsc);
     preview_image_cached_ = std::move(image);
@@ -102,7 +104,7 @@ bool stackchan_show_image(const std::string& url, int duration_ms, bool clear)
 const tool = `
     mcp_server.AddTool("self.screen.show_image", "Preview a one-use LAN RGB565 frame or clear it.",
         PropertyList({Property("url", kPropertyTypeString, std::string("")),
-                      Property("duration_ms", kPropertyTypeInteger, 15000),
+                      Property("duration_ms", kPropertyTypeInteger, ${STACKCHAN_SCREEN.defaultSec * 1000}),
                       Property("clear", kPropertyTypeBoolean, false)}),
         [](const PropertyList& p) -> ReturnValue {
             return stackchan_show_image(p["url"].value<std::string>(), p["duration_ms"].value<int>(),

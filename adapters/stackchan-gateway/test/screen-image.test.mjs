@@ -7,6 +7,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { Readable } from 'node:stream';
 import { createFrameStore, createScreenImage, encodeFrame, convertImage, loadImage, publicAddress } from '../src/screenImage.mjs';
+import { createScreenTargets } from '../src/screenTargets.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
 import { createGatewayHttpHandler } from '../src/httpHelpers.mjs';
 import { createHttpControlClient, MCP_TOOLS } from '../src/mcpServer.mjs';
@@ -262,13 +263,13 @@ test('rolling image preview uses the preserved WebSocket and its one-use LAN fra
     }
     return new EventEmitter();
   });
-  assert.deepEqual(await show({ url: publicUrl, durationSec: 37, deviceId: 'blue' }),
-    { ok: true, displayed: true, cleared: false, durationSec: 37 });
+  assert.deepEqual(await show({ url: publicUrl, durationSec: 30, deviceId: 'blue' }),
+    { ok: true, displayed: true, cleared: false, durationSec: 30 });
   assert.equal((await show({ clear: true, deviceId: 'blue' })).cleared, true);
   assert.deepEqual(previews, [
-    { clear: false, duration: 15000, hasFrame: true },
-    { clear: false, duration: 37000, hasFrame: true },
-    { clear: true, duration: 15000, hasFrame: false },
+    { clear: false, duration: 10000, hasFrame: true },
+    { clear: false, duration: 30000, hasFrame: true },
+    { clear: true, duration: 10000, hasFrame: false },
   ]);
   assert.deepEqual(sessions, ['active', 'active', 'authorized']);
   assert.deepEqual(backends, ['blue', 'blue', 'blue', 'blue', 'green', 'blue', 'blue', 'blue']);
@@ -404,7 +405,7 @@ test('only confirmed firmware success displays; legacy, corrupt and negative rec
       assert.equal(name, 'self.screen.show_image');
       if (args.clear) assert.equal(args.url, undefined);
       else {
-        assert.equal(args.duration_ms, 15000);
+        assert.equal(args.duration_ms, 10000);
         assert.match(args.url, /^http:\/\/192\.168\.1\.2:18790\/screen-image\/[a-f0-9]{48}$/);
         assert.equal(fetchFrame(gateway, args.url.split('/').at(-1)).data.length, 153612);
       }
@@ -422,8 +423,125 @@ test('only confirmed firmware success displays; legacy, corrupt and negative rec
   assert.equal((await broken.showImage({ url })).code, 'IMAGE_INVALID_DATA');
 });
 
+function previews(t, respond = () => true) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const devices = ['a', 'b'].map(id => ({ id, conn: { req }, mcpTools: new Set(['self.screen.show_image']) }));
+  const calls = [], warnings = [];
+  const selectTargetDevices = id => devices.filter(d => !id || d.id === id);
+  const screenImage = createScreenImage({
+    selectTargetDevices, load: () => png, convert: () => Buffer.alloc(153612),
+    retryDelaysMs: [10, 20], logger: { warn: (...args) => warnings.push(args) },
+    callDeviceMcp(device, _tool, args) {
+      calls.push([device.id, args.clear ? 'clear' : args.duration_ms]);
+      return respond(args);
+    },
+  });
+  const screens = createScreenTargets({ screenImage, selectTargetDevices, showImage: screenImage.showImage });
+  t.after(() => { screenImage.close(); return screens.close(); });
+  const tick = async ms => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)); };
+  return { devices, calls, warnings, screenImage, screens, tick };
+}
+
+test('small-screen leases expire independently, ignore stale generations and do not hold rolling drain', async t => {
+  const { devices, calls, screenImage, screens, tick } = previews(t);
+  assert.equal((await screens.push({ target: 'stackchan', kind: 'image', deviceId: 'a', url })).durationSec, 10);
+  screenImage.trackExternalPreview(devices[1]);
+  assert.equal(screens.isActive(), false);
+  await tick(6499);
+  assert.deepEqual(calls, [['a', 10000]]);
+  await tick(1);
+  assert.deepEqual(calls.at(-1), ['b', 'clear']);
+  await screenImage.showImage({ deviceId: 'a', url, durationSec: 30 });
+  await tick(4000);
+  assert.equal(calls.length, 3);
+  await screens.interrupt('a');
+  await tick(30000);
+  assert.deepEqual(calls.slice(2), [['a', 30000], ['a', 'clear']]);
+  assert.equal((await screenImage.showImage({ deviceId: 'a', url, durationSec: 31 })).code, 'IMAGE_INVALID_PARAMS');
+});
+
+test('interrupt and explicit clear join one serialized clear after a late display, including transient busy', async t => {
+  const sent = Promise.withResolvers(), ack = Promise.withResolvers();
+  let attempts = 0;
+  const { calls, screenImage, screens, tick, warnings } = previews(t, args => {
+    if (!args.clear) { sent.resolve(); return ack.promise; }
+    if (++attempts === 1) throw new Error('IMAGE_BUSY');
+    return attempts === 3;
+  });
+  const showing = screenImage.showImage({ deviceId: 'a', url });
+  await sent.promise;
+  const stopped = screens.interrupt('a');
+  const clear = screenImage.showImage({ deviceId: 'a', clear: true });
+  assert.equal(calls.length, 1);
+  ack.resolve(true);
+  assert.equal((await showing).ok, false);
+  await tick(0);
+  assert.equal(attempts, 1);
+  await tick(10);
+  assert.equal(attempts, 2);
+  await tick(20);
+  assert.equal((await clear).cleared, true);
+  await stopped;
+  await tick(60000);
+  assert.equal(attempts, 3);
+  assert.deepEqual(warnings, []);
+});
+
+test('a newer frame fences a queued clear and a disconnected socket cannot clear its replacement', async t => {
+  const sent = Promise.withResolvers(), ack = Promise.withResolvers();
+  const { devices, calls, screenImage, screens, tick } = previews(t, args => {
+    if (args.clear) return true;
+    sent.resolve();
+    return ack.promise;
+  });
+  const old = screenImage.showImage({ deviceId: 'a', url });
+  await sent.promise;
+  const stopped = screens.interrupt('a');
+  const next = screenImage.showImage({ deviceId: 'a', url, durationSec: 3 });
+  ack.resolve(true);
+  assert.equal((await old).ok, false);
+  await stopped;
+  assert.equal((await next).ok, true);
+  assert.deepEqual(calls, [['a', 10000], ['a', 3000]]);
+  await screens.interrupt('a', false);
+  devices[0] = { ...devices[0] };
+  screenImage.trackExternalPreview(devices[0]);
+  await tick(3500);
+  assert.equal(calls.length, 2);
+  await tick(3000);
+  assert.deepEqual(calls.slice(2), [['a', 'clear']]);
+});
+
+test('expiry retries are bounded and redacted; replacement, disconnect and close cancel retries', async t => {
+  const { devices, calls, screenImage, screens, tick, warnings } = previews(t, args => {
+    if (args.clear) throw new Error('sensitive URL');
+    return true;
+  });
+  await screenImage.showImage({ deviceId: 'a', url, durationSec: 3 });
+  await tick(3500);
+  assert.deepEqual(calls.at(-1), ['a', 'clear']);
+  await tick(10);
+  assert.equal(warnings.length, 0);
+  await tick(20);
+  await tick(60000);
+  assert.equal(calls.length, 4);
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(JSON.stringify(warnings), /sensitive/);
+  for (const stop of [() => screenImage.showImage({ deviceId: 'a', url }), () => screens.interrupt('a', false), () => screenImage.close()]) {
+    screenImage.trackExternalPreview(devices[0]);
+    await tick(6500);
+    await stop();
+    const count = calls.length;
+    await tick(1000);
+    assert.equal(calls.length, count);
+  }
+  await tick(60000);
+  assert.equal(warnings.length, 1);
+});
+
 test('stdio advertises robot.show_image and forwards only to authenticated control', async () => {
-  assert.ok(MCP_TOOLS.some((tool) => tool.name === 'robot.show_image'));
+  const tool = MCP_TOOLS.find(tool => tool.name === 'robot.show_image');
+  assert.deepEqual(tool.inputSchema.properties.durationSec, { type: 'integer', minimum: 3, maximum: 30, default: 10 });
   const client = createHttpControlClient({ controlToken: 'test', fetchImpl: async (path, init) => {
     assert.ok(path.endsWith('/control/show-image'));
     assert.equal(init.headers.Authorization, 'Bearer test');

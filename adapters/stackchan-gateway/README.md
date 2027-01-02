@@ -214,7 +214,7 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 | `robot.bind_session` | Bind/switch target Hub session (`sessionId`, optional `alias`) |
 | `robot.speak` | Proactively speak text on connected device(s) (`text`, `emotion`, `style`, `deviceId`) |
 | `robot.capture_photo` | Sample/trigger camera frames and optionally upload/send turn (`seconds`, `maxFrames`, `sessionId`, `uploadToHub`, `prompt`) |
-| `robot.show_image` | `POST /control/show-image`: preview a public HTTP(S) image or an authorized active-session `/api/attachments/member/id`. `durationSec` 3–120 (default 15), or `{ "clear": true }`. |
+| `robot.show_image` | `POST /control/show-image`: preview a public HTTP(S) image or an authorized active-session `/api/attachments/member/id`. `durationSec` 3–30 (default 10), or `{ "clear": true }`. |
 | `robot.emote_move` | Update avatar emotion and pan/tilt servos (`emotion`, `pan`, `tilt`, `deviceId`) |
 | `robot.bind_werewolf` | Bind to a Hub Werewolf game (`gameId`, optional `autoStep`, `seedExisting`, `preferHubTts`) |
 | `robot.unbind_werewolf` | Unbind from the active Werewolf game and stop polling |
@@ -231,6 +231,8 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 
 Hub `device_show_image` waits for firmware confirmation. Keep the original Markdown image/link in the web reply; the preview is temporary. Requires a direct LAN gateway, ffmpeg and firmware with `self.screen.show_image` (built with the HUD patch). For devices connecting via mDNS behind the supervisor, configure the gateway LAN URL with its private IPv4 address and external port.
 
+Small-screen previews return to the avatar on expiry, listening, wake or a new photo. Device-triggered photos preview for 6 seconds; sampling a stream does not start a preview. The gateway backs up the firmware timer after 500 ms and retries failed clears on the same connection. Legacy devices without `self.screen.show_image` rely on firmware expiry. Replacing a preview or disconnecting cancels its pending retries.
+
 **Unified previews (`screen_push`).** DSH and Copilot can request `{"target":"stage","kind":"card","title":"Status","bullets":["Ready"]}`. Always choose one target explicitly; never redirect a failed request to `tv`. Use `kind: "image"` with `url` (public image or current-session attachment), `kind: "card"` with title, subtitle, `markdown` or `body`, bullets, footer and optional `light`/`dark` theme, or `kind: "clear"` / `clear: true`. `deviceId` selects the gateway. Only TV accepts `playerEntityId`.
 
 For a public summary use `{"target":"stage","kind":"webpage","url":"https://public.example/report"}` with optional `title` and `durationSec`. The gateway accepts only public HTTP(S) HTML or plain text (1 MiB, three redirects, ten seconds including the optional TV thumbnail). It extracts a title, final domain and up to 480 characters of description or lead text. Stage keeps the original public link as text. TV receives only a locally rendered JPEG; it never opens the page. A blocked or unusable thumbnail is omitted.
@@ -241,7 +243,7 @@ Both adapters expose the tool on direct sensory turns (including readonly). For 
 
 | Target | Duration (seconds) | Delivery evidence |
 | --- | --- | --- |
-| `stackchan` | 3–120, default 15 | Firmware acknowledges the same single-use RGB565 frame or clear as `device_show_image`. |
+| `stackchan` | 3–30, default 10 | Firmware acknowledges the same single-use RGB565 frame or clear as `device_show_image`. |
 | `tv` | 5–600, default 60 | Home Assistant accepts JPEG playback on a discovered DLNA renderer, without ADB. Configure a direct HTTP gateway LAN URL with a numeric private IPv4 host and external port. LAN-only HEAD/GET expires after at most 60 seconds. Clear revokes the frame and requests media stop. |
 | `stage` | 5–600, default 60 | A connected Stage client receives a state broadcast. Images use authenticated temporary media, not the source URL. Cards use the existing Markdown view and its theme. |
 
@@ -255,7 +257,7 @@ For `CAMERA_STREAM_UNAVAILABLE`, check the gateway journal for `cause=`: `unregi
 
 | Camera target | Duration (seconds) | Actual delivery |
 | --- | --- | --- |
-| `stackchan` | 3–120 (15) | `snapshot`, or `snapshot_refresh` with integer `refreshSec` 3–15. A new conversation, photo, disconnect or clear ends refresh. |
+| `stackchan` | 3–30 (10) | `snapshot`, or `snapshot_refresh` with integer `refreshSec` 3–15. The deadline includes first-frame latency and never resets on refresh. A new conversation, photo, disconnect or clear ends refresh. |
 | `stage` | 5–1800 (300) | `live_mjpeg` through an authenticated temporary Stage URL. The last viewer leaving ends the stream. |
 | `tv` | 15–1800 (300) | `live_hls` by default, or `live_mpegts` with `streamFormat: "mpegts"`. Requires local ffmpeg with libx264 and a reachable LAN DLNA renderer. |
 

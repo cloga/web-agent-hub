@@ -1294,6 +1294,13 @@ test('Abort diagnostics & capturePhoto guard: spurious listen:start ignored duri
   dev.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000 } });
   await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.method === 'initialize');
 
+  const tools = await dev.waitForJson(m => m.payload?.method === 'tools/list');
+  dev.sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id: tools.payload.id, result: { tools: [{ name: 'self.screen.show_image' }] } } });
+  const confirmClear = async () => {
+    const call = await dev.waitForJson(m => m.payload?.params?.name === 'self.screen.show_image', 1000);
+    assert.equal(call.payload.params.arguments.clear, true);
+    dev.sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id: call.payload.id, result: true } });
+  };
   const pushVisionFrame = async () => {
     const res = await fetch(`http://127.0.0.1:${addr.port}/vision/explain`, {
       method: 'POST',
@@ -1329,6 +1336,7 @@ test('Abort diagnostics & capturePhoto guard: spurious listen:start ignored duri
 
   // 2. Normal listen:start AFTER capturePhoto completes MUST still abort active turn and record lastAbortReason='listen_start'
   dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  await confirmClear();
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(stopTurnCalls.length, 1);
   assert.deepEqual(stopTurnCalls[0], { sessionId: 's_photo_guard', reason: 'voice_barge_in', turnId: 't_photo_1' });
@@ -1348,6 +1356,7 @@ test('Abort diagnostics & capturePhoto guard: spurious listen:start ignored duri
   await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.camera.take_photo');
 
   dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  await confirmClear();
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(stopTurnCalls.length, 2, 'explicit abort during capturePhoto must still call hubClient.stopTurn');
   assert.equal(lastTurnAborted, true, 'explicit abort during capturePhoto must still abort active turn');

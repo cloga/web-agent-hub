@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createCameraSourceRegistry } from './cameraSourceRegistry.mjs';
+import { STACKCHAN_SCREEN } from './screenDuration.mjs';
 
 const failure = code => ({ ok: false, code });
 const cameraError = err => failure(/^CAMERA_[A-Z_]+$/.test(err?.message) ? err.message : 'CAMERA_STREAM_UNAVAILABLE');
@@ -10,37 +11,37 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
   let current;
   let closed = false;
 
-  async function interrupt(deviceId, clear = true) {
+  function interrupt(deviceId, clear = true) {
     const run = small;
     if (!run || (deviceId && run.deviceId && run.deviceId !== deviceId)) return;
-    if (run.stopping) return run.stopping;
+    small = null;
     clearTimeout(run.timer);
     clearTimeout(run.expiry);
     run.controller.abort();
-    run.stopping = (async () => {
-      await run.pending;
-      if (clear && run.shown) {
-        const result = await screenImage.showImage({ deviceId: run.deviceId, clear: true });
-        if (!result.ok) logger.warn?.('[screen_push] IMAGE_CLEAR_FAILED');
-      }
-      if (small === run) small = null;
-    })();
-    return run.stopping;
+    if (clear && run.submitted) return screenImage.interrupt(run.deviceId);
   }
 
   async function displaySmall({ deviceId, refreshSec, durationSec }, source) {
-    await interrupt();
-    if (closed || small) return failure('IMAGE_BUSY');
+    if (closed) return failure('IMAGE_BUSY');
     const targets = options.selectTargetDevices?.(deviceId);
     if (targets && targets.length !== 1) return failure(targets.length ? 'IMAGE_INVALID_PARAMS' : 'IMAGE_DEVICE_OFFLINE');
-    const run = small = { deviceId: targets?.[0]?.id ?? deviceId, controller: new AbortController() };
+    // The display coordinator serializes against the old clear. Do not leave a gap
+    // where a wake or disconnect cannot cancel the incoming run.
+    if (small) void interrupt();
+    const run = small = { deviceId: targets?.[0]?.id ?? deviceId, controller: new AbortController(),
+      until: Date.now() + durationSec * 1000 };
     const { signal } = run.controller;
+    run.expiry = setTimeout(() => {
+      if (small === run) void interrupt(run.deviceId);
+    }, durationSec * 1000);
+    run.expiry.unref();
     async function render() {
       try {
         const { frame } = await source.open(false, signal);
         if (signal.aborted) return failure('IMAGE_DEVICE_OFFLINE');
-        const remaining = run.until ? Math.floor((run.until - Date.now()) / 1000) : durationSec;
-        if (remaining < 3) return failure('IMAGE_TIMEOUT');
+        const remaining = Math.ceil((run.until - Date.now()) / 1000);
+        if (remaining < STACKCHAN_SCREEN.min) return failure('IMAGE_TIMEOUT');
+        run.submitted = true;
         return await screenImage.showImage({ deviceId: run.deviceId, durationSec: remaining }, () => frame, signal);
       } catch (err) {
         return cameraError(err);
@@ -48,29 +49,25 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
     }
     async function refresh() {
       if (signal.aborted) return;
-      const result = await (run.pending = render());
+      const result = await render();
       if (signal.aborted) return;
       if (!result.ok) {
         logger.warn?.('[screen_push] CAMERA_REFRESH_FAILED');
-        return interrupt();
+        return interrupt(run.deviceId);
       }
       schedule();
     }
     function schedule() {
-      if (refreshSec && Date.now() + (refreshSec + 3) * 1000 <= run.until) {
+      if (refreshSec && Date.now() + (refreshSec + STACKCHAN_SCREEN.min) * 1000 <= run.until) {
         run.timer = setTimeout(refresh, refreshSec * 1000);
         run.timer.unref();
       }
     }
-    const result = await (run.pending = render());
-    run.shown = result.ok;
+    const result = await render();
     if (signal.aborted) return failure('IMAGE_DEVICE_OFFLINE');
-    if (!result.ok) { small = null; return result; }
-    run.until = Date.now() + durationSec * 1000;
-    run.expiry = setTimeout(() => void interrupt(), durationSec * 1000);
-    run.expiry.unref();
+    if (!result.ok) { interrupt(run.deviceId, false); return result; }
     schedule();
-    return { ...result, cameraDeviceId: source.cameraDeviceId, mode: refreshSec ? 'snapshot_refresh' : 'snapshot' };
+    return { ...result, durationSec, cameraDeviceId: source.cameraDeviceId, mode: refreshSec ? 'snapshot_refresh' : 'snapshot' };
   }
 
   function release(run) {
@@ -165,7 +162,7 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
   function close() {
     closed = true;
     stopStage();
-    return interrupt();
+    interrupt(undefined, false);
   }
   return { cast, serveStage, interrupt, stopStage, close, isActive: () => Boolean(small || current) };
 }

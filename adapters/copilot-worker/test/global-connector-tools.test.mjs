@@ -38,6 +38,7 @@ test('readonly screen_push requires an advertised command, an explicit target an
   } };
   const tool = buildGlobalConnectorTools(bridge, { sessionId: 'current' }).find((item) => item.name === name);
   const args = { target: 'tv', kind: 'card', title: 'Summary' };
+  assert.equal((await tool.execute({ ...args, target: 'stackchan', durationSec: 31 })).code, 'SCREEN_INVALID_PARAMS');
   assert.equal((await tool.execute({ clear: true })).code, 'SCREEN_INVALID_PARAMS');
   assert.equal((await tool.execute(args)).code, 'GATEWAY_COMMAND_UNSUPPORTED');
   assert.equal(posts.length, 0);
@@ -101,9 +102,10 @@ test('screen tool checks the gateway and waits for positive firmware evidence, n
   assert.equal((await tool.execute({ url })).ok, false);
   receipt = { ok: false, code: 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED' };
   assert.match((await tool.execute({ url })).hint, /OTA.*不能声称已上屏/);
-  receipt = { ok: true, displayed: true, durationSec: 15 };
+  assert.equal((await tool.execute({ url, durationSec: 31 })).code, 'IMAGE_INVALID_PARAMS');
+  receipt = { ok: true, displayed: true, durationSec: 10 };
   assert.match((await tool.execute({ url })).hint, /原图 Markdown/);
-  assert.deepEqual(posts.at(-1), { action: name, sessionId: 'current', payload: { url, durationSec: 15 } });
+  assert.deepEqual(posts.at(-1), { action: name, sessionId: 'current', payload: { url, durationSec: 10 } });
   receipt = { ok: true, cleared: true };
   assert.equal((await tool.execute({ clear: true })).ok, true);
   assert.deepEqual(posts.at(-1).payload, { clear: true });

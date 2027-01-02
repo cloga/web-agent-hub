@@ -225,7 +225,7 @@ export function createStackChanGateway(options = {}) {
 
   async function capturePhoto(args = {}) {
     const { seconds = 15, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', signal } = args;
-    await screens.interrupt(deviceId);
+    await screens.interrupt(selectTargetDevices(deviceId)[0]?.id ?? deviceId);
     const { maxFrames, sourceMode } = normalizePhotoSamplingOptions(args);
     const timeoutMs = Math.max(200, Math.min(12_000, Number(args.timeoutMs) || 12_000));
     let frames = [], triggeredDeviceCapture = false;
@@ -241,7 +241,10 @@ export function createStackChanGateway(options = {}) {
       targets[0].capturingPhotoCount = (targets[0].capturingPhotoCount || 0) + 1;
       try {
         triggeredDeviceCapture = hardwareCtrl.requestMcpPhoto(targets[0], question || prompt);
-        if (triggeredDeviceCapture) frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs, deviceId: targets[0].id, signal });
+        if (triggeredDeviceCapture) {
+          screenImage.trackExternalPreview(targets[0]);
+          frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs, deviceId: targets[0].id, signal });
+        }
       } finally {
         targets[0].capturingPhotoCount = Math.max(0, (targets[0].capturingPhotoCount || 1) - 1);
       }
@@ -253,6 +256,7 @@ export function createStackChanGateway(options = {}) {
       targets[0].capturingPhotoCount = (targets[0].capturingPhotoCount || 0) + 1;
       try {
         targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
+        screenImage.trackExternalPreview(targets[0]);
         frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs: Math.min(timeoutMs, 3000), deviceId: targets[0].id, signal });
       } finally {
         targets[0].capturingPhotoCount = Math.max(0, (targets[0].capturingPhotoCount || 1) - 1);
@@ -423,11 +427,10 @@ export function createStackChanGateway(options = {}) {
   }
 
   const screenImage = createScreenImage({
-    selectTargetDevices, callDeviceMcp: hardwareCtrl.callDeviceMcp, lanUrl, externalPort,
+    selectTargetDevices, callDeviceMcp: hardwareCtrl.callDeviceMcp, lanUrl, externalPort, logger,
     fetchAttachment: hubClient.fetchScreenAttachment,
   });
   async function showImage({ __drainForwarded, ...payload } = {}) {
-    await screens.interrupt(payload.deviceId, false);
     if (!__drainForwarded && !selectTargetDevices(payload.deviceId).length) {
       try {
         const result = await forwardDeviceControl('/control/show-image', payload.deviceId, payload);
@@ -437,7 +440,7 @@ export function createStackChanGateway(options = {}) {
         return { ok: false, code: err?.statusCode === 503 ? 'IMAGE_DEVICE_OFFLINE' : 'IMAGE_DEVICE_FAILED' };
       }
     }
-    return screenImage.showImage(payload);
+    return screens.showLocalImage(payload);
   }
 
   const screens = createScreenTargets({
@@ -447,7 +450,7 @@ export function createStackChanGateway(options = {}) {
     fetchAttachment: hubClient.fetchScreenAttachment, logger,
   });
   const handleHttpRequest = createGatewayHttpHandler({
-    screenImage, screens,
+    screenImage: { serve: screenImage.serve, showImage: screens.showLocalImage }, screens,
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     isDraining: () => draining, forwardDeviceControl,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant, weatherGet: weatherLocation.weatherGet, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
@@ -521,7 +524,7 @@ export function createStackChanGateway(options = {}) {
     wss.close({ reason: closeReason });
     pendingTurnRecovery.close();
     backgroundTurnWatcher.stop();
-    devices.clear(); screenImage.close(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
+    devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve()); httpServer.closeIdleConnections?.(); httpServer.closeAllConnections?.();
   });

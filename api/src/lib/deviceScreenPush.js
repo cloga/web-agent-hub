@@ -1,7 +1,7 @@
 'use strict';
 
 const { isIP } = require('node:net');
-const { screenPayload, isScreenImageFailure } = require('./deviceScreenImage');
+const { STACKCHAN_SCREEN, validScreenDuration, screenPayload, isScreenImageFailure } = require('./deviceScreenImage');
 
 const routes = new Map([['stackchan', 'rgb565'], ['tv', 'dlna'], ['stage', 'stage']]);
 const failures = new Set([
@@ -19,8 +19,8 @@ const modes = { stackchan: ['snapshot', 'snapshot_refresh'], stage: ['snapshot',
 const cameraId = (id) => typeof id === 'string' && /^[\w.-]{1,80}$/.test(id) && !isIP(id);
 
 function validDuration(target, seconds, camera = false) {
+  if (target === 'stackchan') return validScreenDuration(seconds);
   if (!Number.isInteger(seconds)) return false;
-  if (target === 'stackchan') return seconds >= 3 && seconds <= 120;
   return seconds >= (camera && target === 'tv' ? 15 : 5) && seconds <= (camera ? 1800 : 600);
 }
 
@@ -99,7 +99,7 @@ function screenPushPayload(input) {
     if (Object.keys(content).length) return invalid;
     return { ok: true, payload: { ...payload, clear: true } };
   }
-  payload.durationSec = durationSec ?? (target === 'stackchan' ? 15 : kind === 'camera' ? 300 : 60);
+  payload.durationSec = durationSec ?? (target === 'stackchan' ? STACKCHAN_SCREEN.defaultSec : kind === 'camera' ? 300 : 60);
   if (kind === 'camera') {
     const { cameraDeviceId: id, refreshSec, streamFormat, ...extra } = content;
     if (Object.keys(extra).length || (id !== undefined && (typeof id !== 'string' || !/^[\p{L}\p{N}_.: -]{1,80}$/u.test(id)

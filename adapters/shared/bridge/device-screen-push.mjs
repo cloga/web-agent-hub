@@ -1,4 +1,5 @@
 import { redactToolOutputSecrets } from '../toolGuards.mjs';
+import { STACKCHAN_SCREEN } from './device-screen-image.mjs';
 
 const routes = new Map([['stackchan', 'rgb565'], ['tv', 'dlna'], ['stage', 'stage']]);
 const text = (maxLength) => ({ type: 'string', minLength: 1, maxLength });
@@ -72,14 +73,14 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
       streamFormat: { type: 'string', enum: ['hls', 'mpegts'], description: 'TV camera only; defaults to hls.' },
       url: text(2048), ...card,
       clear: { type: 'boolean' },
-      durationSec: { type: 'integer', minimum: 3, maximum: 1800, description: 'StackChan: 3–120 (15); TV and Stage: 5–600 (60); camera: TV 15–1800, Stage 5–1800 (300).' },
+      durationSec: { type: 'integer', minimum: STACKCHAN_SCREEN.min, maximum: 1800, description: 'StackChan: 3–30 (10); TV and Stage: 5–600 (60); camera: TV 15–1800, Stage 5–1800 (300).' },
       deviceId: { ...text(128), description: 'Optional gateway device selector.' },
       playerEntityId: { ...text(255), description: 'Optional Home Assistant DLNA selector for tv only.' },
     } },
     async execute(args = {}) {
       const { deviceId, ...payload } = args || {};
       const { target, playerEntityId, kind = payload.clear === true ? 'clear' : undefined, clear = kind === 'clear',
-        durationSec = target === 'stackchan' ? 15 : kind === 'camera' ? 300 : 60, ...content } = payload;
+        durationSec = target === 'stackchan' ? STACKCHAN_SCREEN.defaultSec : kind === 'camera' ? 300 : 60, ...content } = payload;
       const route = routes.get(target);
       const fail = (code) => ({ ok: false, target: route ? target : '', route: route || '', displayed: false, cleared: false,
         durationSec: 0, code, error: code, hint: '未确认执行成功，请说明原因，不要自动改投其他屏幕。' });
@@ -87,12 +88,13 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
         || (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId || deviceId !== deviceId.trim() || deviceId.length > 128))
         || (playerEntityId !== undefined && (target !== 'tv' || typeof playerEntityId !== 'string'
           || playerEntityId.length > 255 || !/^media_player\.[a-z0-9_]+$/.test(playerEntityId)))
-        || !Number.isInteger(durationSec) || (target === 'stackchan' ? durationSec < 3 || durationSec > 120
+        || !Number.isInteger(durationSec) || (target === 'stackchan' ? durationSec < STACKCHAN_SCREEN.min || durationSec > STACKCHAN_SCREEN.max
           : durationSec < (kind === 'camera' && target === 'tv' ? 15 : 5) || durationSec > (kind === 'camera' ? 1800 : 600))) {
         return fail('SCREEN_INVALID_PARAMS');
       }
       if (target === 'tv' && Object.values(content).flat().some(sensitive)) return fail('SCREEN_SHARED_PRIVACY_BLOCKED');
       if (kind === 'webpage' && sensitive(content.url)) return fail('SCREEN_INVALID_PARAMS');
+      if (target === 'stackchan' && !clear) payload.durationSec = durationSec;
       const receipt = await dispatch('screen_push', deviceId, payload);
       if (receipt.ok !== true) {
         if (receipt.code === 'CAMERA_AMBIGUOUS') return { ...fail(receipt.code), hint: '请先向用户确认摄像头，不要自动选择。',

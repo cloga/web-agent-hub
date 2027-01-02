@@ -1,3 +1,5 @@
+import { STACKCHAN_SCREEN } from './screenDuration.mjs';
+
 const visionWatchInput = {
   quality: { type: 'integer', minimum: 15, maximum: 60, default: 45 },
   mode: { type: 'string', enum: ['local_only', 'hybrid', 'vlm'], default: 'hybrid' },
@@ -57,7 +59,8 @@ export const MCP_TOOLS = Object.freeze([
     description: 'Display a public image URL or current-session /api/attachments/member/id on StackChan. Keep the original link in chat; only claim success on confirmation.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       url: { type: 'string', maxLength: 2048 }, deviceId: { type: 'string' },
-      durationSec: { type: 'integer', minimum: 3, maximum: 120, default: 15 }, clear: { type: 'boolean' },
+      durationSec: { type: 'integer', minimum: STACKCHAN_SCREEN.min, maximum: STACKCHAN_SCREEN.max, default: STACKCHAN_SCREEN.defaultSec },
+      clear: { type: 'boolean' },
     } },
   },
   {

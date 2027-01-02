@@ -177,10 +177,12 @@ void OnExpiry() { display->SetPreviewImage(nullptr); }
     assert.doesNotMatch(cc.slice(cc.indexOf('bool stackchan_show_image')), /DisplayLockGuard/);
     assert.match(cc, /SetTimedPreview\(nullptr, 0, true\)/);
     assert.match(cc, /lv_image_set_src\(preview_image_, nullptr\);\s+preview_image_cached_\.reset\(\)/);
-    assert.match(cc, /clamp\(duration_ms, 3000, 120000\)/);
+    assert.match(cc, /clamp\(duration_ms, 3000, 30000\)/);
+    assert.match(cc, /SetTimedPreview\(std::move\(image\), 6000\)/);
+    assert.match(cc, /expiry && .*esp_timer_get_time\(\) < preview_deadline_us_/);
     const hal = fs.readFileSync(path.join(tmpRoot, 'main/hal/hal_mcp.cpp'), 'utf8');
     assert.equal(hal.match(/self\.screen\.show_image/g).length, 1);
-    assert.match(hal, /Property\("duration_ms", kPropertyTypeInteger, 15000\)/);
+    assert.match(hal, /Property\("duration_ms", kPropertyTypeInteger, 10000\)/);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
