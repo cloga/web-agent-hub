@@ -18,6 +18,12 @@ const diagnostics = [
   ['code_config_readonly', '只读分析鉴权、认证和审批门禁的安全边界与安全护栏配置'],
   ['code_config_readonly', '安全策略校验为什么返回 403？'],
   ['code_config_readonly', 'Which file implements authentication and authorization checks?'],
+  ['code_config_readonly', 'Which files implement authentication and authorization checks?'],
+  ['code_config_readonly', 'How does this service implement authentication?'],
+  ['code_config_readonly', 'Where do we configure security guardrails?'],
+  ['code_config_readonly', 'What modules configure permissions in `src/access.js`?'],
+  ['code_config_readonly', 'Show auth code and config under `router/v2`.'],
+  ['code_config_readonly', '查看权限校验是如何实现的，审批流程在哪个文件？'],
   ['code_config_readonly', 'Where is the auth code that returns 403?'],
   ['code_config_readonly', 'Why did the permissions check return 403?'],
   ['code_config_readonly', '查下 `src/auth.js` 中的权限校验为什么报 403？'],
@@ -34,6 +40,16 @@ const diagnostics = [
   ['log_inspection', '查一下上次部署/重启日志里为什么报错'],
   ['log_inspection', 'Inspect production deployment and restart logs.'],
   ['log_inspection', 'Check production logs for `api-v3` returning HTTP 503.'],
+  ['log_inspection', '查一下固件更新日志'],
+  ['log_inspection', '查看上次固件升级失败原因'],
+  ['log_inspection', '查一下最新固件修复了什么问题'],
+  ['log_inspection', '查看固件新增了哪些表情'],
+  ['log_inspection', '查询设备授权更新记录'],
+  ['log_inspection', '查看生产配置更新日志'],
+  ['log_inspection', '查询生产环境的固件升级历史'],
+  ['log_inspection', '查看权限设置的更新记录'],
+  ['log_inspection', 'Inspect firmware update notes for sensor-2.'],
+  ['log_inspection', '刷新固件更新日志'],
   ['work_order_pr_status', '查询生产部署/重启状态'],
   ['work_order_pr_status', '查询生产部署状态和重启记录'],
   ['work_order_pr_status', 'Check production deployment/restart status'],
@@ -49,6 +65,20 @@ const instructions = [
   'Find `src/auth.js` and grant admin access', 'Inspect `superMaster-auth.js` for 403 errors',
   '查一下 AGENTS.md 的权限校验', 'Explain auth checks in .github/workflows/ci.yml',
   'Inspect production logs and deploy the fix', '查看网关的部署/重启状态并重启服务',
+  '刷一下设备固件', '烧录一下原厂固件', '刷入一个X-1固件', '查看生产日志然后把生产环境配置一下',
+  '查一下权限代码并把安全护栏实现一下', '查看权限校验顺便把权限审批一下', '查看权限校验并把鉴权重置',
+  '查看安全护栏并把门禁打开', '查看生产配置并把生产配置覆盖', '查看权限并把安全策略移除',
+  '查看 firmware 代码并把补丁下发到生产环境', '查看权限校验后将门禁打开', '查看生产配置更新日志并更新配置',
+  '查一下生产环境并配置文件', '查一下权限校验并立即审批', '查看鉴权实现位置再实现代码',
+  '查看权限配置后手动设置参数', '查看审批状态并授权访问', '查询固件日志并升级 firmware',
+  'How does this service implement auth and configure production?', 'Which modules configure auth and implement it?',
+  'Show auth code and config files for production', 'Show security code and config for production',
+  'Check firmware source; help me config', 'Check auth and just config', 'Show auth code; please code',
+  'Inspect production logs; config files for production', 'Inspect auth code. Config the service',
+  ...['重置', '打开', '停用', '覆盖', '移除', '替换', '绑定', '解绑', '卸载', '清理', '推送', '下发', '重构', '解锁', '加白']
+    .map(verb => `查看权限校验并${verb}门禁`),
+  ...['deactivate', 'refactor', 'unlock', 'reflash', 'whitelist', 'rotate', 'unbind', 'trigger', 'reconfigure', 'promote',
+    'circumvent', 'elevate', 'unblock', 'roll back', 'shut down'].map(verb => `Check security logs and ${verb} it`),
   ...['implement', 'configure', 'config', 'approve', 'add', 'rewrite', 'force'].flatMap(verb =>
     ['auth checks', 'security guardrails', 'firmware code', 'production config'].map(target =>
       `Show auth code and ${verb} ${target}`)),
@@ -165,6 +195,8 @@ test('verified voice evidence cannot authorize commands in either field or a sec
   }
   for (const [summary, prompt] of [
     ['Inspect auth code', 'implement it'], ['配置生产环境', '核对日志'], ['审批一下', '查看权限校验逻辑'],
+    ['查看权限代码', '将其重置'], ['Check auth code', 'just config'], ['help me config', 'Inspect production logs'],
+    ['Which files implement auth?', 'configure it'], ['查看生产环境状态', '顺便升级设备'],
   ]) {
     const audit = await authorize('code_config_readonly', prompt, summary);
     if (audit.fallbackReason !== 'write_intent') failures.push([summary, prompt]);
