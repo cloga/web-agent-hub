@@ -11,12 +11,13 @@ import {
 } from '../src/backgroundTurnWatcher.mjs';
 import { runStreamingTurnReply } from '../src/streamingSpeaker.mjs';
 import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
-import { createHubClient } from '../src/hubClient.mjs';
+import { createHubClient, DEFAULT_VOICE_BG_HANDOFF_MS } from '../src/hubClient.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { waitForVoiceTurnReply } from '../src/streamingTurnWait.mjs';
 
 test('voice background deadline defaults, clamps and opts out independently of the lease', () => {
-  for (const [raw, expected] of [[undefined, 45_000], ['bad', 45_000], ['1', 5000], ['16000', 16_000], ['0', 0], ['false', 0]]) {
+  assert.equal(DEFAULT_VOICE_BG_HANDOFF_MS, 25_000);
+  for (const [raw, expected] of [[undefined, 25_000], ['bad', 25_000], ['1', 5000], ['16000', 16_000], ['0', 0], ['false', 0]]) {
     assert.equal(loadConfigFromEnv({ STACKCHAN_VOICE_BG_HANDOFF_MS: raw }).voiceBgHandoffMs, expected);
   }
 });

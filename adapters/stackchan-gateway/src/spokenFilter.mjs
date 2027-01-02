@@ -203,7 +203,7 @@ export function coalesceSpokenSentences(sentences, {
   return merged;
 }
 
-const VOICE_TOOL_DISCIPLINE = '已知直接答，不调工具；grep 定向取片段，不通读大文件；独立只读查询同一步并行，常规≤3次，不重复查同一目标。失败不盲目重试，报错或依权限转 Chief 一次。';
+const VOICE_TOOL_DISCIPLINE = '直接答，不调工具；状态/设备/断线/PR用get_quick_summary，禁串行grep/glob/read，只读查询同一步并行≤3次；报错不盲目重试，深查转Chief 一次。';
 const SCREEN_HINT = '静默 screen_push：image、card、webpage（保留原始公网链接），摄像头/小车第一视角 kind="camera"：小屏快照/刷新 target=stackchan，副屏实时 target=stage，仅明确要求共享电视才 target=tv。屏或源不明先确认，不改投、不泄密；停播清屏原目标 clear=true。';
 
 export const VOICE_TURN_PROMPT_PREFIX =
@@ -212,7 +212,7 @@ export const VOICE_TURN_PROMPT_PREFIX =
   + '（本机内置免等待语音口令：声纹「记住我的声音，我是XXX / 开启声纹过滤 / 关闭声纹过滤 / 清空声纹」、控制「大声点 / 小声点 / 换个音色 / 看我 / 回正 / 暂停 / 继续 / 闭嘴 / 新开对话 / 玩狼人杀 / 你会哪些口令」，需要深入思考时直接说「认真想想…」，用户询问用法时可直接告知。）';
 
 export const VOICE_TURN_PROMPT_COMPACT_PREFIX =
-  '[StackChan 语音对话] 口语简答，无 Markdown；工具静默，只说结论。' + VOICE_TOOL_DISCIPLINE;
+  '[StackChan 语音对话] 口语简答无Markdown，只说结论。' + VOICE_TOOL_DISCIPLINE;
 
 const VOICE_CHIEF_ROUTING =
   '代查才调 handoff_to_chief(scope="readonly", readonlyCategory=精确分类)：脱敏日志 log_inspection、宿主机/服务 host_service_diagnostics、设备/ASR/TTS device_asr_diagnostics、工单/PR/CI/固件状态 work_order_pr_status、代码根因/非敏感配置 code_config_readonly。'

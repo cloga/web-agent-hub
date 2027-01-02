@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildOrdinaryDirectChatTools } from '../../shared/bridge/chief-handoff.mjs';
+import { buildDeviceDiagnosticsTool } from '../../shared/bridge/device-diagnostics.mjs';
+import { buildScreenPushTools } from '../../shared/bridge/device-screen-push.mjs';
 import { buildGlobalConnectorTools } from '../../shared/bridge/device-tools.mjs';
 import { READONLY_CHIEF_TOOLS, isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 
@@ -34,4 +36,21 @@ test('voice, direct and Chief use one fixed GET bound to the trusted session', a
     assert.equal(isToolAllowedUnderLocalEditPolicy(name, policy, { kind: 'custom-tool' }), true);
     assert.equal(isToolAllowedUnderLocalEditPolicy(name, policy, { serverName: 'external' }), false);
   }
+});
+
+test('device_get_diagnostics and screen_push descriptions guard against voice query and failure loops', () => {
+  const diagTool = buildDeviceDiagnosticsTool({
+    bridge: {}, sessionId: 's1', signal: undefined, lookup: undefined, notify() {},
+    dispatchDeviceCommand() {}, waitForDeviceCommandResult() {},
+  });
+  assert.equal(
+    diagTool.description,
+    'Fetch live uncached device gateway diagnostics only when get_quick_summary is insufficient. Pass explicit sections (avoid omitting on voice turns) and do not repeat back-to-back calls.',
+  );
+
+  const [screenPushTool] = buildScreenPushTools({}, {
+    sessionId: 's1', turnId: 't1', member: { memberId: 'm1', role: 'owner', screenPushEnabled: true }, dispatch() {},
+  });
+  assert.match(screenPushTool.description, /失败时直接如实回报返回错误/);
+  assert.match(screenPushTool.description, /不要串联 device_get_diagnostics 或 grep\/read/);
 });
