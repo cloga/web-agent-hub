@@ -22,6 +22,7 @@ const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
 const { getRow } = require('./tablePagination');
 const { CLAIM_HOST_FIELDS, workOrderClaimFields, claimFence } = require('./workOrderClaim');
 const { toolTelemetryProjection } = require('./toolTelemetry');
+const { attachmentSegment, scopeMetadata, readScope } = require('./attachmentScope');
 const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable, readJsonRowPayload, saveJsonRowEntity } = require('./tablePayload');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
@@ -2427,19 +2428,19 @@ class AzureStorageStore {
     }
   }
 
-  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '', sessionScope = '' }) {
+  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '', sessionScope = '', tvScoped = false }) {
     await this._ensureInit();
     const { mime: safeMime, ext } = validateAttachmentBuffer(buffer, mime, filename);
-    const id = `${sessionScope ? 'tv_' : ''}${crypto.randomBytes(12).toString('hex')}.${ext}`;
-    const blobKey = `attachments/${sanitizeId(memberId)}/${id}`;
+    const id = `${tvScoped === true ? 'tv_' : ''}${crypto.randomBytes(12).toString('hex')}.${ext}`;
+    const blobKey = `attachments/${attachmentSegment(memberId)}/${id}`;
     const safeName = String(filename || id).slice(0, 120);
     const safeRelPath = sanitizeRelativePath(relativePath);
     const client = this.blobContainer.getBlockBlobClient(blobKey);
     const metadata = {
-      memberId: sanitizeId(memberId),
+      memberId: attachmentSegment(memberId),
       filename: Buffer.from(safeName, 'utf8').toString('base64'),
       ...(safeRelPath ? { relativepath: Buffer.from(safeRelPath, 'utf8').toString('base64') } : {}),
-      ...(sessionScope ? { sessionscope: sanitizeId(sessionScope) } : {}),
+      ...scopeMetadata(this.storageCredential, blobKey, sessionScope),
     };
     await client.uploadData(buffer, {
       blobHTTPHeaders: { blobContentType: safeMime },
@@ -2557,22 +2558,22 @@ class AzureStorageStore {
     }
   }
 
-  async getAttachment(memberId, attachmentId) {
+  async getAttachment(memberId, attachmentId, { metadataOnly = false } = {}) {
     await this._ensureInit();
-    const safeId = sanitizeId(attachmentId);
-    const blobKey = `attachments/${sanitizeId(memberId)}/${safeId}`;
+    const safeId = attachmentSegment(attachmentId);
+    const blobKey = `attachments/${attachmentSegment(memberId)}/${safeId}`;
     const client = this.blobContainer.getBlockBlobClient(blobKey);
     try {
       const props = await client.getProperties();
+      const scope = readScope(this.storageCredential, blobKey, props.metadata);
+      if (metadataOnly) return scope;
       const buffer = await client.downloadToBuffer();
       const encodedName = props.metadata && props.metadata.filename;
-      const filename = encodedName
-        ? Buffer.from(encodedName, 'base64').toString('utf8')
-        : safeId;
+      const filename = encodedName ? Buffer.from(encodedName, 'base64').toString('utf8') : safeId;
       return {
         blobKey,
         memberId,
-        ...(props.metadata?.sessionscope ? { sessionScope: props.metadata.sessionscope } : {}),
+        ...scope,
         filename,
         mime: props.contentType || 'application/octet-stream',
         size: buffer.length,

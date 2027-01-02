@@ -68,6 +68,25 @@ test('explicit routes only; unsupported hardware, offline Stage, unavailable DLN
   assert.deepEqual(calls, []);
 });
 
+test('image titles are optional metadata on every route and checked before shared TV publication', async (t) => {
+  const { push, stage, calls } = fixture(t);
+  for (const [target, code] of [['stackchan', 'IMAGE_DEVICE_OFFLINE'], ['stage', 'STAGE_OFFLINE']]) {
+    assert.equal((await push({ target, ...image, title: 'a'.repeat(120) })).code, code);
+  }
+  for (const title of ['', ' ', 42, 'x'.repeat(121), 'a\nb', 'a\x80b']) {
+    assert.equal((await push({ target: 'tv', ...image, title })).code, 'SCREEN_INVALID_PARAMS');
+  }
+  assert.equal((await push({ target: 'tv', ...image, title: 'password: fixture' })).code, 'SCREEN_SHARED_PRIVACY_BLOCKED');
+  assert.deepEqual(calls, []);
+  stage.attachClient({ readyState: 'open', sendJson() {} });
+  assert.equal((await push({ target: 'stage', ...image, title: 'Preview' })).ok, true);
+  assert.equal(stage.getState().title, 'Preview');
+  assert.equal((await push({ target: 'stage', ...image, title: 'bad\ncaption' })).code, 'SCREEN_INVALID_PARAMS');
+  assert.equal(stage.getState().title, 'Preview');
+  assert.equal((await push({ target: 'stage', ...image })).ok, true);
+  assert.equal(stage.getState().title, '');
+});
+
 test('TV and Stage block nonpublic URLs and a mismatched session acknowledgement before publishing', async (t) => {
   const { push, stage, calls } = fixture(t);
   stage.attachClient({ readyState: 'open', sendJson() {} });

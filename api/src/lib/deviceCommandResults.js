@@ -46,11 +46,12 @@ function sanitizeIso(raw) {
 function sanitizeCaptureUploadGrant(raw, now = Date.now()) {
   if (!isPlainObject(raw)) return null;
   const memberId = sanitizeSafeId(raw.memberId);
+  const requestedBy = sanitizeSafeId(raw.requestedBy);
   const sessionId = sanitizeSafeId(raw.sessionId);
   const expiresAt = sanitizeIso(raw.expiresAt);
   if (!memberId || !sessionId || !expiresAt) return null;
   if (Date.parse(expiresAt) <= now) return null;
-  return { memberId, sessionId, expiresAt };
+  return { memberId, sessionId, expiresAt, ...(requestedBy && { requestedBy }) };
 }
 
 function sanitizeCommandResultAttachments(raw) {

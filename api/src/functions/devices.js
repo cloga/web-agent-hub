@@ -21,7 +21,7 @@ const {
   normalizeDeviceKind, GENERIC_DEVICE_ACTIONS, genericCapabilities, agentPayload, ROVER_WRITE_ACTIONS, ROVER_ACTIVE_TURN_REQUIRED,
 } = require('../lib/deviceCapabilities');
 const { roverGuard } = require('../lib/deviceVoiceRoverGuard');
-const { sessionHasImage } = require('../lib/deviceScreenImage');
+const { normalizeScreenImageUrl, sessionHasImage } = require('../lib/deviceScreenImage');
 const { PHONE_COMMANDS } = require('../lib/devicePhoneSanitizer');
 const { phoneAccessError } = require('../lib/devicePhoneAccess');
 const { CHIEF_READONLY, deniesChiefMutation } = require('../lib/chiefTurnAccess');
@@ -141,8 +141,11 @@ function withConnectorCapabilities(projection, byId, siblingRelays) {
     sanitizeSafeId,
   });
   const target = byId.get(targetId);
+  const mount = device._camera?.mountedCameraId;
   return {
     ...view,
+    ...(device._camera?.privacyMode && { privacyMode: true }),
+    ...(mount && byId.get(mount)?.kind === 'camera' && { mountedCameraId: mount }),
     capabilities: genericCapabilities(device.kind, target.supportedCommands),
     ...(target.version ? { connectorGatewayVersion: target.version } : {}),
     ...(target.supportedCommands ? { supportedCommands: target.supportedCommands } : {}),
@@ -290,6 +293,10 @@ async function handlePostDeviceCommand(request) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden: kid role cannot control restricted smart-home domains.' } };
   }
 
+  if (body.action === 'screen_push' && effectivePayload?.kind === 'image') {
+    const url = normalizeScreenImageUrl(effectivePayload.url, process.env.HUB_PUBLIC_URL || request.url);
+    effectivePayload = { ...effectivePayload, url };
+  }
   if (['device_show_image', 'screen_push'].includes(body.action) && (effectivePayload?.sessionId !== undefined
     || (typeof effectivePayload?.url === 'string' && effectivePayload.url.startsWith('/api/attachments/')))) {
     const sid = viaHost ? caller.sessionId : sanitizeSafeId(body.sessionId);
@@ -298,7 +305,7 @@ async function handlePostDeviceCommand(request) {
     }
     effectivePayload = { ...effectivePayload, sessionId: sid };
     const checked = sanitizeCommandPayload(body.action, effectivePayload);
-    if (!checked.ok) return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: checked.error } };
+    if (!checked.ok) return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: checked.error, ...(checked.code && { code: checked.code }) } };
     if (!await sessionHasImage(store, sid, checked.payload.url, member.memberId)) {
       return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Image not attached to this session.' } };
     }
@@ -346,6 +353,7 @@ async function handlePostDeviceCommand(request) {
       if (targetSess && !targetSess.archivedAt && (targetSess.memberId === member.memberId || (!privateCapture && member.role === ROLES.OWNER))) {
         captureUploadGrant = {
           memberId: targetSess.memberId || member.memberId,
+          ...(targetSess.memberId !== member.memberId && { requestedBy: member.memberId }),
           sessionId: captureSid,
           expiresAt: new Date(Date.now() + CAPTURE_UPLOAD_GRANT_TTL_MS).toISOString(),
         };

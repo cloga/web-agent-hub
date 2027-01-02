@@ -32,7 +32,7 @@ async function fixture(t, { visionError = '', image = JPEG, frameCount = 1, work
       const pathname = new URL(url).pathname;
       requests.push({ pathname, ...options });
       if (pathname.startsWith('/api/attachments/')) return new Response(image);
-      if (tv && pathname === '/api/devices') return Response.json({ ok: true, devices: [{ deviceId: 'camera', online: true }] });
+      if (pathname === '/api/devices') return Response.json({ ok: true, devices: [{ deviceId: 'camera', online: true }] });
       if (pathname === '/api/devices/camera/command') return Response.json({ ok: true, deviceOnline: true, command: { commandId: 'capture' } });
       if (pathname.includes('/commands/capture')) return Response.json({
         ok: true, status: 'completed', result: { ok: true, sessionId: 'session', frameCount, attachments },
@@ -90,7 +90,7 @@ test('text-only routes analyze the newest frame once with host auth, question, a
   assert.equal(result.visualSummary.text, '桌面上有一只红杯子。');
   assert.equal(result.visualSummary.frameIndex, 2);
   assert.equal(result.imageInjected, undefined);
-  const command = JSON.parse(h.requests[0].body);
+  const command = JSON.parse(h.requests.find(r => r.pathname.endsWith('/command')).body);
   assert.equal(command.payload.maxFrames, 3);
   assert.equal(command.payload.sourceMode, 'stream_sample');
   const vision = h.requests.filter((r) => r.pathname === '/api/capabilities/vision/analyze');
@@ -211,8 +211,9 @@ test('image/unknown routes and explicit analyzeIfNeeded=false do not pay for clo
     const h = await fixture(t);
     const result = await h.tool.execute({ deviceId: 'camera', ...(imageInputSupported === false ? { analyzeIfNeeded: false } : {}) }, { imageInputSupported });
     assert.equal(result.frameCount, 1);
-    assert.equal(JSON.parse(h.requests[0].body).payload.maxFrames, 1);
-    assert.equal(JSON.parse(h.requests[0].body).payload.sourceMode, 'auto');
+    const command = JSON.parse(h.requests.find(r => r.pathname.endsWith('/command')).body);
+    assert.equal(command.payload.maxFrames, 1);
+    assert.equal(command.payload.sourceMode, 'auto');
     assert.equal(h.requests.some((r) => r.pathname.includes('/vision/analyze')), false);
   }
 });

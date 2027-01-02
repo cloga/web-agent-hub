@@ -11,7 +11,7 @@ import { isDirectPrivateLanRequest, isPrivateOrLoopbackAddress, resolveClientRem
 const TOOL = 'self.screen.show_image';
 const MAX_BYTES = 8 * 1024 * 1024;
 const PIXELS = 320 * 240;
-const attachment = /^\/api\/attachments\/[\w-][\w.-]{0,63}\/[\w-][\w.-]{0,63}$/;
+export const screenAttachmentPath = /^\/api\/attachments\/([\w-][\w.-]{0,119})\/([\w-][\w.-]{0,119})$/;
 const globalIPv6 = new BlockList();
 globalIPv6.addSubnet('2000::', 3, 'ipv6');
 const blocked = new BlockList();
@@ -112,7 +112,7 @@ export async function downloadPublic(raw, kind, signal, { resolve = lookup, requ
 }
 
 async function download(raw, sessionId, signal, deps) {
-  if (attachment.test(raw)) {
+  if (screenAttachmentPath.test(raw)) {
     const { fetchAttachment } = deps;
     if (typeof sessionId !== 'string' || !/^[\w-][\w.-]{0,63}$/.test(sessionId) || !fetchAttachment) fail('IMAGE_ATTACHMENT_DENIED');
     const res = await fetchAttachment(raw, sessionId, signal);

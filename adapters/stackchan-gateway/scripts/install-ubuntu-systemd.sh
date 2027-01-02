@@ -72,7 +72,7 @@ detect_from_hub_configs() {
   for f in "${ENV_FILE}" "${CONFIG_DIR}"/*.env "${CONFIG_DIR}"/config.env; do
     [[ -f "${f}" ]] || continue
     if [[ "${f}" == "${ROVER_ENV}" ]]; then continue; fi
-    if [[ "${f}" == "${CAMERA_ENV}" && "${key}" != HUB_URL ]]; then continue; fi
+    if [[ "${key}" != HUB_URL && ( "${f}" == "${CAMERA_ENV}" || "${f}" == "${CONFIG_DIR}"/camera-device-*.env ) ]]; then continue; fi
     val="$(read_env_key "${f}" "${key}")"
     if [[ -n "${val}" ]]; then echo "${val}"; return 0; fi
   done
@@ -143,40 +143,6 @@ AZURE_SPEECH_LANGUAGE="$(read_env_key "${ENV_FILE}" AZURE_SPEECH_LANGUAGE)"
 AZURE_SPEECH_LANGUAGE="${AZURE_SPEECH_LANGUAGE:-zh-CN}"
 HUB_AUTH_HEADER="$(read_env_key "${ENV_FILE}" HUB_AUTH_HEADER)"
 
-STACKCHAN_CAMERA_SOURCES_JSON="$(read_env_key "${ENV_FILE}" STACKCHAN_CAMERA_SOURCES_JSON)"
-CAMERA_STREAM_TOKEN="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_TOKEN)"
-
-register_local_camera() {
-  local token camera_hub_token device host port
-  [[ -z "${STACKCHAN_CAMERA_SOURCES_JSON}" && -f "${CAMERA_ENV}" ]] || return 0
-  token="$(read_env_key "${CAMERA_ENV}" CAMERA_STREAM_TOKEN)"
-  camera_hub_token="$(read_env_key "${CAMERA_ENV}" HUB_HOST_TOKEN)"
-  [[ "${token}" =~ ^[^[:space:]]+$ && "${token}" != "${camera_hub_token}" &&
-     "${token}" != "${HUB_HOST_TOKEN}" && ( -z "${CAMERA_STREAM_TOKEN}" || "${CAMERA_STREAM_TOKEN}" == "${token}" ) ]] || return 0
-  device="$(read_env_key "${CAMERA_ENV}" CAMERA_DEVICE_ID)"
-  if [[ -n "${device}" && ( "${device}" == "${token}" || "${device}" == "${camera_hub_token}" || "${device}" == "${HUB_HOST_TOKEN}" ) ]]; then return 0; fi
-  host="$(read_env_key "${CAMERA_ENV}" CAMERA_STREAM_HOST)"
-  port="$(read_env_key "${CAMERA_ENV}" CAMERA_STREAM_PORT)"
-  STACKCHAN_CAMERA_SOURCES_JSON="$(cd "${GATEWAY_DIR}" && "${NODE_BIN}" --input-type=module - "${device}" "${host:-127.0.0.1}" "${port:-18792}" <<'NODE'
-import { isIPv4 } from 'node:net';
-import { hostname } from 'node:os';
-import { isPrivateOrLoopbackAddress } from './src/httpSecurity.mjs';
-
-const [id, address, port] = process.argv.slice(2);
-const deviceId = id || `camera-${hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-') || 'host'}`;
-const host = address === 'localhost' ? '127.0.0.1' : address;
-const streamPort = Number(port);
-if (/^[\w.:-]{1,80}$/.test(deviceId) && isIPv4(host) && isPrivateOrLoopbackAddress(host)
-    && (!host.startsWith('127.') || host === '127.0.0.1')
-    && /^\d+$/.test(port) && streamPort >= 1 && streamPort <= 65535) {
-  process.stdout.write(JSON.stringify([{ kind: 'camera', deviceId, host, streamPort, tokenEnv: 'CAMERA_STREAM_TOKEN' }]));
-}
-NODE
-)"
-  if [[ -n "${STACKCHAN_CAMERA_SOURCES_JSON}" ]]; then CAMERA_STREAM_TOKEN="${token}"; fi
-}
-register_local_camera
-
 STACKCHAN_ROVER_CONTROL_URL="$(read_env_key "${ENV_FILE}" STACKCHAN_ROVER_CONTROL_URL)"
 ROVER_LOCAL_CONTROL_TOKEN="$(read_env_key "${ENV_FILE}" ROVER_LOCAL_CONTROL_TOKEN)"
 register_local_rover() {
@@ -210,8 +176,9 @@ register_local_rover() {
 register_local_rover
 
 umask 077
-if [[ -f "${ENV_FILE}" ]]; then chmod 600 "${ENV_FILE}"; fi
-cat > "${ENV_FILE}" <<EOF
+NEXT_ENV="$(mktemp "${ENV_FILE}.XXXXXX")"
+trap 'rm -f -- "${NEXT_ENV}"' EXIT
+cat > "${NEXT_ENV}" <<EOF
 # StackChan Gateway environment configuration (managed by install-ubuntu-systemd.sh)
 STACKCHAN_HOST=${STACKCHAN_HOST}
 STACKCHAN_PORT=${STACKCHAN_PORT}
@@ -224,10 +191,6 @@ STACKCHAN_DISPLAY_NAME=${STACKCHAN_DISPLAY_NAME}
 # Shared secrets (auto-generated when missing; never printed to stdout)
 STACKCHAN_DEVICE_TOKEN=${STACKCHAN_DEVICE_TOKEN}
 STACKCHAN_CONTROL_TOKEN=${STACKCHAN_CONTROL_TOKEN}
-
-# Local camera registration (use [] to disable automatic registration)
-STACKCHAN_CAMERA_SOURCES_JSON=${STACKCHAN_CAMERA_SOURCES_JSON}
-CAMERA_STREAM_TOKEN=${CAMERA_STREAM_TOKEN}
 
 # Set STACKCHAN_ROVER_CONTROL_URL=off to disable automatic local registration.
 ${STACKCHAN_ROVER_CONTROL_URL:+STACKCHAN_ROVER_CONTROL_URL=${STACKCHAN_ROVER_CONTROL_URL}}
@@ -249,7 +212,9 @@ HUB_URL=${HUB_URL}
 HUB_AUTH_HEADER=${HUB_AUTH_HEADER}
 HUB_HOST_TOKEN=${HUB_HOST_TOKEN}
 EOF
-chmod 600 "${ENV_FILE}"
+"${NODE_BIN}" "${SCRIPT_DIR}/sync-camera-sources.mjs" "${ENV_FILE}" "${NEXT_ENV}"
+mv -f -- "${NEXT_ENV}" "${ENV_FILE}"
+trap - EXIT
 
 cat > "${UNIT_FILE}" <<EOF
 [Unit]

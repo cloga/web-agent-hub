@@ -60,8 +60,8 @@ async function runPhotoTurn(t, {
   t.after(() => bridge.stop());
   const hubApiRequest = bridge._hubApiRequest.bind(bridge);
   bridge._hubApiRequest = async (method, url, body, opts) => {
-    if (screenTool && method === 'GET' && url.startsWith('/api/devices?')) {
-      return { ok: true, data: { ok: true, devices: [{ deviceId, online: true, supportedCommands: [screenTool] }] } };
+    if (method === 'GET' && url.startsWith('/api/devices?')) {
+      return { ok: true, data: { ok: true, devices: [{ deviceId, online: true, supportedCommands: [screenTool || 'capture_photo'] }] } };
     }
     if (method === 'POST' && url === `/api/devices/${deviceId}/command`) {
       assert.deepEqual(body, screenTool ? { sessionId: 's_current', action: screenTool, payload: {} }

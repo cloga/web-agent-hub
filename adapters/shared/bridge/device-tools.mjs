@@ -1,7 +1,7 @@
 import { buildCloudCostTool } from './cloud-cost.mjs';
 import { buildQuickSummaryTool } from './quick-summary.mjs';
 import { buildModelEscalationTool } from './model-escalation.mjs';
-import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
+import { buildDevicePhotoTool, presentDeviceImages, resolvePhotoDevice } from './device-photo.mjs';
 import { buildDeviceDiagnosticsTool } from './device-diagnostics.mjs';
 import { buildScreenImageTool } from './device-screen-image.mjs';
 import { buildPhoneTools } from './phone-tools.mjs';
@@ -72,27 +72,35 @@ async function fetchAccessibleDevices(bridge, sessionId, signal) {
   };
 }
 
-async function resolveTargetDeviceId(lookup, sessionId, explicitDeviceId = '', preferKind = 'stackchan', listed = null) {
+async function resolveTargetDeviceId(lookup, sessionId, explicitDeviceId = '', preferKind = 'stackchan', listed = null, action = '') {
   const cleanId = String(explicitDeviceId || '').trim();
-  if (cleanId) return { ok: true, deviceId: cleanId };
+  const photo = action === 'capture_photo';
+  if (cleanId && !photo) return { ok: true, deviceId: cleanId };
   listed ??= await lookup.list();
   if (!listed.ok) return listed;
-  const list = listed.devices;
-  const bound = list.find((d) => d?.activeSession?.sessionId === sessionId || d?.computeBinding?.sessionId === sessionId);
-  if (bound?.deviceId) return { ok: true, deviceId: bound.deviceId };
-  const byKind = list.find((d) => d?.online && String(d?.kind || 'stackchan').toLowerCase() === preferKind)
-    || list.find((d) => String(d?.kind || 'stackchan').toLowerCase() === preferKind)
-    || list.find((d) => d?.online)
-    || list[0];
-  if (!byKind?.deviceId) return { ok: false, error: 'No accessible physical device found.' };
-  return { ok: true, deviceId: byKind.deviceId };
+  const devices = listed.devices.filter(d => d?.deviceId);
+  if (cleanId) {
+    const device = devices.find(d => d.deviceId === cleanId);
+    if (device) return resolvePhotoDevice(device, devices);
+    if (listed.relays.some(r => r?.relayId === cleanId)) return { ok: true, deviceId: cleanId };
+    return { ok: false, code: 'DEVICE_NOT_ACCESSIBLE', error: 'No accessible matching device found.' };
+  }
+  const bound = d => d.activeSession?.sessionId === sessionId || d.computeBinding?.sessionId === sessionId;
+  const preferred = d => (d.kind || 'stackchan') === preferKind;
+  const supports = d => Array.isArray(d.supportedCommands) && d.supportedCommands.includes(action);
+  const capable = d => supports(d) || (photo && (preferred(d) || d.kind === 'camera' || d.mountedCameraId));
+  const pick = list => list.find(d => bound(d) && capable(d)) || list.find(d => preferred(d) && capable(d))
+    || list.find(capable) || list.find(d => bound(d) && preferred(d)) || list.find(preferred);
+  const target = pick(devices.filter(d => d.online !== false)) || pick(devices);
+  if (!target) return { ok: false, code: 'DEVICE_NOT_ACCESSIBLE', error: 'No accessible matching device found.' };
+  return photo ? resolvePhotoDevice(target, devices) : { ok: true, deviceId: target.deviceId };
 }
 
 async function sendDeviceCommand(bridge, lookup, { sessionId, sourceTurnId, deviceId = '', action, payload = {}, preferKind = 'stackchan', signal = lookup.signal }) {
-  const resolved = await resolveTargetDeviceId(lookup, sessionId, deviceId, preferKind);
+  const resolved = await resolveTargetDeviceId(lookup, sessionId, deviceId, preferKind, null, action);
   if (!resolved.ok) {
     lookup.invalidate();
-    return { ok: false, error: resolved.error || 'Unable to resolve target device.' };
+    return resolved;
   }
   const mutation = !READ_DEVICE_ACTIONS.has(action);
   if (mutation) lookup.invalidate();
@@ -435,8 +443,8 @@ async function sendConnectorCommand(bridge, lookup, {
 }) {
   const listed = await lookup.list();
   if (!listed.ok) return { ok: false, httpStatus: listed.httpStatus, error: listed.error };
-  const resolved = await resolveTargetDeviceId(lookup, sessionId, deviceId, 'stackchan', listed);
-  if (!resolved.ok) return { ok: false, error: resolved.error };
+  const resolved = await resolveTargetDeviceId(lookup, sessionId, deviceId, 'stackchan', listed, action);
+  if (!resolved.ok) return resolved;
   const target = listed.devices.find((device) => device?.deviceId === resolved.deviceId)
     || listed.relays.find((relay) => relay?.relayId === resolved.deviceId);
   if (!target) {

@@ -87,8 +87,11 @@ function sensitive(value) {
 function screenPushPayload(input) {
   const { target, kind = input.clear === true ? 'clear' : undefined, clear, durationSec, playerEntityId, ...content } = input;
   if (!routes.has(target) || !['image', 'card', 'webpage', 'camera', 'clear'].includes(kind)
-    || (clear !== undefined && clear !== (kind === 'clear'))
-    || (durationSec !== undefined && !validDuration(target, durationSec, kind === 'camera'))) return invalid;
+    || (clear !== undefined && clear !== (kind === 'clear'))) return invalid;
+  if (durationSec !== undefined && !validDuration(target, durationSec, kind === 'camera')) {
+    const range = target === 'stackchan' ? '3..30' : kind !== 'camera' ? '5..600' : target === 'tv' ? '15..1800' : '5..1800';
+    return { ...invalid, error: `durationSec must be an integer in ${range}.` };
+  }
   const payload = { target, kind };
   if (playerEntityId !== undefined) {
     if (target !== 'tv' || typeof playerEntityId !== 'string' || playerEntityId.length > 255
@@ -111,10 +114,18 @@ function screenPushPayload(input) {
   }
   if (kind === 'image' || kind === 'webpage') {
     const { title, ...source } = content;
-    if (kind === 'webpage' && (Object.keys(source).some((key) => key !== 'url')
-      || (title !== undefined && !validText(title, limits.title)))) return invalid;
-    const checked = screenPayload(kind === 'webpage' ? source : content);
-    if (!checked.ok || !allowedLiteral(checked.payload.url)) return invalid;
+    if (Object.keys(source).some(key => key !== 'url' && !(kind === 'image' && key === 'sessionId'))) {
+      return { ...invalid, error: 'Use only url and optional title for screen content.' };
+    }
+    if (title !== undefined && (!validText(title, limits.title) || (kind === 'image' && /[\x00-\x1f\x7f-\x9f]/.test(title)))) {
+      return { ...invalid, error: 'title must contain 1..120 characters without controls.' };
+    }
+    const checked = screenPayload(source);
+    if (!checked.ok) return { ...invalid, error: kind === 'image'
+      ? 'Use a public HTTP(S) image URL (max 2048) or /api/attachments/member/id from this session, not a local path.'
+      : 'Use a public HTTP(S) webpage URL (max 2048).' };
+    if (!allowedLiteral(checked.payload.url)) return { ...invalid, code: kind === 'image' ? 'IMAGE_BLOCKED_ADDRESS' : 'WEBPAGE_BLOCKED_ADDRESS',
+      error: 'Use a public URL, not a local or private network address.' };
     if ((target === 'tv' || kind === 'webpage') && (sensitive(checked.payload.url) || (target === 'tv' && title && sensitive(title)))) {
       return target === 'tv' ? blocked : invalid;
     }

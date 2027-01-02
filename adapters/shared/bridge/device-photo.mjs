@@ -71,6 +71,23 @@ export async function presentDeviceImages(bridge, commandResult, {
   return result;
 }
 
+export function resolvePhotoDevice(target, devices) {
+  const robot = target.kind === 'mobile_robot';
+  const camera = robot && target.mountedCameraId
+    ? devices.find(d => d.kind === 'camera' && d.deviceId === target.mountedCameraId) : target;
+  if (!camera || (robot && camera === target && !target.supportedCommands?.includes('capture_photo'))
+    || (camera.kind === 'camera' && Array.isArray(camera.supportedCommands) && !camera.supportedCommands.includes('capture_photo'))) {
+    return { ok: false, code: 'CAMERA_NOT_FOUND', error: 'No accessible camera is registered for this robot.' };
+  }
+  if ([target, camera].some(d => d.privacyMode || d.telemetry?.privacyMode)) {
+    return { ok: false, code: 'CAMERA_PRIVACY_BLOCKED', error: 'Camera privacy mode is enabled.' };
+  }
+  if ([target, camera].some(d => d.online === false || d.hardwareReachable === false)) {
+    return { ok: false, code: 'CAMERA_OFFLINE', error: 'The selected robot or camera is offline.' };
+  }
+  return { ok: true, deviceId: camera.deviceId };
+}
+
 export function buildDevicePhotoTool({
   bridge, sessionId, turnId, memberId, workspaceDir, signal, onToolAttachments,
   photoWaitTimeoutMs, photoPollIntervalMs, notify, dispatchDeviceCommand, waitForDeviceCommandResult,
@@ -81,7 +98,7 @@ export function buildDevicePhotoTool({
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        deviceId: { type: 'string', description: 'Optional target deviceId; defaults to the device bound to this session.' },
+        deviceId: { type: 'string', description: 'Camera, StackChan or robot with a mounted camera. Defaults to the session-bound device.' },
         question: { type: 'string', maxLength: 1000, description: 'Visual question forwarded to capture and any cloud vision fallback.' },
         maxFrames: { type: 'integer', minimum: 1, maximum: 3, default: 1 },
         sourceMode: { type: 'string', enum: ['auto', 'single', 'stream_sample'], default: 'auto' },

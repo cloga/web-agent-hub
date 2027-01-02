@@ -10,7 +10,8 @@ const {
   handleDeleteDevice,
 } = require('../src/functions/devices');
 const { handleSubmitTurn } = require('../src/functions/sessionTurnIngress');
-const { handleUploadAttachment } = require('../src/functions/attachments');
+const { handleUploadAttachment, handleUploadTvAttachment } = require('../src/functions/attachments');
+const { sessionHasImage } = require('../src/lib/deviceScreenImage');
 const { createSessionCrudHandlers } = require('../src/lib/sessionCrudHandlers');
 const { createListMessagesHandler } = require('../src/lib/sessionMessageHelpers');
 const { handleStopSession } = require('../src/lib/sessionControlHandlers');
@@ -31,6 +32,7 @@ function setupEnv(t) {
     HUB_SESSION_SECRET: 'test-only-device-gateway-auth-secret',
     HUB_MEMBERS_JSON: JSON.stringify([
       { role: 'owner', memberId: 'owner', allowedHosts: ['*'], workspaceKey: 'owner' },
+      { role: 'family', memberId: 'family', allowedHosts: ['kid-host'], workspaceKey: 'family' },
       { role: 'kid', memberId: 'kid', allowedHosts: ['kid-host'], workspaceKey: 'kid' },
     ]),
     HUB_HOST_TOKENS_JSON: JSON.stringify({
@@ -357,6 +359,75 @@ test('voice stop honors an independently authorized gateway grant without lettin
   assert.equal(ack.mock.callCount(), 0, 'Neither scoped reason should attempt durable ack on the relay-only fallback');
   t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
   await assert.rejects(client.stopTurn(session.sessionId, { reason: 'voice_barge_in', turnId: 't_relay' }), { code: 'VOICE_STOP_UNDELIVERED' });
+});
+
+async function crossMemberUpload(t, kind, memberId = 'kid') {
+  const store = setupEnv(t);
+  const { sessionId } = await store.createSession({ memberId, hostId: 'kid-host' });
+  const other = await store.createSession({ memberId, hostId: 'kid-host' });
+  const headers = { 'x-hub-host-token': 'gw-token-1' };
+  const deviceId = 'capture-device';
+  const beat = () => handlePostDeviceHeartbeat({ headers, json: async () => ({ deviceId, kind }) });
+  await beat();
+  const dispatch = (action, actor = 'owner') => handlePostDeviceCommand({
+    headers: { cookie: `hub_session=${signSessionToken(actor)}` }, params: { deviceId },
+    json: async () => ({ action, payload: { sessionId } }),
+  });
+  const frame = Buffer.from('/9j/4AAQ/9k=', 'base64');
+  const request = (hint, sid = sessionId) => ({
+    headers, params: { sessionId: sid },
+    json: async () => ({ memberId: hint, filename: 'photo.jpg', mime: 'image/jpeg', dataBase64: frame.toString('base64') }),
+  });
+  async function checkUpload(req) {
+    const { status, jsonBody } = await handleUploadAttachment(req);
+    assert.equal(status, 201);
+    assert.match(jsonBody.attachmentId, /^[a-f0-9]{24}\.jpg$/);
+    assert.equal(jsonBody.url, `/api/attachments/${memberId}/${jsonBody.attachmentId}`);
+    assert.equal((await store.getAttachment(memberId, jsonBody.attachmentId)).sessionScope, sessionId);
+    assert.equal(await sessionHasImage(store, sessionId, jsonBody.url, memberId), true);
+    assert.equal(await sessionHasImage(store, other.sessionId, jsonBody.url, memberId), false);
+  }
+  return { store, headers, beat, dispatch, request, checkUpload, frame, other, sessionId };
+}
+
+test('owner capture into a kid session accepts the actual camera requester in JSON and binary, not arbitrary member hints', async (t) => {
+  const { store, headers, beat, dispatch, request, checkUpload, frame, other, sessionId } = await crossMemberUpload(t, 'camera');
+  assert.equal((await handleUploadAttachment(request('owner'))).status, 403);
+  assert.equal((await dispatch('capture_photo')).status, 202);
+  const [cmd] = (await beat()).jsonBody.commands;
+  assert.equal(cmd.requestedBy, 'owner');
+  const memberId = cmd.payload.memberId || cmd.requestedBy;
+  await checkUpload(request(memberId));
+  await checkUpload({ params: { sessionId }, headers: { ...headers, 'content-type': 'image/jpeg',
+    'x-hub-member-id': memberId, 'x-hub-filename': 'photo.jpg' }, body: frame });
+  for (const hint of ['family', 'owner!', false]) assert.equal((await handleUploadAttachment(request(hint))).status, 403);
+  assert.equal((await handleUploadAttachment(request(memberId, other.sessionId))).status, 403);
+  assert.equal((await handleUploadAttachment({ ...request(memberId), headers: { 'x-hub-host-token': 'other-token-1' } })).status, 403);
+  assert.equal((await handleUploadTvAttachment(request(memberId))).status, 403);
+  const registry = await store.getDeviceRegistry();
+  registry.value.devices['capture-device'].captureUploadGrant.expiresAt = new Date(0).toISOString();
+  await store.saveDeviceRegistry(registry.etag, registry.value);
+  assert.equal((await handleUploadAttachment(request(memberId))).status, 403);
+});
+
+test('owner-bound gateway uploads belong to the target session member, never the binding actor', async (t) => {
+  const { store, sessionId, dispatch, request, checkUpload, other } = await crossMemberUpload(t, 'stackchan', 'family');
+  for (const action of ['bind_session', 'bind_compute']) {
+    assert.equal((await dispatch(action)).status, 202);
+    await checkUpload(request());
+    assert.equal((await handleUploadAttachment(request('unrelated'))).status, 403);
+    assert.equal((await handleUploadAttachment(request(undefined, other.sessionId))).status, 403);
+    assert.equal((await handleUploadTvAttachment(request())).status, 403);
+  }
+  await store.updateSession(sessionId, { archivedAt: new Date().toISOString() });
+  assert.equal((await handleUploadAttachment(request())).status, 403);
+});
+
+test('a non-owner binding on a shared host cannot authorize uploads for another member', async (t) => {
+  const { store, dispatch, request } = await crossMemberUpload(t, 'stackchan', 'owner');
+  await store.saveAgentNode({ agentId: 'stackchan-gw', allowedMembers: ['kid'] });
+  assert.equal((await dispatch('bind_session', 'kid')).status, 202);
+  for (const hint of [undefined, 'owner', 'kid']) assert.equal((await handleUploadAttachment(request(hint))).status, 403);
 });
 
 test('device gateway enforces member isolation, rejects non-direct sessions, and honors host revocation', async (t) => {
