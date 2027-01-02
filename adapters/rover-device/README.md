@@ -17,6 +17,7 @@ The optional Bearer API listens only on `127.0.0.1:18794` (`ROVER_LOCAL_CONTROL_
 
 - `GET /local/rover/health` gives cached reachability, motion, battery, yaw and calibration.
 - `POST /local/rover/command` takes JSON up to 4096 bytes: `{action, payload}` for `stop`, `get_diagnostics`, `set_led` or `drive`. Drive requires `velocity` (±0.25 m/s), `angularVelocity` (±1.2 rad/s), `durationMs` (50–1500), `watchdogTimeoutMs` (50–500), `minBatteryPct` (15–100). Add `waitForCompletion: true` to wait at most duration + 700 ms. Stop and replacement interrupt the wait immediately, so end yaw may still be unavailable.
+- Waited drives report `interrupted: true` on failure. `ROVER_CANCELLED` means preemption, not a failed write. Chassis errors retain `ROVER_HTTP_ERROR` or `ROVER_UNREACHABLE`; a write still unacknowledged at its deadline reports `ROVER_LATE_ACK`, and other expired waits report `ROVER_TIMEOUT`. Never retry motion automatically.
 - Drives ≥240 ms ramp both axes over up to 180 ms at each edge. Emergency stop never ramps. `get_diagnostics.lastMotion` reports executed command time and interruption. For waited drives the signed shortest yaw change comes only from pre/post T:130 `y` (null when unavailable). **No wheel encoders**: distance estimates integrate commanded speed, not physical displacement. Tune `ROVER_LINEAR_CALIBRATION_SCALE` (1.0, range 0.2–3) against a measured run; `ROVER_YAW_DEG_PER_RAD_SEC` (57.3, range 15–180) plans turns only, never replaces the IMU.
 
 ## Quick Install (Ubuntu `systemd --user`)

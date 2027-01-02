@@ -123,20 +123,22 @@ export function createRoverDeviceAdapter({
     }
   }
 
-  function emergencyStop(reason) {
+  function emergencyStop(reason, failure) {
     const seq = invalidateMotion();
     const ending = motion;
     const stopped = sendStop(reason, seq);
     if (ending) {
       ending.freeze();
-      if (reason !== 'duration_complete') ending.finish(true);
+      // Settle the original failure before stop or post-motion telemetry can mask it.
+      if (reason !== 'duration_complete') ending.finish(failure);
       // Don't block stop receipts on IMU I/O. A later command owns its own telemetry.
       void stopped.then(async result => {
         if (seq !== motionSeq) return;
+        if (!result.ok) ending.finish(result);
         const post = ending.wait && ending.started && reason !== 'adapter_shutdown'
           ? await motionTelemetry(seq) : null;
         if (seq !== motionSeq) return;
-        if (reason === 'duration_complete') ending.finish(!result.ok, post, result);
+        if (reason === 'duration_complete' && result.ok) ending.finish(result, post);
         else if (post) lastMotion = ending.summary(true, post);
       });
     }
@@ -174,11 +176,13 @@ export function createRoverDeviceAdapter({
     const continuing = !wait && replacedExpiry > nowMs() && motion?.acknowledged
       && motion.command.velocity === velocity && motion.command.angularVelocity === angularVelocity;
     const seq = invalidateMotion();
-    motion?.finish(true);
+    motion?.finish();
     const durationMs = Math.round(clampNumber(payload.durationMs ?? 500, 50, MAX_DRIVE_DURATION_MS, 500));
     const watchdogTimeoutMs = Math.round(clampNumber(payload.watchdogTimeoutMs ?? MAX_WATCHDOG_MS, 50, MAX_WATCHDOG_MS, MAX_WATCHDOG_MS));
     const minBat = clampNumber(payload.minBatteryPct ?? DEFAULT_MIN_BATTERY_PCT, DEFAULT_MIN_BATTERY_PCT, 100, DEFAULT_MIN_BATTERY_PCT);
     const cancelled = { ok: false, errorCode: 'ROVER_CANCELLED', error: 'Drive cancelled.' };
+    const lateAck = { ok: false, errorCode: 'ROVER_LATE_ACK', error: 'Drive acknowledgement arrived after stop.' };
+    const timeout = { ok: false, errorCode: 'ROVER_TIMEOUT', error: 'Drive timed out.' };
     const done = Promise.withResolvers();
     let deadline, startedAtMs, startYawDeg = null, endedAt, waitTimer;
     let speed = 0, integrated = 0, lastWrite;
@@ -206,15 +210,14 @@ export function createRoverDeviceAdapter({
           distanceSource: 'calibrated_speed_integral', batteryPct: post?.batteryPct ?? null,
         };
       },
-      finish(interrupted, post, result) {
+      finish(result = cancelled, post) {
         if (motion !== this) return;
         motion = null;
         clearTimeout(waitTimer);
         this.freeze();
-        const summary = this.summary(interrupted, post);
+        const summary = this.summary(!result.ok, post);
         if (this.started) lastMotion = summary;
-        done.resolve({ ...(result?.ok === false ? result : interrupted ? cancelled : { ok: true }),
-          data: { ...receipt, ...summary } });
+        done.resolve({ ...(result.ok ? { ok: true } : result), data: { ...receipt, ...summary } });
       },
     };
 
@@ -223,11 +226,22 @@ export function createRoverDeviceAdapter({
       stopAt = expiry;
       const timer = setTimeout(() => {
         if (seq === motionSeq && stopTimer === timer) {
-          return emergencyStop(reason === 'duration_complete' && !current.acknowledged ? 'late_drive_ack' : reason);
+          if (current.started && !current.acknowledged) return emergencyStop('late_drive_ack', lateAck);
+          return emergencyStop(reason, reason === 'watchdog' ? timeout : undefined);
         }
       }, expiry - nowMs());
       stopTimer = timer;
       return timer;
+    }
+
+    async function runSlice(previousExpiry) {
+      try {
+        return await slice(previousExpiry);
+      } catch (err) {
+        const failure = chassisFailure(err);
+        if (seq === motionSeq) await emergencyStop('drive_error', failure);
+        return failure;
+      }
     }
 
     async function slice(previousExpiry) {
@@ -240,8 +254,7 @@ export function createRoverDeviceAdapter({
           const stopped = await sendStop('replacement', seq);
           if (seq !== motionSeq) return cancelled;
           if (!stopped.ok) {
-            current.finish(true, null, stopped);
-            await emergencyStop('replacement_error');
+            await emergencyStop('replacement_error', stopped);
             return stopped;
           }
         }
@@ -258,15 +271,14 @@ export function createRoverDeviceAdapter({
         const errorCode = roverReachable && Number.isFinite(currentBat) && currentBat <= 100
           ? 'ROVER_LOW_BATTERY' : lastError || 'ROVER_UNREACHABLE';
         const failure = { ok: false, errorCode, error: '电量过低或遥测不可用，已拒绝驱动并请求急停。' };
-        current.finish(true, null, failure);
-        await emergencyStop('low_battery');
+        await emergencyStop('low_battery', failure);
         return failure;
       }
 
       const now = nowMs();
       if (previousExpiry && now >= previousExpiry) {
-        await emergencyStop('watchdog');
-        return cancelled;
+        await emergencyStop('watchdog', timeout);
+        return wait ? timeout : cancelled;
       }
       deadline ??= now + durationMs;
       startedAtMs ??= now;
@@ -280,18 +292,12 @@ export function createRoverDeviceAdapter({
       current.command = command;
       current.acknowledged = false;
       const timer = armStop(expiry, expiry === deadline ? 'duration_complete' : 'watchdog');
-      let driven;
-      try {
-        driven = await client.drive(command);
-      } catch (err) {
-        if (seq === motionSeq) await emergencyStop('drive_error');
-        return chassisFailure(err);
-      }
+      const driven = await client.drive(command);
       if (seq !== motionSeq || stopTimer !== timer || nowMs() >= expiry) {
         // Reassert a stop after a late write, without cancelling a newer drive.
-        if (seq === motionSeq) await emergencyStop('late_drive_ack');
+        if (seq === motionSeq) await emergencyStop('late_drive_ack', lateAck);
         else if (!stopTimer) await sendStop('late_drive_ack', seq);
-        return { ok: false, errorCode: 'ROVER_LATE_ACK', error: 'Drive acknowledgement arrived after stop.' };
+        return lateAck;
       }
       current.acknowledged = true;
       if (expiry < deadline || step.next < durationMs) {
@@ -300,7 +306,7 @@ export function createRoverDeviceAdapter({
         const renewAt = Math.min(startedAtMs + step.next,
           expiry < deadline ? expiry - Math.min(100, Math.floor(sliceMs / 2)) : deadline);
         renewTimer = setTimeout(async () => {
-          const result = await slice(expiry);
+          const result = await runSlice(expiry);
           if (!result.ok) logger.warn?.({ event: 'rover.drive.renew_failed', commandId, errorCode: result.errorCode });
         }, Math.max(0, renewAt - nowMs()));
       }
@@ -308,13 +314,11 @@ export function createRoverDeviceAdapter({
       return { ok: true, data: receipt };
     }
 
-    if (!wait) return slice(replacedExpiry);
+    if (!wait) return runSlice(replacedExpiry);
     waitTimer = setTimeout(() => {
-      if (motion === current) void emergencyStop('completion_timeout');
+      if (motion === current) void emergencyStop('completion_timeout', timeout);
     }, durationMs + 700);
-    void slice(replacedExpiry).catch(() => {
-      if (seq === motionSeq) void emergencyStop('drive_error');
-    });
+    void runSlice(replacedExpiry);
     return done.promise;
   }
 
@@ -387,8 +391,9 @@ export function createRoverDeviceAdapter({
 
       return { ok: false, errorCode: 'ROVER_UNSUPPORTED', error: 'Unsupported rover command.' };
     } catch (err) {
-      if (action === 'drive') await emergencyStop('drive_error');
-      return chassisFailure(err);
+      const failure = chassisFailure(err);
+      if (action === 'drive') await emergencyStop('drive_error', failure);
+      return failure;
     }
   }
 

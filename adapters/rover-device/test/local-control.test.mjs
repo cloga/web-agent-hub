@@ -106,6 +106,7 @@ test('stop and replacement wake pending drives without waiting for ACK or teleme
   assert.equal((await send({ action: 'stop' })).ok, true);
   assert.equal(calls[1], 'stop');
   const cancelled = await result;
+  assert.equal(cancelled.errorCode, 'ROVER_CANCELLED');
   assert.equal(cancelled.data.interrupted, true);
   assert.equal(cancelled.data.actualDurationMs, 35);
   ack.resolve({});
@@ -117,7 +118,9 @@ test('stop and replacement wake pending drives without waiting for ACK or teleme
   roverClient.fetchTelemetry = async () => ({ batteryPct: 60 });
   const next = await startDrive({ ...drive, payload: { ...payload, durationMs: 70 } });
   assert.ok(signal.aborted);
-  assert.equal((await old).data.interrupted, true);
+  const replaced = await old;
+  assert.equal(replaced.errorCode, 'ROVER_CANCELLED');
+  assert.equal(replaced.data.interrupted, true);
   await tick(70);
   const final = await next.result;
   assert.equal(final.ok, true);
@@ -126,6 +129,122 @@ test('stop and replacement wake pending drives without waiting for ACK or teleme
   const count = calls.length;
   await tick(2000);
   assert.equal(calls.length, count);
+});
+
+for (const [phase, failAt, code] of [
+  ['first write', 0, 'ROVER_UNREACHABLE'],
+  ['ramp renewal', 60, 'ROVER_HTTP_ERROR'],
+]) {
+  test(`waited drive preserves ${code} on ${phase} even when emergency stop fails`, async t => {
+    const { startDrive, roverClient, tick, calls } = await fixture(t);
+    const fail = cmd => {
+      calls.push(cmd);
+      throw Object.assign(new Error('private transport details'), { code: code === 'ROVER_HTTP_ERROR' ? code : 'ECONNRESET' });
+    };
+    roverClient.stop = async () => { calls.push('stop'); throw new Error('private stop details'); };
+    if (!failAt) roverClient.drive = fail;
+    const { result } = await startDrive();
+    if (failAt) {
+      roverClient.drive = async cmd => fail(cmd);
+      await tick(failAt);
+    }
+    const failed = await result;
+    assert.equal(calls.at(-1), 'stop');
+    assert.equal(failed.ok, false);
+    assert.equal(failed.errorCode, code);
+    assert.equal(failed.data.interrupted, true);
+    assert.equal(failed.data.actualDurationMs, failAt);
+    assert.doesNotMatch(JSON.stringify(failed), /private|ECONNRESET/);
+    const count = calls.length;
+    await tick(2000);
+    assert.equal(calls.length, count);
+  });
+}
+
+for (const [phase, durationMs, writeAt, deadline] of [
+  ['final deadline', 50, 0, 50],
+  ['renewal watchdog', 1000, 60, 260],
+]) {
+  test(`waited drive returns ROVER_LATE_ACK at the ${phase} before the pending write settles`, async t => {
+    const { startDrive, roverClient, tick, calls } = await fixture(t);
+    const ack = Promise.withResolvers();
+    const pending = cmd => { calls.push(cmd); return ack.promise; };
+    if (!writeAt) roverClient.drive = pending;
+    const { result } = await startDrive({ ...drive, payload: { ...payload, durationMs, watchdogTimeoutMs: 200 } });
+    if (writeAt) {
+      roverClient.drive = pending;
+      await tick(writeAt);
+    }
+    await tick(deadline - writeAt - 1);
+    assert.ok(!calls.includes('stop'));
+    await tick(1);
+    assert.equal(calls.at(-1), 'stop');
+    const late = await result;
+    assert.equal(late.ok, false);
+    assert.equal(late.errorCode, 'ROVER_LATE_ACK');
+    assert.equal(late.data.interrupted, true);
+    assert.equal(late.data.actualDurationMs, deadline);
+    const count = calls.length;
+    ack.resolve({});
+    await tick(0);
+    await tick(2000);
+    assert.deepEqual(calls.slice(count), ['stop'], 'reassert stop without starting a renewal');
+  });
+}
+
+test('waited drive detects an ACK exactly at expiry even before the timer callback runs', async t => {
+  let lag = 0;
+  const { send, roverClient, calls } = await fixture(t, { nowMs: () => Date.now() + lag });
+  roverClient.drive = async cmd => { calls.push(cmd); lag = payload.watchdogTimeoutMs; };
+  const late = await send(drive);
+  assert.equal(late.errorCode, 'ROVER_LATE_ACK');
+  assert.equal(late.data.interrupted, true);
+  assert.equal(calls[1], 'stop');
+});
+
+test('a superseded write rejection cannot replace cancellation or stop the new waited drive', async t => {
+  const { startDrive, tick, roverClient, calls } = await fixture(t);
+  const write = roverClient.drive;
+  const oldAck = Promise.withResolvers();
+  roverClient.drive = cmd => { calls.push(cmd); return oldAck.promise; };
+  const old = await startDrive();
+  roverClient.drive = write;
+  const fresh = await startDrive({ ...drive, payload: { ...payload, durationMs: 100 } });
+  assert.equal((await old.result).errorCode, 'ROVER_CANCELLED');
+  oldAck.reject(new Error('stale write'));
+  await tick(99);
+  assert.deepEqual(calls.map(c => c === 'stop' ? c : 'drive'), ['drive', 'stop', 'drive']);
+  await tick(1);
+  assert.equal(calls.at(-1), 'stop');
+  assert.equal((await fresh.result).ok, true);
+});
+
+test('waited drive retains telemetry and low-battery refusal codes before the first write', async t => {
+  const { send, roverClient, calls } = await fixture(t);
+  for (const [code, telemetry] of [
+    ['ROVER_HTTP_ERROR', async () => { throw Object.assign(new Error('private'), { code: 'ROVER_HTTP_ERROR' }); }],
+    ['ROVER_LOW_BATTERY', async () => ({ batteryPct: 14 })],
+  ]) {
+    roverClient.fetchTelemetry = telemetry;
+    const result = await send(drive);
+    assert.equal(result.errorCode, code);
+    assert.equal(result.data.interrupted, true);
+    assert.equal(result.data.actualDurationMs, 0);
+  }
+  assert.deepEqual(calls, ['stop', 'stop']);
+});
+
+test('waited drive does not lose a failed final stop while refreshing IMU', async t => {
+  const { startDrive, tick, roverClient } = await fixture(t);
+  const { result } = await startDrive({ ...drive, payload: { ...payload, durationMs: 50 } });
+  roverClient.stop = async () => { throw Object.assign(new Error('private'), { code: 'ROVER_HTTP_ERROR' }); };
+  roverClient.fetchTelemetry = () => new Promise(() => {});
+  await tick(50);
+  await tick(700);
+  const failed = await result;
+  assert.equal(failed.errorCode, 'ROVER_HTTP_ERROR');
+  assert.equal(failed.data.interrupted, true);
+  assert.equal(failed.data.actualDurationMs, 50);
 });
 
 test('a stalled final stop cannot keep a local drive waiting past duration + 700 ms', async t => {
@@ -137,6 +256,8 @@ test('a stalled final stop cannot keep a local drive waiting past duration + 700
   assert.equal(calls[1], 'stop');
   roverClient.stop = stop;
   await tick(700);
-  assert.equal((await result).data.interrupted, true);
+  const timeout = await result;
+  assert.equal(timeout.errorCode, 'ROVER_TIMEOUT');
+  assert.equal(timeout.data.interrupted, true);
   assert.equal(calls[2], 'stop');
 });
