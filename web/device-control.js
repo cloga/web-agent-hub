@@ -430,15 +430,15 @@
 
     const sendCompute = (cur, msg) => sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy, speedPreset: cur.speedPreset }, msg);
 
-    const reasonWrap = createEl('div', 'device-config-half');
-    reasonWrap.append(createEl('span', 'device-config-label', '推理'), makeSelect('data-device-reasoning-select', '推理深度', [['', '默认'], ['none', '关闭 (None)'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']], binding.reasoningEffort, (val) => {
-      const cur = getComputeBinding(device), nextPreset = window.DeviceWorkspaceUi?.syncSpeedPresetWithReasoning?.(cur.speedPreset, val) ?? cur.speedPreset;
-      updateDraft({ reasoningEffort: val, speedPreset: nextPreset }); if (nextPreset !== cur.speedPreset) renderViews();
+    const modeWrap = createEl('div', 'device-config-half');
+    const presetEffort = { fast: 'none', balanced: 'none', deep: 'high' };
+    modeWrap.append(createEl('span', 'device-config-label', '模式'), makeSelect('data-device-speed-preset-select', '响应模式', [['', '自动（按任务）'], ['fast', '快速'], ['balanced', '均衡'], ['deep', '深入思考']], binding.speedPreset, (val) => {
+      updateDraft({ speedPreset: val, reasoningEffort: presetEffort[val] || '' });
     }));
     const ctxWrap = createEl('div', 'device-config-half');
     ctxWrap.append(createEl('span', 'device-config-label', '窗口'), makeSelect('data-device-context-select', '上下文窗口', [['', '默认'], ['default', '标准'], ['long_context', '长上下文 (1M)']], binding.contextTier, (val) => updateDraft({ contextTier: val })));
     const tuningRow = createEl('div', 'device-config-row device-config-split');
-    tuningRow.append(reasonWrap, ctxWrap);
+    tuningRow.append(modeWrap, ctxWrap);
     grid.appendChild(tuningRow);
 
     const policyRow = createEl('div', 'device-config-row');

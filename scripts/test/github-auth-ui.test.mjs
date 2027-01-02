@@ -2920,7 +2920,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.locator('[data-device-compute-select]').selectOption('home-dsh');
         await popover.locator('[data-device-config-footer-hint].is-dirty').getByText('有未应用的算力配置更改', { exact: true }).waitFor();
         await popover.locator('[data-device-model-select]').selectOption('gemini-4-neon');
-        await popover.locator('[data-device-reasoning-select]').selectOption('high');
+        assert.equal(await popover.locator('[data-device-reasoning-select]').count(), 0);
+        await popover.locator('[data-device-speed-preset-select]').selectOption('deep');
         await popover.locator('[data-device-context-select]').selectOption('long_context');
         assert.equal(await popover.locator('[data-device-tool-policy-select]').count(), 0);
         await popover.locator('[data-device-tool-policy-locked="safe_readonly"]').waitFor();
