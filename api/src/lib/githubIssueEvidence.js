@@ -399,14 +399,25 @@ function createGitHubIssueReader(rawRepo, {
     return { ciStatus, ciSummary };
   }
 
-  async function listPullRequests({ state = 'open', limit = 20, includeChecks = true } = {}) {
+  async function listPullRequests({ state = 'open', limit = 20, includeChecks = true, prNumber = null } = {}) {
     if (!['open', 'closed', 'all'].includes(state) || !Number.isSafeInteger(limit) || limit < 1
+      || (prNumber !== null && (!Number.isSafeInteger(prNumber) || prNumber < 1))
       || typeof includeChecks !== 'boolean') {
       return { ok: false, repo, status: 'invalid_request', error: 'Expected state open, closed, or all; a positive integer limit; and a boolean includeChecks.' };
     }
     const perPage = Math.min(limit, MAX_SNAPSHOT_PRS);
     const token = repoReadToken();
-    const page = await read(`/pulls?state=${state}&sort=updated&direction=desc&per_page=${perPage}`, token);
+    const page = prNumber === null
+      ? await read(`/pulls?state=${state}&sort=updated&direction=desc&per_page=${perPage}`, token)
+      : await getPullRequest(prNumber, token);
+    if (prNumber !== null && page.httpStatus === 404) {
+      return { ...snapshotFailure(page, 'pull requests'), prNotFound: true };
+    }
+    if (prNumber !== null && page.value) {
+      const pr = page.value;
+      page.value = state !== 'all' && state !== pr.state && ['open', 'closed'].includes(pr.state) ? [] : [pr];
+      page.hasNext = false;
+    }
     if (!Array.isArray(page.value)) return snapshotFailure(page, 'pull requests');
     const prs = [];
     for (const pr of page.value.slice(0, perPage)) {

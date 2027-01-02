@@ -134,9 +134,11 @@ Older heartbeats remain compatible.
 with a member cookie or host token and owned `sessionId`. Choose `preset=all`,
 one preset, or comma-separated `sections`: `device_health`, `disconnect_trace`,
 `session_stats` (`targetSessionId`, `turns=1..100`), `model_routing` (`windowHours=1..168`),
-`voice_e2e`, `work_orders_prs` (`repo` filters PRs). Check each `sectionStatus`,
-`truncated` and `cache` before interpreting counts. Snapshots expire in 10–60 s;
-in-process writes invalidate relevant sections. No device commands are sent.
+`voice_e2e`, `work_orders_prs` (compact by default). For order details use `workOrderId`,
+`workOrderStatus=all|active|pending|blocked|closed`, `query` (ID/title/repo/PR), or
+`includeDetails=1` (tool: `true`); `limit=1..20` defaults to 10. Filter PRs by `repo`,
+`prNumber` or `prState=open|closed|all`. Voice details require a live device grant and
+a complete Owner match. Stop on `VOICEPRINT_REQUIRED`; check `sectionStatus`, `truncated` and `cache` (10–60 s).
 
 Heartbeat queue recovery treats an explicit `activeSessionIds` list (including
 older draining workers' sessions) as authoritative over the new worker's idle

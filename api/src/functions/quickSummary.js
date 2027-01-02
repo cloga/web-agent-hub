@@ -14,10 +14,31 @@ const { summaryCache, TTL } = require('../lib/quickSummaryCache');
 const { sessionStats, routingStats } = require('../lib/quickSummaryStats');
 const { deviceSection, disconnectTrace } = require('../lib/quickSummaryLive');
 const { workOrdersAndPrs } = require('../lib/quickSummaryOrders');
+const { allowsOrderDetails } = require('../lib/quickSummaryVoice');
 
 const respond = (status, jsonBody) => ({ status, jsonBody, headers: { 'Cache-Control': 'private, no-store' } });
 const MAX_BYTES = 5800;
+const DETAIL_BYTES = 12000;
 const bytes = obj => Buffer.byteLength(JSON.stringify(obj));
+
+function orderFilters(params) {
+  const workOrderStatus = params.get('workOrderStatus');
+  const workOrderId = params.get('workOrderId');
+  const sourceTurnId = params.get('sourceTurnId');
+  const keyword = params.get('query')?.replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim();
+  const limit = params.get('limit') ?? '10';
+  const prState = params.get('prState') ?? 'open';
+  const prNumber = params.get('prNumber');
+  const includeDetails = params.get('includeDetails') ?? '0';
+  if ((workOrderStatus !== null && !['all', 'active', 'pending', 'blocked', 'closed'].includes(workOrderStatus))
+    || [sourceTurnId, workOrderId].some(id => id !== null && !/^[\w.-]{1,80}$/.test(id))
+    || (params.has('query') && (!keyword || keyword.length > 64))
+    || !/^(?:[1-9]|1\d|20)$/.test(limit) || !['open', 'closed', 'all'].includes(prState)
+    || (prNumber !== null && !/^[1-9]\d{0,5}$/.test(prNumber)) || !['0', '1'].includes(includeDetails)) return null;
+  const detailRequested = Boolean(workOrderStatus || workOrderId || keyword || prNumber || prState !== 'open' || includeDetails === '1');
+  return { workOrderStatus, workOrderId, keyword: keyword?.toLowerCase(), limit: Number(limit),
+    prState, prNumber: prNumber ? Number(prNumber) : null, includeDetails: includeDetails === '1', detailRequested, sourceTurnId };
+}
 
 function parseQuery(params) {
   const preset = params.get('preset');
@@ -36,7 +57,9 @@ function parseQuery(params) {
     || !/^[\w.:-]{0,80}$/.test(deviceId) || (params.has('repo') && !repo)
     || !Number.isInteger(turns) || turns < 1 || turns > 100
     || !Number.isInteger(windowHours) || windowHours < 1 || windowHours > 168) return null;
-  return { names: [...new Set(names)].sort(), sessionId, targetSessionId, deviceId, hostId, repo, turns, windowHours };
+  const filters = names.includes('work_orders_prs') ? orderFilters(params) : {};
+  if (!filters) return null;
+  return { names: [...new Set(names)].sort(), sessionId, targetSessionId, deviceId, hostId, repo, turns, windowHours, ...filters };
 }
 
 function once(load) {
@@ -85,17 +108,29 @@ async function loadSection(name, ctx) {
   }
 }
 
-function compact(body) {
-  if (bytes(body) <= MAX_BYTES) return body;
+function compact(body, maxBytes) {
+  if (bytes(body) <= maxBytes) return body;
   body.truncated = true;
   const sections = Object.values(body.sections);
   // Trim ranked tails first; never byte-slice JSON or a SHA.
   const arrays = sections.flatMap(s => [s.devices, s.hosts, s.workOrders?.top, s.pullRequests,
     ...(s.pullRequests || []).map(p => p.items), s.failureClusters, s.escalation?.switches]).filter(Array.isArray);
-  while (bytes(body) > MAX_BYTES && arrays.some(a => a.length > 1)) {
+  while (bytes(body) > maxBytes && arrays.some(a => a.length > 1)) {
     arrays.sort((a, b) => b.length - a.length)[0].pop();
   }
-  while (bytes(body) > MAX_BYTES) {
+  const orders = body.sections.work_orders_prs?.workOrders;
+  // Preserve the requested list for long, multi-byte titles and blockers.
+  if (orders?.items && bytes(body) > maxBytes) {
+    for (const item of orders.items) {
+      item.title = Array.from(item.title).slice(0, 32).join('');
+      if (item.blocker) item.blocker = Array.from(item.blocker).slice(0, 32).join('');
+    }
+  }
+  while (bytes(body) > maxBytes && orders?.items?.length > 1) {
+    orders.items.pop();
+    orders.truncated = true;
+  }
+  while (bytes(body) > maxBytes) {
     const largest = sections.sort((a, b) => bytes(b) - bytes(a))[0];
     for (const key of Object.keys(largest)) delete largest[key];
     Object.assign(largest, { sectionStatus: 'unavailable', truncated: true });
@@ -109,10 +144,16 @@ async function handleQuickSummary(request) {
   if (!auth.ok) return respond(auth.status, { ok: false, code: auth.code });
   const params = request.query instanceof URLSearchParams ? request.query
     : request.query ? new URLSearchParams(request.query) : new URL(request.url).searchParams;
-  const query = parseQuery(params);
-  if (!query) return respond(400, { ok: false, code: 'INVALID_SUMMARY_QUERY' });
+  const parsed = parseQuery(params);
+  if (!parsed) return respond(400, { ok: false, code: 'INVALID_SUMMARY_QUERY' });
+  const { sourceTurnId, ...query } = parsed;
   const { member } = auth;
   const now = Date.now();
+  if (query.detailRequested && !await allowsOrderDetails(store, auth, { sessionId: query.sessionId, sourceTurnId }, now)) {
+    return respond(200, { ok: true, sections: {
+      work_orders_prs: { sectionStatus: 'forbidden', code: 'VOICEPRINT_REQUIRED' },
+    }, cache: { hit: false, ageMs: 0, ttlMs: 0, generatedAt: new Date(now).toISOString() } });
+  }
   const cache = summaryCache(store);
   const context = once(async () => {
     const nodes = new Map((await store.listAgentNodes()).map(n => [n.agentId, n]));
@@ -124,6 +165,9 @@ async function handleQuickSummary(request) {
   const results = await Promise.all(query.names.map(async name => {
     try {
       const { ctx, scope } = await context();
+      if (name === 'work_orders_prs' && query.detailRequested && auth.viaHost && !ctx.visible(auth.session)) {
+        return { data: { sectionStatus: 'forbidden' }, at: now, hit: false };
+      }
       if (name === 'session_stats' && (!query.targetSessionId
         || !ctx.visible(await store.getSession(query.targetSessionId, { readOnly: true })))) {
         return { data: { sectionStatus: 'forbidden' }, at: now, hit: false };
@@ -144,7 +188,7 @@ async function handleQuickSummary(request) {
   return respond(200, compact({ ok: true, sections, cache: {
     hit: results.every(r => r.hit), ageMs: now - at, ttlMs: Math.min(...query.names.map(n => TTL[n])),
     generatedAt: new Date(at).toISOString(),
-  } }));
+  } }, query.detailRequested ? DETAIL_BYTES : MAX_BYTES));
 }
 
 app.http('quickSummary', { methods: ['GET'], authLevel: 'anonymous', route: 'readonly/quick-summary', handler: handleQuickSummary });
