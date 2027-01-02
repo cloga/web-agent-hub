@@ -4,6 +4,7 @@ const APPROVAL_PREVIEW_CHARS = 360;
 import { buildDeviceSensoryTools } from './device-tools.mjs';
 import { buildQuickSummaryTool } from './quick-summary.mjs';
 import { observeDirectSchemas } from '../contextFootprint.mjs';
+import { buildBackgroundResearchTool } from './voice-background-research.mjs';
 import { buildHumanDecisionTools } from './decision-tools.mjs';
 import { buildAskHostReadonlyTool } from './host-readonly-ask.mjs';
 import { buildReadHostActionResultTool, buildRunHostActionTool } from './host-action.mjs';
@@ -489,6 +490,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
       memberId: member?.memberId, workspaceDir, signal, onTool, onToolAttachments,
     }));
     tools.push(...buildHumanDecisionTools(bridge, { sessionId, turnId, onTool }));
+    tools.push(buildBackgroundResearchTool(bridge, { sessionId, signal, onTool }));
   }
   tools.push(buildReadSessionReferenceTool(bridge, { sessionId, onTool }));
   tools.push(buildQuickSummaryTool(bridge, { sessionId, signal, onTool }));

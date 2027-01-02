@@ -298,6 +298,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'screen_push',
     'smart_home_control',
     'smart_home_list',
+    'start_background_research',
     'tv_capture_screen',
     'tv_play_video',
     'tv_remote_control',

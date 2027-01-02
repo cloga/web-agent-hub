@@ -625,3 +625,141 @@ test('gatewayAsrTurn refreshes listenMode and resumes auto-listening after slow 
   assert.deepEqual(resumed, ['sc-bg-turn']);
 });
 
+test('watchBackgroundResearch polls cb_vbr_* callbacks, ignores stale/streaming, deduplicates, refreshes listenMode, and respects quiet modes', async (t) => {
+  let now = 1_000_000;
+  let state = { mode: 'passive' };
+  const spoken = [];
+  const replied = [];
+  const resumed = [];
+  const stageUpdates = [];
+  const device = { id: 'sc-vbr-1', mode: 'auto', conn: { readyState: 'open' }, listening: false };
+  const messages = [
+    // Older than sinceMs - 2000 -> ignored
+    { role: 'assistant', messageId: 'cb_vbr_old', turnId: 'vbr_old', status: 'completed', createdAt: now - 5000, content: '旧结果不应播报。' },
+    // Still streaming -> ignored
+    { role: 'assistant', messageId: 'cb_vbr_stream', turnId: 'vbr_stream', status: 'streaming', createdAt: now + 100, content: '流式中间态。' },
+    // Unrelated normal assistant message -> ignored
+    { role: 'assistant', messageId: 'm_normal_1', turnId: 't_normal_1', status: 'completed', createdAt: now + 200, content: '普通回复。' },
+    // Matching completed background research callback -> picked up
+    { role: 'assistant', messageId: 'cb_vbr_1', turnId: 'vbr_task_1', status: 'completed', createdAt: new Date(now + 500).toISOString(), content: '深度代码排查完成，根因在连接池超时。' },
+  ];
+  const watcher = createBackgroundTurnWatcher({
+    devices: new Map([[device.id, device]]),
+    listenMode: { getState: () => state, markReplied: (id) => replied.push(id) },
+    resumeAutoListening: (dev) => resumed.push(dev.id),
+    stage: { updateSubtitle: (p) => stageUpdates.push(p) },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's_vbr' }) },
+    hubClient: { listMessages: async () => messages },
+    speak: async (args) => { spoken.push(args); return { ok: true, sentPackets: 2 }; },
+    nowImpl: () => now,
+    maxWaitMs: 60_000,
+    logger: {},
+  });
+  t.after(watcher.stop);
+
+  assert.equal(watcher.watchBackgroundResearch({ deviceId: device.id, sessionId: 's_vbr', sinceMs: now }), true);
+  // Updating same device+session keeps earliest sinceMs
+  assert.equal(watcher.watchBackgroundResearch({ deviceId: device.id, sessionId: 's_vbr', sinceMs: now + 10_000 }), true);
+
+  // Passive / quiet_lock suppresses announcement but queues item as ready
+  await watcher.tick();
+  assert.equal(spoken.length, 0);
+  assert.equal(watcher.getStatus().pendingCount, 1);
+  assert.equal(watcher.getStatus().items[0].turnId, 'vbr_task_1');
+  assert.equal(watcher.getStatus().items[0].state, 'ready');
+
+  state = { mode: 'quiet_lock' };
+  await watcher.tick();
+  assert.equal(spoken.length, 0);
+
+  // Back to ambient + idle -> announces once, refreshes listenMode & auto-listening
+  state = { mode: 'ambient' };
+  await watcher.tick();
+  assert.equal(spoken.length, 1);
+  assert.ok(spoken[0].text.startsWith(BACKGROUND_ANNOUNCE_PREFIX));
+  assert.ok(spoken[0].text.includes('连接池超时'));
+  assert.deepEqual(replied, ['sc-vbr-1']);
+  assert.deepEqual(resumed, ['sc-vbr-1']);
+  assert.equal(stageUpdates.length, 1);
+  assert.equal(watcher.getStatus().pendingCount, 0);
+
+  // Subsequent tick deduplicates by announced set (does not re-announce)
+  await watcher.tick();
+  assert.equal(spoken.length, 1);
+
+  // Expiry cleans up watch without speaking
+  now += 70_000;
+  messages.push({ role: 'assistant', messageId: 'cb_vbr_2', turnId: 'vbr_task_2', status: 'completed', createdAt: now, content: '过期后的新结果。' });
+  await watcher.tick();
+  assert.equal(spoken.length, 1);
+});
+
+test('gatewayAsrTurn calls watchBackgroundResearch when start_background_research tool is observed', async () => {
+  const watched = [];
+  const spoken = [];
+  const device = {
+    id: 'sc-vbr-turn',
+    mode: 'auto',
+    voiceBargeIn: false,
+    conn: { sendJson() {}, readyState: 'open' },
+    audioChunks: [],
+    activeTurnAbort: null,
+    activeTurnId: '',
+    activeTurnSessionId: '',
+    listening: false,
+  };
+  const hubClient = {
+    async sendTurn(sid) { return { turnId: 't_vbr_dispatch', sessionId: sid }; },
+    async subscribeTurnDeltas(_sid, _tid, handlers) {
+      handlers.onTool({ name: 'start_background_research', phase: 'start', ordinal: 1, revision: 1, activeCount: 1 });
+      handlers.onTool({ name: 'start_background_research', phase: 'finish', ordinal: 1, revision: 2, activeCount: 0 });
+      return { close() {} };
+    },
+    async waitForTurnReply() {
+      return { status: 'completed', content: '已经启动后台深度研究了，查好后告诉你。', message: {} };
+    },
+  };
+  const handler = createGatewayAsrTurnHandler({
+    backgroundTurnWatcher: {
+      track: () => true,
+      watchBackgroundResearch: (info) => { watched.push(info); return true; },
+    },
+    captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
+    downlinkPacing: false, downlinkPrebufferFrames: 0,
+    supportsStackChanFrames: () => true, stopDeviceVad: () => {}, abortDeviceAsr: () => {},
+    createDeferredAsrSession: () => null, releaseDialogFocus: () => {},
+    resumeAutoListening: () => {},
+    startContinuationWatch: () => {}, stopContinuationWatch: () => {}, resetContinuationState: () => {},
+    computePreSttMergePlan: () => ({ savedPrefix: '' }), resumeContinuationListening: () => {},
+    schedulePostTurn: () => {},
+    getDevicePipelineMode: () => 'chat', getSpeechProvider: () => 'volcengine', getAsrProvider: () => 'volcengine',
+    getSpeechVoice: () => '', setSpeechProvider: () => {},
+    getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
+    getVolume: () => 80, setVolume: () => {},
+    speechProvider: { configured: false }, audioCodec: {}, audioFrontend: {}, asrTelemetry: null,
+    e2eTelemetry: null, recordGatewayE2eTurn: null, thinkingCue: null, networkAlert: null,
+    speakerProfiles: null, speakerGaze: null,
+    listenMode: { getState: () => ({ mode: 'ambient' }), markReplied: () => {} },
+    ambientGate: null, turnTrace: null,
+    hardwareCtrl: { setFeedbackState: () => {}, stopPulse: () => {}, getVolume: () => 80 },
+    stage: { updateSubtitle: () => {} },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's_vbr_turn' }), getComputeBinding: () => ({ hostId: 'h1', speedPreset: 'fast' }) },
+    hubClient,
+    werewolf: { isActive: () => false }, unbindWerewolf: () => {}, homework: null,
+    clearWerewolfUi: () => {}, clearStaleWerewolfUi: () => {},
+    audioFocus: { release: () => {} }, visionBuffer: { sampleFrames: () => [] },
+    resolveTargetSession: async () => ({ ok: true, sessionId: 's_vbr_turn' }),
+    speakToDevice: async (_d, text) => { spoken.push(text); return { sentPackets: 1 }; },
+    stopVoiceTurn: async () => {},
+    lastDiagnostics: {}, telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  await handler(device, { text: '帮我深度排查一下代码里的断线根因' });
+  assert.equal(watched.length, 1);
+  assert.equal(watched[0].deviceId, 'sc-vbr-turn');
+  assert.equal(watched[0].sessionId, 's_vbr_turn');
+  assert.equal(typeof watched[0].sinceMs, 'number');
+  assert.equal(spoken.length, 1);
+});
+
