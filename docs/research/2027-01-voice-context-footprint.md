@@ -2,11 +2,11 @@
 
 verified_at: 2027-01-02
 recheck_trigger: voice prefix, direct tool registration, SDK post-tool hooks, summary fields or spill contract change
-related_assets: `adapters/shared/contextFootprint.mjs`, `adapters/shared/voiceToolOutput.mjs`, `adapters/copilot-worker/test/voice-footprint.test.mjs`
+related_assets: `adapters/shared/contextFootprint.mjs`, `adapters/shared/voiceToolOutput.mjs`, `adapters/shared/test/voice-footprint.test.mjs`
 
 ## Reproduce
 
-Run `node --test --test-reporter=spec adapters/copilot-worker/test/voice-footprint.test.mjs`.
+Run `node --test --test-reporter=spec adapters/shared/test/voice-footprint.test.mjs`.
 The deterministic offline fixtures use the [post-composite contract](https://github.com/cloga/web-agent-hub/pull/1619),
 the gateway prompt builder and the real direct tool catalog. They exercise both SDK hook shapes, not a live model.
 Ten turns per arm per adapter cover the six presets, diagnostics, host load, device listing and session directory.
