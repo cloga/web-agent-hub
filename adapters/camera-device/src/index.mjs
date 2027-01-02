@@ -3,12 +3,14 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { captureFrames, captureSingleFrame, validateWarmupFrames } from './capture.mjs';
+import { createOnvifPtzController, loadPtzConfig } from './onvifPtz.mjs';
+import { startPubsubWakeup } from './pubsubWakeup.mjs';
 import { createStreamServer, loadStreamConfig } from './streamServer.mjs';
 
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const MAX_PENDING_COMMAND_RESULTS = 16;
-const SUPPORTED_COMMANDS = ['bind_session', 'get_diagnostics', 'stream_control', 'privacy_mode', 'capture_photo'];
+const BASE_SUPPORTED_COMMANDS = ['bind_session', 'get_diagnostics', 'stream_control', 'privacy_mode', 'capture_photo'];
 
 function defaultDeviceId() {
   const host = os.hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
@@ -49,6 +51,8 @@ export function loadCameraConfig(env = process.env) {
     source: String(env.CAMERA_SOURCE || '').trim(),
     resolution: String(env.CAMERA_RESOLUTION || '').trim() || '1280x720',
     stream: loadStreamConfig(env),
+    ptz: loadPtzConfig(env),
+    pubsubWakeup: !/^(0|false)$/i.test(String(env.CAMERA_PUBSUB_WAKEUP || '').trim()),
     ...(warmupFrames ? {
       warmupFrames: validateWarmupFrames(/^\d+$/.test(warmupFrames) ? Number(warmupFrames) : NaN, 'CAMERA_WARMUP_FRAMES'),
     } : {}),
@@ -73,6 +77,10 @@ export function createCameraDeviceClient({
   platform = process.platform,
   captureFrame = captureSingleFrame,
   stream = {},
+  ptz = null,
+  ptzController = null,
+  pubsubWakeup = false,
+  WebSocketImpl = globalThis.WebSocket,
   spawnImpl,
   now,
   fetchImpl = globalThis.fetch,
@@ -93,6 +101,8 @@ export function createCameraDeviceClient({
   const startedAt = new Date(startedAtMs).toISOString();
   const sourceType = resolveCameraSourceType(resolvedSource, platform);
   const configured = Boolean(baseUrl && cleanHostToken);
+  const resolvedPtz = ptzController || createOnvifPtzController(ptz, { fetchImpl });
+  const supportedCommands = resolvedPtz ? [...BASE_SUPPORTED_COMMANDS, 'ptz_control'] : [...BASE_SUPPORTED_COMMANDS];
 
   let activeSessionId = sanitizeSessionId(defaultSessionId);
   const server = createStreamServer({
@@ -104,6 +114,10 @@ export function createCameraDeviceClient({
   const maxClientProtocol = String(process.env.HUB_PROTOCOL_VERSION || '').trim() === '1' ? 1 : 2;
   let negotiatedProtocol = 1;
   let timer = null;
+  let stopWakeup = null;
+  let running = false;
+  let activeUntil = 0;
+  let wakeRequested = false;
   let inFlight = false;
   let stopped = false;
   let pendingCommandResults = [];
@@ -282,22 +296,46 @@ export function createCameraDeviceClient({
       }
       if (type === 'privacy_mode') {
         await server.setPrivacy(payload.enabled);
+        if (payload.enabled === true && resolvedPtz) await resolvedPtz.stop().catch(() => {});
         return { ok: true, stream: server.status() };
+      }
+      if (type === 'ptz_control') {
+        if (!resolvedPtz) return { ok: false, error: 'Camera PTZ control is not configured.' };
+        if (server.status().privacyMode) return { ok: false, error: 'Camera privacy mode is enabled.' };
+        const data = await resolvedPtz.execute(payload, { signal: lifetime.signal });
+        return { ok: true, data };
       }
       if (type === 'capture_photo') return await handleCapturePhoto(payload, cmd);
       return { ok: false, error: 'Unknown camera command.' };
     } catch (err) {
       const error = type === 'capture_photo' && sourceType === 'rtsp'
-        ? 'Network camera capture failed.' : err?.message || String(err);
+        ? 'Network camera capture failed.'
+        : type === 'ptz_control'
+          ? 'Camera PTZ control failed.'
+          : err?.message || String(err);
       return { ok: false, error };
     }
+  }
+
+  function scheduleNextBeat() {
+    if (!running || stopped) return;
+    if (timer) { clearTimeout(timer); timer = null; }
+    const waitMs = Date.now() < activeUntil ? Math.min(resolvedIntervalMs, 350) : resolvedIntervalMs;
+    timer = setTimeout(() => {
+      timer = null;
+      if (running && !stopped) void beat();
+    }, waitMs);
   }
 
   async function beat({ isFollowup = false } = {}) {
     if (!configured) return { ok: false, skipped: true, reason: 'not_configured' };
     if (stopped) return { ok: false, skipped: true, reason: 'stopped' };
-    if (inFlight) return { ok: false, skipped: true, reason: 'in_flight' };
+    if (inFlight) {
+      wakeRequested = true;
+      return { ok: false, skipped: true, reason: 'in_flight' };
+    }
     inFlight = true;
+    if (timer) { clearTimeout(timer); timer = null; }
 
     try {
       if (autoStart) {
@@ -315,7 +353,7 @@ export function createCameraDeviceClient({
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
         kind: 'camera',
-        supportedCommands: SUPPORTED_COMMANDS,
+        supportedCommands: supportedCommands,
         version: VERSION,
         protocol: maxClientProtocol,
         startedAt,
@@ -331,6 +369,7 @@ export function createCameraDeviceClient({
           streamClients: state.clients,
           streamPort: server.port,
           streamPath: '/stream.mjpeg',
+          ptzSupported: Boolean(resolvedPtz),
         },
         connectedHardware: [{
           id: sourceType === 'rtsp' ? 'network-camera' : resolvedSource || 'default-camera',
@@ -359,7 +398,10 @@ export function createCameraDeviceClient({
       const commands = Array.isArray(res.data?.commands) ? res.data.commands : [];
       // Do not start a burst ahead of a privacy request already delivered in this batch.
       const privacyIndex = commands.findLastIndex(cmd => (cmd?.type || cmd?.action) === 'privacy_mode' && cmd.payload?.enabled === true);
-      if (privacyIndex >= 0) await server.setPrivacy(true);
+      if (privacyIndex >= 0) {
+        await server.setPrivacy(true);
+        if (resolvedPtz) await resolvedPtz.stop().catch(() => {});
+      }
       const results = [];
       for (const [index, cmd] of commands.entries()) {
         if (stopped) break;
@@ -367,7 +409,7 @@ export function createCameraDeviceClient({
         const action = String(cmd?.type || cmd?.action || '').trim();
         const trace = {
           commandId: /^cmd_[a-f0-9]{16}$/.test(commandId) ? commandId : '',
-          action: SUPPORTED_COMMANDS.includes(action) ? action : 'unknown',
+          action: supportedCommands.includes(action) ? action : 'unknown',
         };
         logger.info?.({ event: 'camera.command.received', ...trace, at: new Date().toISOString() });
         const result = index < privacyIndex && action === 'privacy_mode' && cmd.payload?.enabled === false
@@ -384,6 +426,7 @@ export function createCameraDeviceClient({
             ok: entry.ok,
             ...(!entry.ok && { errorCode: entry.errorCode }),
             ...(result?.stream ? { stream: result.stream } : {}),
+            ...(result?.data ? { data: result.data } : {}),
             ...(result?.error ? { error: String(result.error).slice(0, 240) } : {}),
             ...(result?.sessionId ? { sessionId: String(result.sessionId) } : {}),
             ...(Number.isFinite(Number(result?.frameCount)) ? { frameCount: Number(result.frameCount) } : {}),
@@ -397,38 +440,57 @@ export function createCameraDeviceClient({
           }
         }
       }
+      if (commands.length > 0) activeUntil = Date.now() + 5000;
       return { ok: true, executedCount: results.length, results };
     } catch (err) {
       logger.warn?.(`[camera-device] heartbeat error: ${err?.message || err}`);
       return { ok: false, error: err?.message || String(err) };
     } finally {
       inFlight = false;
-      if (!stopped && timer && !isFollowup && pendingCommandResults.length > 0) {
+      const shouldFlush = !stopped && running && ((!isFollowup && pendingCommandResults.length > 0) || wakeRequested);
+      wakeRequested = false;
+      if (shouldFlush) {
         queueMicrotask(() => {
-          if (!stopped && pendingCommandResults.length > 0) void beat({ isFollowup: true });
+          if (!stopped && running) void beat({ isFollowup: pendingCommandResults.length > 0 && !isFollowup });
         });
+      } else if (running && !stopped) {
+        scheduleNextBeat();
       }
     }
   }
 
   function start() {
-    if (!configured || timer) return false;
+    if (!configured || running) return false;
     stopped = false;
+    running = true;
     if (lifetime.signal.aborted) lifetime = new AbortController();
     void beat();
-    timer = setInterval(() => {
-      if (!stopped) void beat();
-    }, resolvedIntervalMs);
+    if (pubsubWakeup && WebSocketImpl) {
+      stopWakeup = startPubsubWakeup({
+        hubUrl: baseUrl,
+        headers: { 'Content-Type': 'application/json', 'X-Hub-Host-Token': cleanHostToken },
+        deviceId: resolvedDeviceId,
+        fetchImpl,
+        WebSocketImpl,
+        wake: () => { if (running && !stopped) void beat(); },
+        logger,
+      });
+    }
     return true;
   }
 
-  function stop() {
+  async function stop() {
     stopped = true;
+    running = false;
+    wakeRequested = false;
+    stopWakeup?.();
+    stopWakeup = null;
     lifetime.abort();
     if (timer) {
-      clearInterval(timer);
+      clearTimeout(timer);
       timer = null;
     }
+    if (resolvedPtz) await resolvedPtz.stop().catch(() => {});
     return server.stop();
   }
 
@@ -444,6 +506,7 @@ export function createCameraDeviceClient({
       activeSessionId,
       streamPort: server.port,
       stream: server.status(),
+      ptzSupported: Boolean(resolvedPtz),
       configured,
     }),
   };

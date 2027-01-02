@@ -48,6 +48,10 @@
     ]);
   }
 
+  function supportsPtz(device) {
+    return Boolean(window.CameraPtzUi?.supportsPtz?.(device));
+  }
+
   function sanitizeAttachmentUrl(raw) {
     const url = typeof raw === 'string' ? raw.trim() : '';
     return SAFE_ATTACHMENT_URL_RE.test(url) ? url : '';
@@ -102,6 +106,13 @@
         lastLatencyMs: null,
         lastCommandId: '',
         lastStatusText: '',
+        ptzMoving: false,
+        ptzAbort: null,
+        ptzStepMs: 500,
+        ptzSpeed: 0.55,
+        ptzAutoRefresh: true,
+        ptzStatusText: '',
+        ptzError: '',
         onChange: null,
       };
       stateByDevice.set(deviceId, st);
@@ -125,7 +136,12 @@
       try { st.abortController.abort(); } catch { /* ignore */ }
       st.abortController = null;
     }
+    if (st.ptzAbort) {
+      try { st.ptzAbort.abort(); } catch { /* ignore */ }
+      st.ptzAbort = null;
+    }
     st.capturing = false;
+    st.ptzMoving = false;
     if (dispose) stateByDevice.delete(deviceId);
     else if (!silent) notifyChange(st);
   }
@@ -148,6 +164,14 @@
     if (deviceId) return Boolean(stateByDevice.get(deviceId)?.capturing);
     for (const st of stateByDevice.values()) {
       if (st.capturing) return true;
+    }
+    return false;
+  }
+
+  function isPtzMoving(deviceId = '') {
+    if (deviceId) return Boolean(stateByDevice.get(deviceId)?.ptzMoving);
+    for (const st of stateByDevice.values()) {
+      if (st.ptzMoving) return true;
     }
     return false;
   }
@@ -384,6 +408,25 @@
     scheduleNextStreamTick(device, ctx, st);
   }
 
+  function sendPtzMove(device, move, ctx = {}) {
+    if (!window.CameraPtzUi?.sendPtzMove) return Promise.resolve({ ok: false, error: '云台控制模块未加载' });
+    const deviceId = String(device?.deviceId || '').trim();
+    if (!deviceId) return Promise.resolve({ ok: false, error: '无效的摄像头设备' });
+    const st = getState(deviceId);
+    return window.CameraPtzUi.sendPtzMove(device, move, st, ctx, {
+      notifyChange,
+      onAutoCapture: () => { void captureOnce(device, ctx); },
+    });
+  }
+
+  function buildPtzSection(device, st, ctx, online) {
+    if (!window.CameraPtzUi?.buildPtzSection) return createEl('div');
+    return window.CameraPtzUi.buildPtzSection(device, st, ctx, online, {
+      notifyChange,
+      onMove: (move) => sendPtzMove(device, move, ctx),
+    });
+  }
+
   function buildTelemetryGrid(device, st) {
     const hw = Array.isArray(device?.connectedHardware) ? device.connectedHardware[0] : null;
     const health = device?.health && typeof device.health === 'object' ? device.health : {};
@@ -543,6 +586,11 @@
     }
     card.appendChild(toolbar);
 
+    // 3b. PTZ Gimbal Control (rendered only for PTZ-capable cameras)
+    if (supportsPtz(device)) {
+      card.appendChild(buildPtzSection(device, st, ctx, online));
+    }
+
     // 4. Recent Captures Filmstrip
     if (st.frames.length > 0) {
       const stripSection = createEl('div', 'cam-strip-section');
@@ -620,11 +668,14 @@
   window.CameraWorkspaceUi = {
     renderCameraCard,
     captureOnce,
+    sendPtzMove,
+    supportsPtz,
     toggleStream,
     stopDevice,
     stopAll,
     isLiveStreaming,
     isCapturing,
+    isPtzMoving,
     getState,
     sanitizeAttachmentUrl,
     formatBytes,

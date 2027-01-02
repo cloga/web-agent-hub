@@ -771,7 +771,7 @@
   }
 
   const isUserEditingDeviceUi = () => Boolean(document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName) && document.activeElement.closest?.('#device-workspace-view, #device-session-bar'));
-  const canAutoRefresh = () => isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !window.CameraWorkspaceUi?.isLiveStreaming?.() && !window.CameraWorkspaceUi?.isCapturing?.() && !window.RoverWorkspaceUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi();
+  const canAutoRefresh = () => isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !window.CameraWorkspaceUi?.isLiveStreaming?.() && !window.CameraWorkspaceUi?.isCapturing?.() && !window.CameraWorkspaceUi?.isPtzMoving?.() && !window.RoverWorkspaceUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi();
 
   function init() {
     window.HubWorkspaceShell?.registerPane?.('device', { elementId: 'device-workspace-view', onDeactivate: () => close({ fromShell: true, skipSidebar: true }) });

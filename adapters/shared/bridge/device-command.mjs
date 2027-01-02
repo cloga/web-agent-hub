@@ -12,7 +12,7 @@ const directions = {
 };
 const kinds = {
   mobile_robot: ['drive', 'stop', 'dock', 'set_led', 'set_oled', 'get_diagnostics'],
-  camera: ['stream_control', 'privacy_mode', 'get_diagnostics'],
+  camera: ['stream_control', 'privacy_mode', 'ptz_control', 'get_diagnostics'],
   stackchan: ['move_head', 'set_volume', 'set_led', 'get_diagnostics'],
 };
 const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
@@ -36,6 +36,11 @@ const fields = {
     fps: integer(1, 15), resolution: { type: 'string', pattern: '^\\d{2,5}x\\d{2,5}$' },
   },
   privacy_mode: { enabled: { type: 'boolean' } },
+  ptz_control: {
+    move: { type: 'string', enum: ['up', 'down', 'left', 'right', 'stop'], description: 'Camera PTZ gimbal direction or stop.' },
+    ptzSpeed: { type: 'number', minimum: 0.1, maximum: 1, default: 0.5, description: 'Camera PTZ speed 0.1..1.0.' },
+    durationMs: { ...integer(100, 2000), default: 400 },
+  },
   get_diagnostics: {},
 };
 const shortStep = {
@@ -107,6 +112,15 @@ function parse(args, parameters, driveRules) {
     if (typeof out.text !== 'string') return null;
     out.lineNum ??= 0;
   }
+  if (action === 'ptz_control') {
+    if (!out.move) return null;
+    if (out.move === 'stop') {
+      if (out.ptzSpeed !== undefined || out.durationMs !== undefined) return null;
+    } else {
+      out.ptzSpeed = out.ptzSpeed === undefined ? 0.5 : Math.round(out.ptzSpeed * 100) / 100;
+      out.durationMs ??= 400;
+    }
+  }
   if ((action === 'move_head' && out.yaw === undefined && out.pitch === undefined)
     || (action === 'set_volume' && out.volume === undefined)
     || (action === 'set_led' && Object.keys(out).length !== (out.brightness === undefined ? 3 : 1))
@@ -115,10 +129,14 @@ function parse(args, parameters, driveRules) {
   return { ...input, payload: out };
 }
 
+const optInActions = new Set(['ptz_control']);
+
 function capabilities(device) {
   if (!Object.hasOwn(kinds, device.kind)) return [];
-  return kinds[device.kind].filter(action => [device.supportedCommands, device.capabilities]
-    .every(list => !Array.isArray(list) || list.includes(action)));
+  const lists = [device.supportedCommands, device.capabilities].filter(Array.isArray);
+  return kinds[device.kind].filter(action => (optInActions.has(action)
+    ? lists.length > 0 && lists.every(list => list.includes(action))
+    : lists.every(list => list.includes(action))));
 }
 
 const number = value => Number.isFinite(value) ? value : null;
@@ -174,9 +192,10 @@ function receiptData(result) {
   const source = result.data ?? result.stream ?? result.diagnostics ?? {};
   const data = {};
   for (const key of ['velocity', 'angularVelocity', 'durationMs', 'effectiveDurationMs', 'watchdogTimeoutMs',
-    'pwm', 'lineNum', 'batteryPct', 'voltage', 'tempC', 'volume', 'fps', 'clients']) {
+    'pwm', 'lineNum', 'batteryPct', 'voltage', 'tempC', 'volume', 'fps', 'clients', 'ptzSpeed']) {
     if (Number.isFinite(source[key])) data[key] = source[key];
   }
+  if (['up', 'down', 'left', 'right', 'stop'].includes(source.move)) data.move = source.move;
   for (const key of ['measuredYawDeltaDeg', 'estimatedDistanceCm', 'actualDurationMs']) {
     const value = source[key] ?? source.lastMotion?.[key];
     if (Number.isFinite(value)) data[key] = value;
@@ -191,6 +210,7 @@ function receiptError(result) {
   if (/battery|电量/i.test(result?.error)) return 'Low battery or telemetry unavailable.';
   if (/after stop/i.test(result?.error)) return 'Drive acknowledgement arrived after stop.';
   if (/privacy/i.test(result?.error)) return 'Camera privacy mode prevented execution.';
+  if (/ptz|onvif/i.test(result?.error)) return 'Camera PTZ gimbal command failed.';
   if (/timeout|timed out/i.test(result?.error)) return 'Device timed out.';
   return 'Device reported command failure.';
 }
@@ -271,7 +291,7 @@ export function buildDeviceCommand(bridge, {
       + 'velocity (+angularVelocity left, − right), or 1..4 sequential steps. Default 1000 ms; omit watchdogTimeoutMs '
       + '(per-slice 50..500 ms, default 500) even for 1000–1500 ms. '
       + 'set_led RGB or rover brightness alone; set_oled lineNum 0..3 and text <=24; move_head yaw or pitch; set_volume volume; stream_control action; '
-      + 'privacy_mode enabled; otherwise {}. Dock on a rover only stops it. Never repeat unconfirmed motion.'
+      + 'privacy_mode enabled; ptz_control move (up/down/left/right/stop, optional ptzSpeed 0.1..1, durationMs 100..2000); otherwise {}. Dock on a rover only stops it. Never repeat unconfirmed motion.'
       + (conservative ? ' Drive limits: ±0.25 m/s, ±1.2 rad/s, 1500 ms.' : ''),
     async execute(args) {
       const input = parse(args, parameters, driveRules);

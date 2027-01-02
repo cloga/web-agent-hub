@@ -28,7 +28,9 @@ export function deviceFixture(overrides = {}) {
   };
   const devices = [
     { deviceId: 'desk', kind: 'stackchan', online: true, activeSession: { sessionId: 'current' } },
-    { deviceId: 'cam', kind: 'camera', online: true, telemetry: { streaming: false, privacyMode: true } },
+    { deviceId: 'cam', kind: 'camera', online: true,
+      supportedCommands: ['capture_photo', 'stream_control', 'privacy_mode', 'ptz_control', 'get_diagnostics'],
+      telemetry: { streaming: false, privacyMode: true } },
     { deviceId: 'off', kind: 'mobile_robot', online: false },
     { deviceId: 'car', kind: 'mobile_robot', online: true, diagnostics: { hardwareHealth: health } },
   ];
@@ -191,11 +193,14 @@ export async function checkDeviceRegistration(t, fixture, registered, invoke) {
     }
   }
   assert.equal((await invoke('device_command', { action: 'stop' })).ok, true);
+  assert.equal((await invoke('device_command', { action: 'ptz_control', deviceId: 'cam', payload: { move: 'left', ptzSpeed: 0.5, durationMs: 400 } })).ok, true);
+  assert.deepEqual(posts.at(-1), { path: '/api/devices/cam/command', action: 'ptz_control', sessionId: 'current',
+    payload: { move: 'left', ptzSpeed: 0.5, durationMs: 400 } });
   const diagnostics = await invoke('device_command', { action: 'get_diagnostics', deviceId: 'car' });
   assert.equal(diagnostics.ok, true);
   assert.deepEqual(diagnostics.data, { estimatedDistanceCm: 19, measuredYawDeltaDeg: -2.5, actualDurationMs: 1090 });
   assert.equal(approvals.length, 0);
-  assert.deepEqual(posts.map(p => p.action), ['drive', 'set_led', 'set_oled', 'stop', 'get_diagnostics']);
+  assert.deepEqual(posts.map(p => p.action), ['drive', 'set_led', 'set_oled', 'stop', 'ptz_control', 'get_diagnostics']);
   if (!owner) return;
   const escalation = await invoke('request_model_escalation', { reason: '需要排查竞态' });
   assert.equal(escalation.continuationTurnId, 't_next');

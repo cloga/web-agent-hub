@@ -24,7 +24,7 @@ import { createHubToolRegistry, resolveAgentToolsService } from './hubToolRegist
 import { createDshSubagentCatalogCache, createDshSubagentObserver } from './subagentProgress.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.151';
+export const RUNTIME_VERSION = '0.2.152';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');

@@ -199,6 +199,127 @@
   max-width: 140px;
 }
 
+.cam-ptz-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+  min-width: 0;
+}
+
+.cam-ptz-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cam-ptz-status {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.cam-ptz-status.is-error {
+  color: var(--danger);
+}
+
+.cam-ptz-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cam-ptz-pad {
+  display: grid;
+  grid-template-columns: repeat(3, 52px);
+  grid-template-rows: repeat(3, 42px);
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cam-ptz-spacer {
+  display: block;
+}
+
+.cam-ptz-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.cam-ptz-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.cam-ptz-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cam-ptz-btn.is-stop {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.cam-ptz-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.cam-ptz-btn-text {
+  font-size: 10px;
+}
+
+.cam-ptz-options {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.cam-ptz-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cam-ptz-chip {
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cam-ptz-chip.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .cam-strip-section,
 .cam-debug-section,
 .cam-bind-section {
