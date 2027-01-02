@@ -83,7 +83,8 @@ export function createScreenTargets({ screenImage, showImage, stage, forwardDevi
         if (!stage.getState().connectedClients) return failure('STAGE_OFFLINE');
         const format = formats[codec(data)];
         const filename = `${randomBytes(24).toString('hex')}.${format}`;
-        result = stage.show({ kind, url: `/stage/media/${filename}` }, { durationSec, filename, data, mime: `image/${format}` });
+        result = stage.show({ kind, url: `/stage/media/${filename}`, ...(card.title && { title: card.title }) },
+          { durationSec, filename, data, mime: `image/${format}` });
       } else if (kind === 'webpage') {
         const summary = await loadWebpage({ url, title: card.title, target: 'stage' }, options.webpage);
         if (!stage.getState().connectedClients) return failure('STAGE_OFFLINE');

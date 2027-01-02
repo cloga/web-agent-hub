@@ -80,6 +80,11 @@ test('image titles are optional metadata on every route and checked before share
   assert.deepEqual(calls, []);
   stage.attachClient({ readyState: 'open', sendJson() {} });
   assert.equal((await push({ target: 'stage', ...image, title: 'Preview' })).ok, true);
+  assert.equal(stage.getState().title, 'Preview');
+  assert.equal((await push({ target: 'stage', ...image, title: 'bad\ncaption' })).code, 'SCREEN_INVALID_PARAMS');
+  assert.equal(stage.getState().title, 'Preview');
+  assert.equal((await push({ target: 'stage', ...image })).ok, true);
+  assert.equal(stage.getState().title, '');
 });
 
 test('TV and Stage block nonpublic URLs and a mismatched session acknowledgement before publishing', async (t) => {

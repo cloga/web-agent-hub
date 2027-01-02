@@ -353,6 +353,7 @@ async function handlePostDeviceCommand(request) {
       if (targetSess && !targetSess.archivedAt && (targetSess.memberId === member.memberId || (!privateCapture && member.role === ROLES.OWNER))) {
         captureUploadGrant = {
           memberId: targetSess.memberId || member.memberId,
+          ...(targetSess.memberId !== member.memberId && { requestedBy: member.memberId }),
           sessionId: captureSid,
           expiresAt: new Date(Date.now() + CAPTURE_UPLOAD_GRANT_TTL_MS).toISOString(),
         };

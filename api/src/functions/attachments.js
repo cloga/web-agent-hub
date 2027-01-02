@@ -220,19 +220,30 @@ async function handlePresignAttachment(request) {
   }
 }
 
-async function findCaptureUploadMember(store, hostAuth, session) {
-  if (!session || session.archivedAt || typeof store.getDeviceRegistry !== 'function') return '';
+async function hasCaptureUploadGrant(store, hostAuth, session, memberHint = '') {
+  if (!session?.memberId || session.archivedAt || typeof store.getDeviceRegistry !== 'function') return false;
   const devices = (await store.getDeviceRegistry().catch(() => null))?.value?.devices;
-  if (!devices || typeof devices !== 'object' || Array.isArray(devices)) return '';
+  if (!devices || typeof devices !== 'object' || Array.isArray(devices)) return false;
   const now = Date.now();
   for (const rec of Object.values(devices)) {
     if (rec?.hostId !== hostAuth.hostId) continue;
     const grant = sanitizeCaptureUploadGrant(rec.captureUploadGrant, now);
-    if (grant && grant.sessionId === session.sessionId && (!session.memberId || grant.memberId === session.memberId)) {
-      return grant.memberId;
-    }
+    // Camera clients echo the command requester, not necessarily the session member.
+    if (grant && grant.sessionId === session.sessionId && grant.memberId === session.memberId
+      && (memberHint === '' || memberHint === grant.memberId || memberHint === grant.requestedBy)) return true;
   }
-  return '';
+  return false;
+}
+
+async function canUploadToSession(store, hostAuth, member, session, memberHint) {
+  if (!session?.memberId || session.archivedAt) return false;
+  const matchesSession = memberHint === '' || memberHint === session.memberId;
+  if (member) return matchesSession && member.memberId === session.memberId;
+  if (session.hostId === hostAuth.hostId && memberHint === session.memberId) return true;
+  const bound = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session);
+  if (bound && (bound.member.memberId === session.memberId || bound.member.role === ROLES.OWNER)
+    && (matchesSession || memberHint === bound.member.memberId)) return true;
+  return hasCaptureUploadGrant(store, hostAuth, session, memberHint);
 }
 
 async function uploadAttachment(request, sessionScoped) {
@@ -255,32 +266,23 @@ async function uploadAttachment(request, sessionScoped) {
   const relayBlocked = await rejectRelayOnlyAttachment(store, request.params?.sessionId || parsed.sessionId, hostAuth);
   if (relayBlocked) return relayBlocked;
 
-  let targetMemberId = hostAuth
-    ? sanitizeId(parsed.memberId)
-    : member.memberId;
   const sessionScope = sanitizeId(request.params?.sessionId);
-  const session = sessionScope ? await store.getSession(sessionScope) : null;
   if (request.params?.sessionId && request.params.sessionId !== sessionScope) {
     return { status: 400, jsonBody: { error: 'Invalid session path.' } };
   }
+  const session = sessionScope ? await store.getSession(sessionScope) : null;
+  const { memberId: memberHint = '', sessionId: sessionHint = '' } = parsed;
+  // An authorized actor may upload on behalf of a session, but cannot choose its blob namespace.
+  const targetMemberId = sessionScope ? session?.memberId : (hostAuth ? sanitizeId(memberHint) : member.memberId);
   if (sessionScoped) {
-    targetMemberId = hostAuth && session?.memberId ? await findCaptureUploadMember(store, hostAuth, session) : '';
-    if (!targetMemberId || parsed.memberId || parsed.sessionId) {
+    if (!hostAuth || memberHint !== '' || sessionHint !== '' || !await hasCaptureUploadGrant(store, hostAuth, session)) {
       return { status: 403, jsonBody: { error: 'TV attachments require a session capture grant.' } };
     }
   } else if (sessionScope) {
-    if (hostAuth && (!targetMemberId || session?.hostId !== hostAuth.hostId)) {
-      const deviceAuth = session ? await authorizeDeviceGatewaySessionAccess(store, hostAuth, session) : null;
-      const granted = deviceAuth?.member.memberId || await findCaptureUploadMember(store, hostAuth, session);
-      if (!granted || (targetMemberId && targetMemberId !== granted)) {
-        const archivedFollow = session ? await resolveDeviceGatewayArchivedPhase(store, hostAuth, session) : null;
-        if (archivedFollow) return archivedFollow;
-        return { status: 403, jsonBody: { error: 'Forbidden' } };
-      }
-      targetMemberId = granted;
-    }
-    if (!session || session.archivedAt || session.memberId !== targetMemberId
-      || (parsed.sessionId && parsed.sessionId !== sessionScope) || (parsed.memberId && parsed.memberId !== targetMemberId)) {
+    if ((sessionHint !== '' && sessionHint !== sessionScope)
+      || !await canUploadToSession(store, hostAuth, member, session, memberHint)) {
+      const archivedFollow = hostAuth && session && await resolveDeviceGatewayArchivedPhase(store, hostAuth, session);
+      if (archivedFollow) return archivedFollow;
       return { status: 403, jsonBody: { error: 'Session attachment access denied.' } };
     }
   }
