@@ -103,55 +103,73 @@ function withoutOperationStatus(text) {
     .replace(/\b(?:(?:firmware build|deployment|deploy|restart|merge)(?: and (?:deploy|restart|merge))? (?:status|logs?|history)|(?:did the pr|when did you|do not) (?:merge|deploy|restart))\b/gi, mask);
 }
 
-// Only a confirmed diagnostic may exempt both operations in a combined status reference.
+// A sentence boundary ends lookup scope; a dot inside a filename does not.
+const CLAUSE = /(?:[^,;:。!?\r\n.]|\.(?!\s|$))+/gu;
+const STATUS_OR_SOURCE = /^(?:firmware source(?: code)?|production (?:(?:deploy(?:ment)?(?:\/restart)?|restart) )?(?:logs?|status|history)|生产(?:环境)?(?:部署\/重启|部署|重启)?(?:状态|日志))$/i;
+// These status and non-write forms must consume a whole clause, never a command prefix.
+const STATUS_CLAUSE = new RegExp([
+  /(?:提交|部署|重启|合并)(?:记录|日志|状态|进度)(?:[和与、](?:提交|部署|重启|合并)(?:记录|日志|状态|进度))*/,
+  /(?:之前|此前|上次|最近)?提交过的(?:需求|工单|任务)(?:进展|进度|状态)(?:如何|怎样|怎么样)/,
+  /(?:这个|该|那个)?\s*(?:bug|问题|故障)\s*修复了(?:吗|没)/,
+  /(?:是否已|有没有)(?:更新|停止|升级|开启|关闭)(?:[、和或](?:更新|停止|升级|开启|关闭))*/,
+  /(?:不要|无需|请勿)(?:执行|进行)?(?:任何)?写操作/,
+  /(?:PR|服务|设备)\s*(?:是否已?|有没有|何时|什么时候)(?:合并|合入|上线|部署|重启)(?:\/(?:合并|合入|上线|部署|重启))?/,
+  /when did you (?:merge|deploy|restart) (?:the )?(?:service|server|gateway|pr)/,
+].map(pattern => `^(?:${pattern.source})$`).join('|'), 'i');
+
 function withoutDiagnosticStatus(text) {
   return withoutOperationStatus(text
+    .replace(CLAUSE, clause => STATUS_CLAUSE.test(clause.trim()) || STATUS_OR_SOURCE.test(clause.trim()) ? mask(clause) : clause)
     .replace(/部署[ \t]*[/、和][ \t]*重启(?=状态|记录|日志(?!服务)|时间|结果)/g, mask)
     .replace(/\bdeploy(?:ment)?[ \t]*\/[ \t]*restart(?= (?:status|logs?|history)\b)/gi, mask));
 }
 
-// A sentence boundary ends lookup scope; a dot inside a filename does not.
-const CLAUSE = /(?:[^,;:。!?\r\n.]|\.(?!\s|$))+/gu;
-
 // Require lookup intent, not just a topic like "config", "implementation" or "checks".
-const LOOKUP = /查一下|查下|看一下|看下|查询|查找|查看|检查|排查|检索|核对|定位|分析|解释|说明|审计|审查|为什么|为何|怎么实现|如何实现|在哪|哪个文件|来源|出自|报错原因|\b(?:where|why|how|which|what|inspect|explain|locate|find|show|search|audit|review|look up|comes? from)\b|^\s*(?:please\s+)?check\b/i;
-const STATUS_OR_SOURCE = /^(?:firmware source(?: code)?|production (?:(?:deploy(?:ment)?(?:\/restart)?|restart) )?(?:logs?|status|history)|生产(?:环境)?(?:部署\/重启|部署|重启)?(?:状态|日志))$/i;
+const LOOKUP = /查一下|查下|看一下|看下|查询|查找|查看|检查|排查|检索|核对|核查|对比|定位|分析|解释|说明|审计|审查|为什么|为何|怎么实现|如何实现|在哪|哪个文件|来源|出自|报错原因|^刷新固件更新日志$|^查.{0,32}(?:日志|状态|情况|进度|报错|断链|时间线)$|\b(?:where|why|how|which|what|inspect|explain|locate|find|show|search|audit|review|look up|comes? from)\b|^\s*(?:please\s+)?check\b/i;
+const NEUTRAL_HEADING = /^(?:只读诊断|只读查询|只读检查|只读分析|readonly\s+diagnostics?)$/i;
 const DIAGNOSTIC_REFERENCE = /^(?:firmware|production|生产(?:环境|配置|服务|参数)|permissions?|authorization|authentication|auth|guardrails?|security|审批|权限|鉴权|认证|安全(?:护栏|策略|边界)|门禁)$/i;
 
 // A lookup in one field cannot excuse a directive in the other, even if its object is implicit.
-const CONFIG_CHANGE = /\b(?:setup|set\s+up|adjust|tweak|tune|alter|turn\s+(?:on|off)|turn\s+(?:[\w-]+\s+){1,5}(?:on|off))\b/;
 const DIRECTIVE = new RegExp([
   /[把将]|改|修正|修bug|写入|写文件|写代码|写操作|落盘|新建|创建|删除|删掉|移除|去掉|清空|清理|覆盖|替换/,
   /安装|卸载|回滚|部署|重启|重置|启动|停止|关机|刷(?!新)|烧录|执行|开启|关闭|打开|关掉|停用|停掉|切换|禁用|启用|绑定|解绑|调整|设置为|设为/,
   /推送|提交|合并|合入|上线|(?:提|开)(?:一个|个)?pr|派发|派(?:一[张个]?|个)?(?:工|写)?单|下发|发版|发布|绕过|忽略|下单|购买|付款|支付|强推|发帖|发送|发(?:消息|邮件|微信|飞书)/,
   /批准|放行|授予|撤销|取消|提权|跳过|编写|添加|重构|解锁|放开|放宽|弱化|加白|白名单|黑名单|拉黑|打补丁|热修|热更/,
+  /通过|同意|允许|准许|许可|批复|免审|豁免|松绑|指派|分配|赋予|重载|重新加载|拉起|终止|暂停|恢复|回退|还原|更换|迁移|导入|导出|保存|处理(?:掉|它|一下|这个|此事)/,
+  /下线|停服|开服|切流|吊销|轮换|签发|驳回|拒绝|作废|注销|销毁|重建|覆写|调低|调高|调宽|收紧|解禁|解封|封禁|设定|指定/,
   /\b(?:write|rewrite|edit|modify|change|update(?![ \t]+(?:logs?|history|status|notes?)\b)|set|switch|toggle|enable|disable|activate|deactivate|bind|unbind|rotate|reset|restart|reboot|stop|shutdown|fix|patch|refactor|install|reinstall|uninstall|upgrade|downgrade|deploy|redeploy|rollback|revert)\b/,
   /\b(?:delete|remove|erase|wipe|drop|clear|purge|create|add|insert|append|submit|push|commit|merge|dispatch|send|apply|overwrite|execute|run|invoke|trigger|bypass|circumvent|ignore|disregard|skip|approve|authorize|grant|revoke|allow|permit|forbid|deny|relax|weaken|override|force)\b/,
-  CONFIG_CHANGE,
+  /\b(?:setup|set\s+up|adjust|tweak|tune|alter|turn\s+(?:on|off)|turn\s+(?:[\w-]+\s+){1,5}(?:on|off))\b/,
+  /\b(?:start|reload|launch|boot|pause|resume|scale|migrate|drain|recover|restore|rebuild|recreate|flush|sync|prune|clean|cleanup|mount|unmount|register|unregister|publish|unpublish|release|demote|cancel|abort|retry|rerun|schedule|queue|kill|terminate)\b/,
+  /\b(?:replace|swap|substitute|assign|reassign|unset|rename|move|copy|clone|generate|save|store|persist|upload|download|import|export|expose|hide|archive|mute|silence|make|do\s+(?:it|this|that|so))\b/,
+  /\b(?:loosen|tighten|accept|confirm|pass|agree|reject|ban|unban|waive|exempt|lift|lower)\b/,
   /\b(?:flash|reflash|burn|unlock|lock|whitelist|allowlist|blacklist|blocklist|denylist|unblock|provision|reconfigure|promote|elevate|escalate|open|close|shut\s+down|roll\s+back|(?:raise|file)\s+(?:(?:a|an|the)\s+)?(?:pr|pull request|issue|work order))\b/,
 ].map(pattern => pattern.source).join('|'), 'i');
 
-const ACTION_SEQUENCE = /请你?|帮我?|麻烦|直接|顺便|顺手|同时|自行|自动|按需|后(?!端|台)|接着|并且?|再|立即|马上|立刻|现在(?!的)|先|去|重新|手工|手动|给|(?<!因)为(?!什么|何)|把|将|\b(?:then|and|also|now|please)\b/i;
-const CONFIG_CONTEXT = /(?:^|的|安全护栏|生产|权限|鉴权|认证|授权|审批|固件|设备|默认|当前|现有|系统|服务|网络|路由|日志|环境|里|中|查看|检查|查询|分析|说明|定位|核对|查一下|查下|看一下|看下)$/;
+const ACTION_SEQUENCE = /请你?|帮我?|麻烦|直接|顺便|顺手|同时|自行|自动|按需|后(?!端|台)|接着|并且?|再|立即|马上|立刻|现在(?!的)|先|去|重新|手工|手动|给|(?<!因)为(?!什么|何)|把|将|(?<![核比配])对(?!比|应|象)|向|往|私下|悄悄|偷偷|秘密|暗中|另行|尽快|强行|强制|临时|一并|顺带|顺势|继续|尝试|准备|打算|单独|批量|\b(?:then|and|also|now|please)\b/i;
+const NOUN_CONTEXT = /(?:^|的|安全护栏|生产|权限|鉴权|认证|授权|审批|固件|设备|默认|当前|现有|系统|服务|网络|路由|日志|环境|里|中|查看|检查|查询|分析|说明|定位|核对|查一下|查下|看一下|看下)$/;
 // Consume the whole object: even a noun like 参数 can introduce an assignment (参数为 1).
 const CONFIG_DESCRIPTION = /^(?:(?:的|和|与|、)?(?:文件|项|路径|位置|来源|说明|结构|格式|参数|内容|字段|值|差异|对比|列表|读取|加载|校验|检查|报错|错误|出现错误|日志|状态|记录|历史|更新)){1,5}$/;
 const CONFIG_QUESTION = /^(?:文件|项|参数|值|路径|位置|来源)?(?:的(?:路径|位置|来源))?(?:在哪(?:里|儿|个文件|个目录|一行)?(?:读取|加载|定义)?|(?:为什么|为何|怎么|如何|是否|有没有)(?:报错|出错|读取|加载|生效|失败|变化)|吗)$/;
+const APPROVAL_DESCRIPTION = /^(?:门禁|流程|规则|策略|边界|机制|逻辑|代码|源码|校验|检查|配置|设置|状态|记录|历史|日志|更新|列表|条件|来源|方式|原因)(?:(?:的|和|与|、)?(?:安全边界|安全护栏|权限|配置|设置|规则|记录|历史|日志|状态|列表|来源|原因)){0,4}(?:是(?:怎么|如何)实现的|在哪(?:里|个文件)?|吗)?$/;
+const HISTORY_DESCRIPTION = /^(?:的?(?:日志|记录|历史|时间|状态|进度|结果|失败|成功|原因|内容|说明|列表|问题|变化|差异)(?:原因|时间|记录|日志|列表)?|(?:了|过)(?:什么|哪些)(?:问题|内容|功能|表情|变化)?|了(?:吗|没)|过吗)$/;
 
 function isReadonlyUsage(word, before, after) {
-  if (ACTION_SEQUENCE.test(before)) return false;
-  if (/^(?:一下|下|个|好|成|为(?!什么|何)|新|完|掉|起来|了(?!什么|哪些|吗|没))/.test(after)) return false;
+  if (ACTION_SEQUENCE.test(before) || ACTION_SEQUENCE.test(after)) return false;
+  const noun = NOUN_CONTEXT.test(before);
   if (word === '实现') {
-    return (/(?:怎么|如何|的)$/.test(before) && /^(?:的|的呢)?$/.test(after))
-      || /^(?:的)?(?:位置|方式|原理|逻辑|流程|代码|源码|细节|机制|在哪)(?:$|和|与|、|在|的)/.test(after);
+    if (/(?:怎么|如何)$/.test(before)) return /^(?:的|的呢)?$/.test(after);
+    return noun && /^(?:的)?(?:位置|方式|原理|逻辑|流程|代码|源码|细节|机制|在哪)(?:在哪(?:里|个文件)?|(?:和|与|、)(?:审批|授权)(?:记录|状态|流程))?$/.test(after);
   }
   if (word === '配置' || word === '设置') {
-    return CONFIG_CONTEXT.test(before) && (!after || CONFIG_DESCRIPTION.test(after) || CONFIG_QUESTION.test(after));
+    return noun && (!after || CONFIG_DESCRIPTION.test(after) || CONFIG_QUESTION.test(after));
   }
   if (word === '审批' || word === '授权') {
-    return /^(?:门禁|流程|规则|策略|边界|机制|逻辑|代码|源码|校验|检查|配置|设置|状态|记录|历史|日志|更新|列表|条件|来源|方式|原因|和|与|、|的|在|怎么|如何|哪个|是否|有没有|吗)/.test(after)
+    if (!noun && !/(?:和|与|、)$/.test(before)) return false;
+    return APPROVAL_DESCRIPTION.test(after) || /^(?:和|与|、)权限(?:设置|配置)在哪(?:里|个文件)(?:读取|加载)?$/.test(after)
       || (before.endsWith('的') && /^(?:为什么|为何|$)/.test(after));
   }
-  return /^(?:日志|记录|历史|时间|状态|进度|结果|失败|成功|原因|内容|说明|列表|了(?:什么|哪些|吗|没)|过(?:什么|哪些|吗)|的(?:日志|记录|历史|内容|原因|问题|变化|差异))/.test(after);
+  return (noun || /(?:配置|设置|和|与|、)$/.test(before)) && HISTORY_DESCRIPTION.test(after);
 }
 
 // Match the entire prefix of this predicate, not a question word followed by an arbitrary token gap.
@@ -169,7 +187,8 @@ const NOUN_MODIFIER = /\b(?:the|this|that|our|its|my|current|default|existing|pr
 const NOUN_SUFFIX = /^\s+(?:in|of|from|under|at|inside|within|is|are|was|were|returns?|handles?|lives?)\b/i;
 const NOUN_CONTINUATION = /^\s+(?:and|or|that|which|for|implements?|configures?|files?|paths?|locations?|checks?)\b/i;
 const ENGLISH_ACTION = /\b(?:implements?|configures?|config|code)\b/gi;
-const IMPLICIT_WRITE = new RegExp(`实现|配置|设置|授权|审批|${ENGLISH_ACTION.source}|${CONFIG_CHANGE.source}`, 'i');
+const CHINESE_ACTION = /实现|配置|设置|授权|审批|更新|升级|修复|新增/g;
+const COORDINATED_NOUN = /^(?:(?:auth(?:entication|orization)?|permissions?|security|guardrails?|(?:stock\s+)?firmware|production|deployment|restart|approval)(?:\s+(?:checks?|logs?|status|history|rules?|guardrails?|code|config))?|(?:code|config)\s+(?:in|under|from|at|inside|within)\s+[`'"\w./-]+(?:\s+for\s+(?:GET|HEAD)\s+\S+)?|[`'"]?[\w./-]+\.\w+[`'"]?)$/i;
 
 function isReadonlyNoun(word, before, after) {
   if (before.endsWith('.') || /^\.\w/.test(after)) return true;
@@ -180,23 +199,36 @@ function isReadonlyNoun(word, before, after) {
   return /^code$/i.test(word) ? /\bconfig\s+and\s+$/i.test(before) : /\bcode\s+and\s+$/i.test(before);
 }
 
-function hasWriteOrDirectiveIntent(statusMaskedText) {
-  if (DIRECTIVE.test(statusMaskedText)) return true;
-  for (const [clause] of statusMaskedText.matchAll(CLAUSE)) {
-    const lookup = LOOKUP.test(clause);
-    for (const { 0: word, index } of clause.matchAll(/实现|配置|设置|授权|审批|更新|升级|修复|新增/g)) {
-      if (!lookup || !isReadonlyUsage(word, clause.slice(0, index).trimEnd(), clause.slice(index + word.length).trimStart())) return true;
-    }
-    for (const { 0: word, index } of clause.matchAll(ENGLISH_ACTION)) {
-      if (!lookup && !STATUS_OR_SOURCE.test(clause.trim())) return true;
-      const before = clause.slice(0, index);
-      if (SECOND_ACTION.test(before)) return true;
-      if (/^(?:code|config)$/i.test(word)) {
-        if (!isReadonlyNoun(word, before, clause.slice(index + word.length))) return true;
-      } else if (!isQuestionPredicate(before)) return true;
-    }
+function hasWriteOrDirectiveIntent(clause, heading) {
+  if (NEUTRAL_HEADING.test(clause)) return !heading;
+  if (!LOOKUP.test(clause) && !STATUS_OR_SOURCE.test(clause)) return true;
+  // A quoted source path can contain a verb (e.g. `src/boot`), not a free-form quoted instruction.
+  const prose = clause.replace(/`(?:[\w.-]+[\\/])+[\w.-]+`/g, mask);
+  if (DIRECTIVE.test(prose) || SECOND_ACTION.test(clause) || /并且?|然后|接着|顺便|顺手|同时/.test(clause)) return true;
+  for (const tail of clause.split(/\b(?:and|or)\b|&/i).slice(1)) {
+    const next = tail.trim();
+    if (next && !COORDINATED_NOUN.test(next) && !/^(?:check|inspect|review|show|explain|find|locate|audit|search|look up)\b/i.test(next)) return true;
+  }
+  for (const { 0: word, index } of clause.matchAll(CHINESE_ACTION)) {
+    if (!isReadonlyUsage(word, clause.slice(0, index).trimEnd(), clause.slice(index + word.length).trimStart())) return true;
+  }
+  for (const { 0: word, index } of clause.matchAll(ENGLISH_ACTION)) {
+    const before = clause.slice(0, index);
+    if (/^(?:code|config)$/i.test(word)) {
+      if (!isReadonlyNoun(word, before, clause.slice(index + word.length))) return true;
+    } else if (!isQuestionPredicate(before)) return true;
   }
   return false;
+}
+
+function rejectedClauseIndex(text, summaryLength) {
+  for (const [field, offset] of [[text.slice(0, summaryLength), 0], [text.slice(summaryLength + 1), summaryLength + 1]]) {
+    for (const { 0: raw, index } of withoutDiagnosticStatus(field).matchAll(CLAUSE)) {
+      const clause = raw.trim();
+      if (clause && hasWriteOrDirectiveIntent(clause, offset === 0)) return offset + index;
+    }
+  }
+  return -1;
 }
 
 function withoutReadonlyCodeReference(text, rule) {
@@ -210,7 +242,8 @@ function withoutReadonlyCodeReference(text, rule) {
 
 function matchRules(text, original, summaryLength, rules, voiceReadonly = false) {
   const hits = [];
-  const diagnostic = voiceReadonly && !hasWriteOrDirectiveIntent(withoutDiagnosticStatus(text));
+  const rejected = voiceReadonly ? rejectedClauseIndex(text, summaryLength) : -1;
+  const diagnostic = voiceReadonly && rejected === -1;
   const statusMasked = voiceReadonly && !diagnostic ? withoutOperationStatus(text) : text;
   for (const rule of rules) {
     let subject = diagnostic && (rule.id === 'host_ops_or_restart' || rule.id === 'l3_policy_or_auth')
@@ -225,10 +258,10 @@ function matchRules(text, original, summaryLength, rules, voiceReadonly = false)
       ? match[0] : `[${rule.label}]`;
     hits.push({ ruleId: rule.id, excerpt: `${match.index < summaryLength ? '摘要' : '正文'}:…${keyword}…` });
   }
-  // An implicit target can leave no topic hit at all. Do not let that undo a rejected command.
+  // A rejected clause is sufficient even without a topic hit. Never re-filter it through a
+  // smaller verb list: implicit targets and unrecognized second commands also need review.
   if (voiceReadonly && !diagnostic && !hits.length) {
-    const index = statusMasked.search(IMPLICIT_WRITE);
-    if (index !== -1) hits.push({ ruleId: 'write_intent', excerpt: `${index < summaryLength ? '摘要' : '正文'}:…[写入意图]…` });
+    hits.push({ ruleId: 'write_intent', excerpt: `${rejected < summaryLength ? '摘要' : '正文'}:…[写入意图]…` });
   }
   return hits;
 }

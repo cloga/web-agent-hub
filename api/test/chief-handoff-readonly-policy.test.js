@@ -79,9 +79,60 @@ const diagnostics = [
   ['work_order_pr_status', '查询生产部署/重启状态'],
   ['work_order_pr_status', '查询生产部署状态和重启记录'],
   ['work_order_pr_status', 'Check production deployment/restart status'],
+  ['work_order_pr_status', 'Check PR and firmware build status'],
+  ['work_order_pr_status', 'production deployment status'],
+  ['work_order_pr_status', 'production deployment/restart status'],
+  ['work_order_pr_status', '生产部署状态'],
+  ['code_config_readonly', '核对后台权限配置对比'],
+  ['code_config_readonly', '查看授权策略，查询审批流程和记录'],
+  ['code_config_readonly', '查看权限的实现逻辑，核对配置文件位置'],
+  ['log_inspection', '查看固件升级记录，查看固件修复历史，查看固件新增内容'],
+  ['log_inspection', 'Inspect production logs and check firmware update notes'],
 ];
 
+const englishDirectives = [
+  'start reload launch boot pause resume scale migrate drain recover restore rebuild recreate flush sync prune',
+  'clean cleanup mount unmount register unregister publish unpublish release demote cancel abort retry rerun',
+  'schedule queue kill terminate replace swap substitute assign reassign unset rename move copy clone generate',
+  'save store persist upload download import export expose hide archive mute silence make loosen tighten accept',
+  'confirm pass agree reject ban unban waive exempt lift lower',
+].join(' ').split(' ');
+const chineseDirectives = [
+  '通过 同意 允许 准许 许可 批复 免审 豁免 松绑 指派 分配 赋予 重载 重新加载 拉起 终止 暂停 恢复 回退 还原 更换 迁移',
+  '导入 导出 保存 下线 停服 开服 切流 吊销 轮换 签发 驳回 拒绝 作废 注销 销毁 重建 覆写 调低 调高 调宽 收紧 解禁 解封 封禁 设定 指定',
+].join(' ').split(' ');
+
 const instructions = [
+  'Check production status and start the service', 'Inspect auth code and replace the validator',
+  'Check production status and bounce the gateway', 'Inspect auth code and handle it',
+  'Inspect the firmware source code in `src/boot` and boot the gateway',
+  'Inspect production logs and `start the service`', 'Check status; handle it', '查主机日志，处理掉',
+  '查看提交记录，提交它', '是否已更新、停止、升级、开启或关闭；启动服务', '不要执行任何写操作，重载网关',
+  '查看审批状态和处理掉', '查看生产环境并处理掉', 'Inspect production logs and then handle it',
+  '查看生产环境处理掉', '查看生产环境和处理掉', '查看权限日志，处理掉后查看结果',
+  'Inspect production logs or bounce it', 'Check production status and bounce the gateway and check it',
+  'Inspect production logs and quietly bounce the gateway', 'Show production logs and process them',
+  'Inspect auth code; handle it', 'Check production status. Handle it', 'Handle it; inspect auth code',
+  'Check production status then handle it', 'Check production status so we can handle it',
+  'Check production status and do it', 'Check production status and do this', 'Check production status and do that',
+  'Check production status and do so', 'Inspect firmware source and review auth logs and bounce the gateway',
+  '查看审批状态，通过它', '查看审批状态，处理掉', '处理掉。查看审批状态', '查看权限校验\n处理掉',
+  '查看权限校验授权策略给管理员', '查看权限校验审批规则为通过', '查看权限校验私下审批配置',
+  '查看权限校验悄悄实现代码', '查看权限校验对生产环境配置参数', '查看权限校验向生产环境配置参数',
+  '查看权限校验往生产环境设置参数', '查看固件私下更新日志', '查看固件更新记录给管理员',
+  '查看固件升级历史到2.0', '查看权限的实现方式和处理掉', '查看审批规则额外操作', '查看授权策略到所有用户',
+  '查看固件修复了什么问题后处理掉', '查看固件新增了哪些表情到设备', '查看固件升级历史并继续',
+  '查看权限的实现位置在目标环境执行', '查看权限的实现代码的额外操作', '查看权限设置记录向目标生效',
+  '查看日志，处理掉', 'Inspect logs; handle it', 'Check status and bounce it',
+  ...englishDirectives.flatMap(verb => [`${verb} it`, `Inspect production logs to ${verb} it`]),
+  ...chineseDirectives.flatMap(verb => [`${verb}它`, `查看权限并${verb}它`]),
+  ...['it', 'this', 'that', 'so'].map(target => `Check logs do ${target}`),
+  ...['私下', '悄悄', '偷偷', '秘密', '暗中', '另行', '尽快', '强行', '强制', '临时', '一并', '顺带',
+    '顺势', '继续', '尝试', '准备', '打算', '单独', '批量'].map(marker => `查看日志${marker}生产环境配置参数`),
+  ...['审批', '授权'].flatMap(word => [`查看权限${word}规则到目标`, `查看权限私下${word}规则`, `查看权限未知${word}流程`]),
+  ...['更新', '升级', '修复', '新增'].flatMap(word => [
+    `查看固件${word}记录到目标`, `查看固件${word}历史给管理员`, `查看固件暗中${word}日志`, `查看固件未知${word}日志`,
+  ]),
   'implement auth checks', 'Please implement security guardrails', 'implement firmware code',
   'config auth', 'config production', 'configure security checks', 'approve auth config',
   '实现安全护栏', '请实现权限校验', '配置权限', '配置生产环境', '审批权限配置', '请审批生产配置',
@@ -261,6 +312,11 @@ test('verified voice turns pass both the classifier and the independent readonly
   for (const [category, prompt] of diagnostics) {
     assert.equal((await authorize(category, prompt)).authMode, 'voiceprint_owner_auto', prompt);
   }
+  for (const summary of ['只读诊断', '只读查询', '只读检查', '只读分析', 'Readonly diagnostic', 'READONLY diagnostics']) {
+    const prompt = 'Inspect auth code; check production logs';
+    assert.equal(classify(prompt, { summary }).highRisk, false, summary);
+    assert.equal((await authorize('code_config_readonly', prompt, summary)).authMode, 'voiceprint_owner_auto', summary);
+  }
 });
 
 test('verified voice evidence cannot authorize commands in either field or a second clause', async t => {
@@ -271,6 +327,12 @@ test('verified voice evidence cannot authorize commands in either field or a sec
     if (audit.authMode !== 'manual_approval' || audit.fallbackReason !== 'write_intent') failures.push(prompt);
   }
   for (const [summary, prompt] of [
+    ['查看审批状态', '通过它'], ['通过它', '查看审批状态'], ['查看审批状态', '处理掉'], ['处理掉', '查看审批状态'],
+    ['start the service', 'Check production status'], ['Inspect auth code', 'handle it'], ['handle it', 'Inspect auth code'],
+    ['只读诊断；处理掉', '查看审批状态'], ['查看审批状态', '只读诊断'], ['readonly diagnostics; handle it', 'Inspect auth code'],
+    ['Check production status', 'readonly diagnostics'], ['Check production status; handle it', 'Inspect logs'],
+    ['查看权限状态', '只读分析'], ['只读诊断；处理掉', '查看权限状态'],
+    ['只读诊断', '通过它'], ['只读检查', 'start the service'], ['start the service', 'Inspect logs'],
     ['Inspect auth code', 'implement it'], ['配置生产环境', '核对日志'], ['审批一下', '查看权限校验逻辑'],
     ['查看权限代码', '将其重置'], ['Check auth code', 'just config'], ['help me config', 'Inspect production logs'],
     ['Which files implement auth?', 'configure it'], ['查看生产环境状态', '顺便升级设备'],
