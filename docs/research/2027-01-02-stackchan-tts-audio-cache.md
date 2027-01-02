@@ -8,11 +8,11 @@ Linux, Node 22.24.0, FFmpeg n9.0.2-17-g2a571b6068 (libopus), temporary local dir
 
 | Pass | TTS | FFmpeg | Packets | p50 ms | p95 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Empty directory | 24 | 24 | 408 | 18.741 | 19.331 |
-| Same process, same cache | 0 | 0 | 408 | 0.027 | 0.069 |
-| Fresh instance, same directory | 0 | 0 | 408 | 0.160 | 0.366 |
+| Empty directory | 24 | 24 | 408 | 18.951 | 20.029 |
+| Same process, same cache | 0 | 0 | 408 | 0.028 | 0.078 |
+| Fresh instance, same directory | 0 | 0 | 408 | 0.239 | 0.539 |
 
-Raw Opus: 69,888 bytes. The 24 packs used 73,416 bytes including framing, creation time, voice/alert digests and checksum. Per-packet Base64 alone would use 93,696 bytes before JSON (~22% more space saved by packs relative to Base64). No cloud, robot, physical disk cold-start, provider quota or end-to-end latency was measured. The repeatable acceptance signal is **zero calls on a hit**, not a timing threshold.
+Both warm passes matched all 408 cold packets byte for byte. Raw Opus: 69,888 bytes. The 24 packs used 73,416 bytes including framing, creation time, voice/alert digests and checksum. Per-packet Base64 alone would use 93,696 bytes before JSON (packs save 21.6%). No cloud, robot, physical disk cold-start, provider quota or end-to-end latency was measured. The repeatable acceptance signal is **zero calls on a hit**, not a timing threshold.
 
 ## Design and verification
 

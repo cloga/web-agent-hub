@@ -626,7 +626,7 @@ export async function speakToDevice(
       if (lang) synthOpts.lang = lang;
       const useCache = sentence => device.audioFormat === 'opus' && ttsAudioCache?.accepts(sentence, cacheable);
       const prepareItem = async (sentence) => {
-        if (!canSynth || isAborted() || device.conn.readyState !== 'open') return { audio: null, preparedPackets: null, synthMs: null };
+        if ((!canSynth && !useCache(sentence)) || isAborted() || device.conn.readyState !== 'open') return { audio: null, preparedPackets: null, synthMs: null };
         const synthStart = Date.now();
         try {
           if (useCache(sentence)) return await ttsAudioCache.prepare(sentence, { device, volume, synthOpts, signal, cacheable });

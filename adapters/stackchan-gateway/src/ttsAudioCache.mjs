@@ -57,11 +57,12 @@ export function ttsCacheKey(text, opts = {}) {
 }
 
 function describe(identity) {
-  const { text, audioProfile } = identity;
+  const { text, lang, style, speed, pitch, audioProfile } = identity;
   return {
     key: digest(JSON.stringify(identity)), voiceKey: digest(identity.voice),
     // An unconfigured offline boot may recover only these two literals, with matching gain/profile.
-    cueKey: Object.values(OFFLINE_ALERT_PHRASES).includes(text) ? digest(JSON.stringify([text, audioProfile])) : '0'.repeat(64),
+    cueKey: Object.values(OFFLINE_ALERT_PHRASES).includes(text)
+      ? digest(JSON.stringify([text, lang, style, speed, pitch, audioProfile])) : '0'.repeat(64),
   };
 }
 
@@ -185,9 +186,13 @@ export function createTtsAudioCache({ speechProvider, audioCodec, env = process.
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     const dir = fs.lstatSync(cacheDir);
     if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o1000)) throw new Error('not a private directory');
-    if ((dir.mode & 0o7777) !== 0o700) fs.chmodSync(cacheDir, 0o700);
+    const names = fs.readdirSync(cacheDir);
+    if ((dir.mode & 0o7777) !== 0o700) {
+      if (names.some(name => !/^[a-f0-9]{64}\.(?:opuspack|tmp\.\d+\.[a-f0-9]+)$/.test(name))) throw new Error('not a dedicated cache directory');
+      fs.chmodSync(cacheDir, 0o700);
+    }
     const entries = [];
-    for (const name of fs.readdirSync(cacheDir)) {
+    for (const name of names) {
       if (!/^[a-f0-9]{64}\.opuspack$/.test(name)) continue;
       const key = name.slice(0, 64);
       try {
@@ -253,7 +258,7 @@ export function createTtsAudioCache({ speechProvider, audioCodec, env = process.
   function findKey(id) {
     const { key, cueKey } = describe(id);
     if (mem.has(key) || disk.has(key)) return key;
-    if ((!speechProvider?.configured || id.provider === 'auto') && Object.values(OFFLINE_ALERT_PHRASES).includes(id.text)) {
+    if (id.provider === 'auto' && !id.voice && Object.values(OFFLINE_ALERT_PHRASES).includes(id.text)) {
       return [...disk.values()].reverse().find(entry => entry.cueKey === cueKey)?.key ?? key;
     }
     return key;
@@ -302,7 +307,7 @@ export function createTtsAudioCache({ speechProvider, audioCodec, env = process.
       if (hit) return { ...empty(), synthMs: 0, preparedPackets: hit };
     }
     stats.misses++;
-    if (flight.cancelled || !speechProvider?.configured) return empty();
+    if (flight.cancelled || !speechProvider?.configured || typeof speechProvider.synthesize !== 'function') return empty();
     // A voice switch during a failed asynchronous disk read must not poison the old key.
     const changed = key !== ttsCacheKey(id.text, { ...opts, speechProvider });
     if (changed && opts.prewarm) return empty();

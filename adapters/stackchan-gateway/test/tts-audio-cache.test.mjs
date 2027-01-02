@@ -278,6 +278,48 @@ test('prewarm off keeps read-through, does not cache supplied audio or accept pu
   assert.equal(f.encodes.length, 3);
 });
 
+test('a known voice can replay disk hits without a configured synthesizer but never synthesize misses', async t => {
+  const f = fixture(t);
+  await f.open().prepare(stop);
+  f.speechProvider.configured = false;
+  const runtime = f.runtime();
+  const say = text => runtime.speakToDevice(f.device, text, { ttsStartSubtitleDelayMs: 0 });
+  assert.equal((await say(stop)).sentPackets, packets.length);
+  assert.equal((await say(light)).sentPackets, 0);
+  assert.equal((await say('普通对话内容。')).sentPackets, 0);
+  assert.deepEqual(f.sent, packets);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.encodes.length, 1);
+});
+
+test('offline boot fallback cannot substitute another known voice, speed or software gain', async t => {
+  const f = fixture(t);
+  const { offline } = OFFLINE_ALERT_PHRASES;
+  await f.open().prepare(offline);
+  f.speechProvider.configured = false;
+  const c = f.open();
+  assert.deepEqual(await c.lookup(offline), packets);
+  assert.equal(await c.lookup(offline, { synthOpts: { speed: 1.2 } }), null);
+  f.speechProvider.setProvider('', { voice: 'B' });
+  assert.equal(c.has(offline), false);
+  assert.equal(await c.lookup(offline), null);
+  const unknown = f.open({ speechProvider: { configured: false } });
+  assert.deepEqual(await unknown.lookup(offline), packets);
+  assert.equal(await unknown.lookup(offline, { device: { ...opus, mcpSupported: false }, volume: 0 }), null);
+});
+
+test('a mistaken directory setting cannot change permissions on unrelated files or their parent', async t => {
+  const f = fixture(t);
+  fs.mkdirSync(f.dir);
+  fs.chmodSync(f.dir, 0o755);
+  fs.writeFileSync(path.join(f.dir, 'other-data'), 'unrelated');
+  const c = f.open();
+  await c.prepare(stop);
+  assert.equal(fs.statSync(f.dir).mode & 0o777, 0o755);
+  assert.deepEqual(fs.readdirSync(f.dir), ['other-data']);
+  assert.equal(c.getStats().memEntries, 1);
+});
+
 test('a provider fallback or a failed transcode is never reusable as the requested voice', async t => {
   const f = fixture(t);
   const c = f.open();
