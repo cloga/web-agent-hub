@@ -104,14 +104,16 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
     }
   }
 
-  async function displayStage({ durationSec }, source) {
+  async function displayStage({ durationSec, leaseOwner }, source) {
     if (!stage?.getState().connectedClients) return failure('STAGE_OFFLINE');
     stopStage();
-    const run = current = { controller: new AbortController(), clients: new Set() };
+    const run = current = { controller: new AbortController(), clients: new Set(), leaseId: randomBytes(12).toString('hex'),
+      leaseOwner, cameraDeviceId: source.cameraDeviceId, checkSource: source.checkRenewal };
     try {
       run.feed = await source.open(true, run.controller.signal);
       if (current !== run || !stage.getState().connectedClients) return failure('STAGE_OFFLINE');
       const live = Boolean(run.feed.frames);
+      run.mode = live ? 'live_mjpeg' : 'snapshot';
       const token = randomBytes(24).toString('hex');
       run.url = live ? `/stage/camera-feed/${token}.mjpeg` : `/stage/media/${token}.jpeg`;
       const preview = { durationSec, onRevoke: () => release(run),
@@ -124,7 +126,7 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
         void publish(run);
       }
       run.published = true;
-      return { ok: true, displayed: true, durationSec, mode: live ? 'live_mjpeg' : 'snapshot', cameraDeviceId: source.cameraDeviceId };
+      return { ok: true, displayed: true, durationSec, mode: run.mode, cameraDeviceId: run.cameraDeviceId, leaseId: run.leaseId };
     } finally {
       if (!run.published) release(run);
     }
@@ -147,6 +149,7 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
 
   async function cast(args, context) {
     if (closed) return failure('CAMERA_OFFLINE');
+    if (args.leaseOwner !== undefined && typeof args.leaseOwner !== 'string') return failure('SCREEN_INVALID_PARAMS');
     const source = registry.resolve(args.cameraDeviceId, context);
     if (!source.ok) return source;
     try {
@@ -159,10 +162,44 @@ export function createCameraScreenCast({ stage, screenImage, tv, logger = consol
     }
   }
 
+  async function renew(args, context) {
+    const { target, leaseId, leaseOwner, durationSec } = args;
+    if (args.refreshSec !== undefined || (target !== 'tv' && (args.streamFormat !== undefined || args.playerEntityId !== undefined))) {
+      return failure('SCREEN_INVALID_PARAMS');
+    }
+    if (target === 'tv') return tv.renewCamera(args, context);
+    if (target !== 'stage' || !Number.isInteger(durationSec) || durationSec < 5 || durationSec > 1800) {
+      return failure('SCREEN_INVALID_PARAMS');
+    }
+    const run = current;
+    if (!run?.published || (leaseId !== undefined && leaseId !== run.leaseId)
+      || (leaseOwner !== undefined && leaseOwner !== run.leaseOwner)) {
+      return failure('CAMERA_CAST_NOT_ACTIVE');
+    }
+    const health = run.checkSource(context, args.cameraDeviceId);
+    if (health.code === 'CAMERA_CAST_NOT_ACTIVE') return health;
+    if (!health.ok || !stage.extendPreview(run.url, durationSec)) {
+      stopStage(run);
+      return health.ok ? failure('CAMERA_CAST_NOT_ACTIVE') : health;
+    }
+    return { ok: true, displayed: true, durationSec, cameraDeviceId: run.cameraDeviceId, mode: run.mode,
+      renewed: true, leaseId: run.leaseId };
+  }
+
+  function releaseLease({ target, leaseId, leaseOwner }) {
+    if (target === 'tv') return tv.releaseCamera({ leaseId, leaseOwner });
+    if (target !== 'stage') return failure('SCREEN_INVALID_PARAMS');
+    if (!current || current.leaseId !== leaseId || (leaseOwner && current.leaseOwner !== leaseOwner)) {
+      return { ok: true, cleared: false };
+    }
+    stopStage();
+    return { ok: true, cleared: true };
+  }
+
   function close() {
     closed = true;
     stopStage();
     interrupt(undefined, false);
   }
-  return { cast, serveStage, interrupt, stopStage, close, isActive: () => Boolean(small || current) };
+  return { cast, renew, releaseLease, serveStage, interrupt, stopStage, close, isActive: () => Boolean(small || current) };
 }

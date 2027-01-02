@@ -236,6 +236,8 @@ test('camera registry logs only fixed failure causes and keeps the public error 
 test('explicit screens, unique online selection, robot aliases, ambiguity, privacy and address restrictions', async (t) => {
   const { cameraSources, push, server, calls, shots, token } = await fixture(t);
   for (const args of [camera, { ...small, url: 'https://example.org/' }, { ...small, refreshSec: 2 },
+    { ...small, renew: true }, { ...tv, renew: 'true' }, { ...tv, leaseOwner: 'task' }, { ...secondary, leaseId: 'internal' },
+    { target: 'tv', clear: true, renew: false }, { ...secondary, renew: true, refreshSec: 3 },
     { ...tv, durationSec: 14 }, { ...tv, refreshSec: 3 }, { ...secondary, streamFormat: 'hls' }]) {
     assert.equal((await push(args)).code, 'SCREEN_INVALID_PARAMS');
   }
@@ -380,6 +382,263 @@ test('TV single HLS pipeline, restricted routes, playback proof, replacement, tr
   assert.equal((await push({ target: 'tv', clear: true })).cleared, true);
   assert.equal(children[1].killed, true);
   assert.equal(calls.length, before);
+});
+
+test('renew TV live media past the original deadline with the same encoder, URL and bounded expiry', async t => {
+  const { push, calls, children, homeAssistant, input, serve, server } = await fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const renew = { ...tv, renew: true, durationSec: 15 };
+  assert.equal((await push(renew)).code, 'CAMERA_CAST_NOT_ACTIVE');
+  assert.equal((await push({ ...tv, durationSec: 15 })).mode, 'live_hls');
+  const url = new URL(homeAssistant.url).pathname;
+  const frame = async () => {
+    const next = once(children[0].stdin, 'data', { signal: AbortSignal.timeout(2000) });
+    input.stdout.write(jpeg);
+    await next;
+  };
+  t.mock.timers.tick(6000);
+  await frame();
+  for (const patch of [{ cameraDeviceId: 'other' }, { playerEntityId: 'media_player.other' }]) {
+    assert.equal((await push({ ...renew, ...patch })).code, 'CAMERA_CAST_NOT_ACTIVE');
+  }
+  assert.equal((await push({ ...renew, streamFormat: 'mpegts' })).code, 'SCREEN_INVALID_PARAMS');
+  const result = await push({ ...renew, cameraDeviceId: 'lens' });
+  assert.equal(result.renewed, true);
+  assert.equal(projectConnectorCommandResult('screen_push', result).renewed, true);
+  assert.equal(result.leaseId, undefined);
+  assert.equal(result.playbackVerified, true);
+  t.mock.timers.tick(6000);
+  await frame();
+  t.mock.timers.tick(6000);
+  await frame();
+  assert.equal(read(serve, url).status, 200);
+  assert.equal(server.status().clients, 1);
+  assert.equal(children.length, 1);
+  assert.equal(calls.length, 1);
+  t.mock.timers.tick(3000);
+  assert.equal(read(serve, url).status, 404);
+  assert.equal(children[0].killed, true);
+  await until(() => server.status().clients === 0 && calls.at(-1).service === 'media_stop');
+  assert.equal((await push(renew)).code, 'CAMERA_CAST_NOT_ACTIVE');
+});
+
+test('Stage renewal keeps the attached MJPEG client and does not rebroadcast or postpone expiry indefinitely', async t => {
+  const { stage, viewer, push, serveStage, server, input } = await fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const renew = { ...secondary, durationSec: 5, renew: true };
+  assert.equal((await push(renew)).code, 'CAMERA_CAST_NOT_ACTIVE');
+  assert.equal((await push({ ...secondary, durationSec: 5 })).mode, 'live_mjpeg');
+  const { url } = stage.getState();
+  const client = read((req, res) => serveStage(req, res, url), url);
+  let broadcasts = 0;
+  viewer.sendJson = () => broadcasts++;
+  t.mock.timers.tick(4000);
+  assert.equal(stage.extendPreview('other', 5), false);
+  assert.equal(stage.extendPreview(url, 1.5), false);
+  const result = await push(renew);
+  assert.equal(result.renewed, true);
+  assert.equal(result.leaseId, undefined);
+  t.mock.timers.tick(4999);
+  assert.equal(broadcasts, 0);
+  assert.equal(stage.getState().url, url);
+  assert.equal(server.status().clients, 1);
+  const next = Buffer.from([255, 216, 255, 224, 2, 255, 217]);
+  input.stdout.write(next);
+  await until(() => client.data?.includes(next));
+  t.mock.timers.tick(1);
+  assert.equal(stage.getState().kind, 'idle');
+  assert.equal(client.data, undefined);
+  await until(() => !server.status().clients);
+});
+
+test('TV renew retries a dropped transport once, verifies playback and never stops or reclaims foreign media', async t => {
+  const { startLease, renewLease, push, homeAssistant, calls, children, serve } = await fixture(t);
+  const lease = await startLease({ ...tv, streamFormat: 'mpegts', leaseOwner: 'mission' });
+  const args = { target: 'tv', leaseOwner: 'mission', leaseId: lease.leaseId, durationSec: 60 };
+  const url = homeAssistant.url;
+  const client = read(serve, new URL(url).pathname);
+  homeAssistant.state = 'idle';
+  homeAssistant.url = undefined;
+  const replay = await renewLease(args);
+  assert.equal(replay.reconnected, true);
+  assert.equal(replay.playbackVerified, false);
+  assert.equal(replay.mode, 'live_mpegts');
+  assert.equal((await renewLease(args)).reconnected, undefined);
+  assert.deepEqual(calls, [calls[0], calls[0]]);
+  assert.equal(homeAssistant.url, url);
+  homeAssistant.state = 'playing';
+  assert.equal((await push({ ...tv, renew: true })).playbackVerified, true);
+  children[0].stdout.write('still-live');
+  assert.equal(client.data.toString(), 'still-live');
+  homeAssistant.state = 'paused';
+  const play = homeAssistant.callService.bind(homeAssistant);
+  homeAssistant.callService = async (...params) => {
+    const sent = await play(...params);
+    homeAssistant.state = 'playing';
+    return sent;
+  };
+  assert.equal((await renewLease(args)).displayed, true);
+  assert.equal(calls.length, 3);
+  homeAssistant.state = 'idle';
+  homeAssistant.url = 'foreign';
+  assert.equal((await push({ ...tv, renew: true })).code, 'TV_CAST_PREEMPTED');
+  assert.equal(children.length, 1);
+  assert.equal(children[0].killed, true);
+  assert.equal(calls.length, 3);
+  assert.equal((await renewLease(args)).code, 'CAMERA_CAST_NOT_ACTIVE');
+});
+
+test('TV expiry is rearmed before replay verification and a takeover during replay is not stopped', async t => {
+  const { push, homeAssistant, cameraSources, calls, serve } = await fixture(t);
+  cameraSources[0].snapshotOnly = true;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  assert.equal((await push({ ...tv, durationSec: 15 })).mode, 'snapshot');
+  const path = new URL(homeAssistant.url).pathname;
+  t.mock.timers.tick(14000);
+  homeAssistant.state = 'idle';
+  const play = homeAssistant.callService.bind(homeAssistant);
+  homeAssistant.callService = async (...params) => {
+    const sent = await play(...params);
+    t.mock.timers.tick(2000);
+    homeAssistant.url = 'foreign';
+    return sent;
+  };
+  assert.equal((await push({ ...tv, renew: true })).code, 'TV_CAST_PREEMPTED');
+  assert.deepEqual(calls.map(c => c.service), ['play_media', 'play_media']);
+  assert.equal(read(serve, path).status, 404);
+});
+
+test('Stage and TV snapshot leases reject stale owners and cannot release a replacement', async t => {
+  const { cameraSources, startLease, renewLease, releaseLease, isActive } = await fixture(t);
+  cameraSources[0].snapshotOnly = true;
+  for (const target of ['stage', 'tv']) {
+    const args = { target, cameraDeviceId: 'rover', leaseOwner: 'task', durationSec: 30 };
+    const first = await startLease(args);
+    assert.match(first.leaseId, /^[a-f0-9]{24}$/);
+    assert.equal(first.mode, 'snapshot');
+    const next = await startLease(args);
+    assert.notEqual(first.leaseId, next.leaseId);
+    const match = { ...args, leaseId: next.leaseId };
+    for (const stale of [{ ...match, leaseId: first.leaseId }, { ...match, leaseOwner: 'other' }]) {
+      assert.equal((await renewLease(stale)).code, 'CAMERA_CAST_NOT_ACTIVE');
+      assert.deepEqual(await releaseLease(stale), { ok: true, cleared: false });
+    }
+    assert.equal((await renewLease({ ...match, durationSec: 1801 })).code, 'SCREEN_INVALID_PARAMS');
+    assert.equal((await renewLease(match)).leaseId, next.leaseId);
+    assert.deepEqual(await releaseLease(match), { ok: true, cleared: true });
+    assert.equal(isActive(), false);
+    assert.deepEqual(await releaseLease(match), { ok: true, cleared: false });
+  }
+});
+
+test('renewal uses current Hub scope and stops the original camera on privacy or offline changes', async t => {
+  const { push, cameraSources, stage, server, calls, children } = await fixture(t);
+  const sources = cameraSources.map(({ kind, deviceId, mountedCameraId }) => ({ kind, deviceId, mountedCameraId }));
+  for (const request of [secondary, tv]) {
+    for (const [index, patch, code] of [[0, { privacyMode: true }, 'CAMERA_PRIVACY_BLOCKED'], [1, { online: false }, 'CAMERA_OFFLINE']]) {
+      assert.equal((await push(request, false, { sources })).ok, true);
+      const latest = sources.map((row, i) => i === index ? { ...row, ...patch } : row);
+      assert.equal((await push({ ...request, renew: true }, false, { sources: latest })).code, code);
+      assert.equal((await push({ ...request, renew: true })).code, 'CAMERA_CAST_NOT_ACTIVE');
+      assert.equal(stage.getState().kind, 'idle');
+      if (request === tv) {
+        assert.equal(children.at(-1).killed, true);
+        assert.equal(calls.at(-1).service, 'media_stop');
+      }
+      await until(() => !server.status().clients);
+    }
+  }
+});
+
+for (const target of ['tv', 'stage']) {
+  test(`${target} renewal through a camera or robot alias revokes a denied matching stream`, async t => {
+    const { push, stage, server, calls, children, cameraSources, isActive } = await fixture(t);
+    cameraSources[0].aliases = ['客厅摄像头'];
+    cameraSources[1].aliases = ['小车'];
+    const sources = cameraSources.map(({ kind, deviceId, mountedCameraId }) => ({ kind, deviceId, mountedCameraId }));
+    for (const [start, selector, index, patch, code] of [
+      [undefined, '客厅摄像头', 0, { privacyMode: true }, 'CAMERA_PRIVACY_BLOCKED'],
+      ['lens', 'Front lens', 0, { online: false }, 'CAMERA_OFFLINE'],
+      ['lens', 'rover', 1, { privacyMode: true }, 'CAMERA_PRIVACY_BLOCKED'],
+      ['lens', '小车', 1, { online: false }, 'CAMERA_OFFLINE'],
+      ['rover', '小车', 0, { online: false }, 'CAMERA_OFFLINE'],
+      ['小车', 'lens', 1, { privacyMode: true }, 'CAMERA_PRIVACY_BLOCKED'],
+    ]) {
+      const request = { target, kind: 'camera', cameraDeviceId: start };
+      const renew = { ...request, cameraDeviceId: selector, renew: true };
+      assert.equal((await push(request, false, { sources })).ok, true);
+      assert.equal((await push(renew, false, { sources })).renewed, true);
+      const latest = sources.map((row, i) => i === index ? { ...row, ...patch } : row);
+      const denied = await push(renew, false, { sources: latest });
+      assert.equal(denied.code, code, `${start} -> ${selector}`);
+      assert.equal(denied.cameraDeviceId, undefined);
+      assert.equal(isActive(), false);
+      if (target === 'tv') {
+        assert.equal(children.at(-1).killed, true);
+        assert.equal(calls.at(-1).service, 'media_stop');
+      } else assert.equal(stage.getState().url, '');
+      await until(() => !server.status().clients);
+    }
+  });
+
+  test(`${target} denied selectors cannot stop unrelated casts or bypass lease ownership`, async t => {
+    const { startLease, renewLease, cameraSources, isActive, calls } = await fixture(t);
+    cameraSources.push({ kind: 'camera', deviceId: 'other', name: 'Back', privacyMode: true },
+      { kind: 'mobile_robot', deviceId: 'other-robot', mountedCameraId: 'other', name: 'Cart', online: false });
+    const lease = await startLease({ target, cameraDeviceId: 'lens', leaseOwner: 'task' });
+    const match = { target, leaseId: lease.leaseId, leaseOwner: 'task', durationSec: 30 };
+    cameraSources[1].privacyMode = true;
+    for (const fields of [{ cameraDeviceId: 'Back' }, { cameraDeviceId: 'other-robot' }, { cameraDeviceId: 'Cart' },
+      { cameraDeviceId: 'rover', leaseOwner: 'stale' }, { cameraDeviceId: 'rover', leaseId: 'stale' }]) {
+      assert.deepEqual(await renewLease({ ...match, ...fields }), { ok: false, code: 'CAMERA_CAST_NOT_ACTIVE' });
+    }
+    assert.equal(isActive(), true);
+    assert.equal(calls.length, target === 'tv' ? 1 : 0);
+    assert.equal((await renewLease({ ...match, cameraDeviceId: 'lens' })).renewed, true);
+    assert.deepEqual(await renewLease({ ...match, cameraDeviceId: 'rover' }), { ok: false, code: 'CAMERA_PRIVACY_BLOCKED' });
+    assert.equal(isActive(), false);
+  });
+}
+
+test('privacy changing during the TV state check prevents replay of the selected robot', async t => {
+  const { push, cameraSources, homeAssistant, calls, isActive } = await fixture(t);
+  assert.equal((await push({ ...tv, cameraDeviceId: 'lens' })).displayed, true);
+  homeAssistant.state = 'idle';
+  const state = homeAssistant.getEntityState.bind(homeAssistant);
+  homeAssistant.getEntityState = player => {
+    cameraSources[1].privacyMode = true;
+    return state(player);
+  };
+  assert.equal((await push({ ...tv, cameraDeviceId: 'Cart', renew: true })).code, 'CAMERA_PRIVACY_BLOCKED');
+  assert.deepEqual(calls.map(c => c.service), ['play_media', 'media_stop']);
+  assert.equal(isActive(), false);
+});
+
+test('a failed DLNA reconnect revokes the renewed deadline instead of keeping a failed cast alive', async t => {
+  const { push, homeAssistant, children, isActive } = await fixture(t);
+  assert.equal((await push(tv)).displayed, true);
+  homeAssistant.state = 'idle';
+  const service = homeAssistant.callService.bind(homeAssistant);
+  homeAssistant.callService = (...args) => args[1] === 'play_media' ? { ok: false } : service(...args);
+  assert.equal((await push({ ...tv, renew: true, durationSec: 1800 })).code, 'TV_STREAM_FAILED');
+  assert.equal(children[0].killed, true);
+  assert.equal(isActive(), false);
+});
+
+test('a renewal waiting for TV state cannot replay over a replacement', async t => {
+  const { push, calls, homeAssistant } = await fixture(t);
+  await push(tv);
+  const stale = Promise.withResolvers();
+  const oldUrl = homeAssistant.url;
+  const state = homeAssistant.getEntityState;
+  homeAssistant.getEntityState = () => stale.promise;
+  const pending = push({ ...tv, renew: true });
+  homeAssistant.getEntityState = state;
+  assert.equal((await push(tv)).displayed, true);
+  stale.resolve({ ok: true, entity: { state: 'idle', attributes: { media_content_id: oldUrl } } });
+  assert.equal((await pending).code, 'CAMERA_CAST_NOT_ACTIVE');
+  assert.notEqual(homeAssistant.url, oldUrl);
+  assert.deepEqual(calls.map(c => c.service), ['play_media', 'media_stop', 'play_media']);
 });
 
 test('TV release on clear, TTL, process loss and gateway close stops only our media and deletes segments', async (t) => {

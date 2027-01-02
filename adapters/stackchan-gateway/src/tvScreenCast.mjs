@@ -134,7 +134,7 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
     if (kind === 'camera') {
       if (!origin) return failure('IMAGE_LAN_REQUIRED');
       remove(player);
-      return camera.start({ player, source: card.source, streamFormat: card.streamFormat, durationSec });
+      return camera.start({ player, source: card.source, streamFormat: card.streamFormat, durationSec, leaseOwner: card.leaseOwner });
     }
     busy.add(player);
     let path;
@@ -188,5 +188,6 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
     for (const path of frames.keys()) revoke(path);
     return camera.stop();
   }
-  return { cast, serve, close, isActive: () => camera.isActive() || active.size > 0 || busy.size > 0 };
+  return { cast, serve, close, renewCamera: camera.renew, releaseCamera: camera.release,
+    isActive: () => camera.isActive() || active.size > 0 || busy.size > 0 };
 }
