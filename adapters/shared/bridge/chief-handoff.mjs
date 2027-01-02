@@ -92,7 +92,7 @@ export function buildHandoffToChiefTool(bridge, {
 } = {}) {
   return {
     name: 'handoff_to_chief',
-    description: 'Hand off a redacted structured request to Chief. Prefer list_devices, get_host_telemetry or device_get_diagnostics for status/logs, ask_host_readonly for one host, run_host_action for approved writes outside voice. Voice: use scope="readonly" with readonlyCategory for diagnostics. Low-risk research, requirements or isolated development/PR may use scope="action" without actionCategory. Only the Hub decides Owner auto-approval; never copy speech or private details. 用一句话如实转述 decisionExplanation；pending_approval 去网页「待你拍板」，deduplicated 已复用，alreadySubmitted 已提交执行中。Call once; do not poll read_chief_handoff_result in the same turn.',
+    description: 'Hand off a redacted structured request to Chief. Prefer list_devices, get_host_telemetry or device_get_diagnostics for status/logs, ask_host_readonly for one host, run_host_action for approved writes outside voice. Voice: use scope="readonly" with readonlyCategory for diagnostics. Low-risk research, requirements or isolated development/PR may use scope="action" without actionCategory. Only the Hub decides Owner auto-approval; never copy speech or private details. 语音前台用 summary 和 prompt 简述现象、目标、约束与预期结果，不替 Chief 指定实现路径，不重复 Hub 自动附加的[隐私脱敏护栏]。用一句话如实转述 decisionExplanation；pending_approval 去网页「待你拍板」，deduplicated 已复用，alreadySubmitted 已提交执行中。Call once; do not poll read_chief_handoff_result in the same turn.',
     parameters: {
       type: 'object',
       additionalProperties: false,

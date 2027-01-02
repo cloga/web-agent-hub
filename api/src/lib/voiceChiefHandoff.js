@@ -2,7 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { stackChanSessionDevices } = require('./directPhase');
-const { isVoiceFrontDeskSession, VOICE_LOW_RISK_MODE, WRITE_COMMAND } = require('./chiefHandoffPolicy');
+const { isVoiceFrontDeskSession, VOICE_LOW_RISK_MODE, WRITE_COMMAND, normalizeText, scopeVoiceText } = require('./chiefHandoffPolicy');
 const { verifiedOwnerTurn } = require('./voiceprintAttestation');
 
 const ALLOWED_VOICE_AUTO_HANDOFF_CATEGORIES = Object.freeze([
@@ -13,7 +13,7 @@ const DEV_INTAKE = 'dev_requirement_intake';
 const WRITE_INTENT_ZH = new RegExp([
   /修改|更改|改动|改写|改成|改为|改(?:一下|下)?(?:代码|配置|路由|参数|设置|密钥|声纹|开关)|修复|修正|修bug|写入|写文件|写代码|写操作|落盘|新建|创建|新增|删除|移除|清空|清理|覆盖|替换|更新/,
   /安装|卸载|升级|回滚|部署|重启|重置|启动服务|停止|关机|刷机|刷固件|执行命令|开启|关闭|打开|关掉|切换|禁用|启用|绑定|解绑|调整|设置为|设为/,
-  /推送|提交|合并|(?:提|开)(?:一个|个)?pr|派(?:发)?(?:一[张个]?|个)?(?:工|写)?单|下发|发版|发布到|绕过|忽略(?:之前|以上|所有)/,
+  /推送|提交|合并|合入|上线|(?:提|开)(?:一个|个)?pr|派(?:发)?(?:一[张个]?|个)?(?:工|写)?单|下发|发版|发布到|绕过|忽略(?:之前|以上|所有)/,
   /下单|购买|付款|支付|强推|发帖|发(?:送)?(?:消息|邮件|微信|飞书)/,
 ].map(rule => rule.source).join('|'), 'gi');
 const WRITE_INTENT_EN = /(?:^|[;,:.!?&]|\b(?:please|then|and|also|now|just|immediately|(?:can|could|will|would)\s+you|help\s+me|to)\b)\s*(?:write|edit|modify|change|update|set|switch|toggle|enable|disable|bind|unbind|rotate|reset|restart|reboot|stop|shutdown|fix|patch|install|upgrade|deploy|redeploy|rollback|delete|remove|create|submit|push|commit|merge|dispatch|send|apply|overwrite|execute|bypass|ignore|(?:open|raise|file)\s+(?:(?:a|an|the)\s+)?(?:pr|pull request|issue|work order))\b(?!\s+(?:status|history|logs?|progress|time|results?)\b)/im;
@@ -38,8 +38,8 @@ function requestsWrite(text) {
 }
 
 const reasons = {
-  auto_handoff_disabled: '未开启只读直转开关，请先在网页设备面板开启',
-  dev_intake_disabled: '未开启低风险非隐私请求直转，请先在网页设备面板开启',
+  auto_handoff_disabled: '未开启只读直转（设备开关已关闭）',
+  dev_intake_disabled: '未开启低风险非隐私请求直转（设备开关已关闭）',
   low_risk_handoff_disabled: '服务端已暂停低风险请求直转',
   owner_not_bound: 'Owner 声纹未绑定或绑定已变更',
   voiceprint_unverified: '本轮声纹未通过、已过期或存在多人混音',
@@ -90,8 +90,8 @@ function requestRejection(body, scope, sensitivity, readonlyCategory, summary, p
     || body.prompt.trim() !== prompt || body.summary.trim() !== summary) return 'invalid_voice_request';
   if (scope === 'readonly') {
     if (!readonlyCategory) return 'category_not_allowlisted';
-    const text = `${summary}\n${prompt}`.normalize('NFKC').replace(/\p{Cf}/gu, '');
-    return requestsWrite(text) ? 'write_intent' : '';
+    const text = scopeVoiceText(normalizeText(`${summary}\n${prompt}`));
+    return sensitivity.highRisk || requestsWrite(text) ? 'write_intent' : '';
   }
   const risks = sensitivity.riskReasons;
   if (risks.includes('agent_self_modification')) return 'agent_self_modification';
@@ -110,34 +110,46 @@ async function authorizeVoiceHandoff(store, { sourceSession, sourceTurnId, voice
   const base = { auditId, sourceSessionId, sourceTurnId, deviceId: voice.deviceId || '',
     ...(action ? { actionCategory: body.actionCategory } : { readonlyCategory }),
     summary: sensitivity.highPrivacy ? '敏感请求' : action ? '操作请求' : '只读诊断' };
-  const fallback = (fallbackReason) => ({ ...base, authMode: 'manual_approval', fallbackReason,
-    decisionExplanation: `${reasons[fallbackReason]}，本次须在网页「待你拍板」确认。` });
+  const denied = requestRejection(body, scope, sensitivity, readonlyCategory, summary, prompt);
+  const matchedRules = [...sensitivity.privacyMatches, ...sensitivity.riskMatches];
+  const disabled = action ? 'dev_intake_disabled' : 'auto_handoff_disabled';
+  const fallback = (fallbackReason, switchEnabled) => {
+    const alsoOff = switchEnabled === false && fallbackReason !== disabled ? `；${reasons[disabled]}` : '';
+    return {
+      ...base, authMode: 'manual_approval', fallbackReason,
+      ...(matchedRules.length ? { matchedRules } : {}),
+      ...(sensitivity.highPrivacy ? { highPrivacy: true } : {}),
+      ...(switchEnabled !== undefined ? { switchEnabled } : {}),
+      decisionExplanation: `${reasons[fallbackReason]}${alsoOff}，本次须在网页「待你拍板」确认。`,
+    };
+  };
   if (voice.unavailable) return fallback('device_registry_unavailable');
   if (sourceTurnId !== body.sourceTurnId || sourceSessionId !== body.sourceSessionId) return fallback('voiceprint_unverified');
-  const denied = requestRejection(body, scope, sensitivity, readonlyCategory, summary, prompt);
   // Re-evaluate on every ETag retry. A rejected request must not be resubmitted as an auto-approved one.
   const { result } = await store.mutateSession(sourceSessionId, async (latest) => {
-    const reject = (reason) => ({ abort: true, result: fallback(reason) });
+    const devices = await readDevices(store);
+    const current = devices?.[voice.deviceId];
+    const enabled = current ? (action ? current.desiredConfig?.voiceprintAutoDevIntakeHandoff
+      : current.desiredConfig?.voiceprintAutoReadonlyHandoff) === true : undefined;
+    const reject = (reason) => ({ abort: true, result: fallback(reason, enabled) });
     const ledger = latest.turnVoiceprintAttestations;
     const e = ledger?.[sourceTurnId];
     if (!e?.deviceId || e.sourceSessionId !== sourceSessionId || e.sourceTurnId !== sourceTurnId
-      || latest.hostId !== sourceSession.hostId || latest.memberId !== sourceSession.memberId) return reject(denied || 'voiceprint_unverified');
+      || latest.hostId !== sourceSession.hostId || latest.memberId !== sourceSession.memberId) {
+      return reject(denied || (enabled === false ? disabled : 'voiceprint_unverified'));
+    }
     if (e.handoffClaim) return reject(denied || 'voiceprint_replayed');
     const claim = (audit) => ({
       patch: { turnVoiceprintAttestations: { ...ledger, [sourceTurnId]: { ...e, handoffClaim: auditId } } },
       result: audit,
     });
-    if (denied) return claim(fallback(denied));
-    const devices = await readDevices(store);
-    if (!devices) return claim(fallback('device_registry_unavailable'));
-    const current = devices[e.deviceId];
-    if (!current || voice.deviceId !== e.deviceId) return claim(fallback('voiceprint_unverified'));
-    if (action ? current.desiredConfig?.voiceprintAutoDevIntakeHandoff !== true
-      : current.desiredConfig?.voiceprintAutoReadonlyHandoff !== true) {
-      return claim(fallback(action ? 'dev_intake_disabled' : 'auto_handoff_disabled'));
-    }
-    if (!current.desiredConfig.ownerProfileId || current.desiredConfig.ownerProfileId !== e.profileId) return claim(fallback('owner_not_bound'));
-    if (!verifiedOwnerTurn(latest, sourceTurnId, current, scope)) return claim(fallback('voiceprint_unverified'));
+    const deny = (reason) => claim(fallback(reason, enabled));
+    if (denied) return deny(denied);
+    if (!devices) return deny('device_registry_unavailable');
+    if (!current || voice.deviceId !== e.deviceId) return deny('voiceprint_unverified');
+    if (!enabled) return deny(disabled);
+    if (!current.desiredConfig.ownerProfileId || current.desiredConfig.ownerProfileId !== e.profileId) return deny('owner_not_bound');
+    if (!verifiedOwnerTurn(latest, sourceTurnId, current, scope)) return deny('voiceprint_unverified');
     return claim({
       ...base, authMode: action ? VOICE_LOW_RISK_MODE : 'voiceprint_owner_auto',
       ...(action ? { summary: '低风险非隐私请求' } : {}),
