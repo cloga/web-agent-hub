@@ -54,7 +54,10 @@ mkdir -p "${CONFIG_DIR}" "${UNIT_DIR}"
 read_env_key() {
   local file="$1" key="$2"
   [[ -f "${file}" ]] || return 0
-  awk -F= -v k="${key}" '$0 !~ /^[[:space:]]*#/ && $1 == k { sub(/^[^=]*=/, ""); gsub(/^["'\'']|["'\'']$/, ""); print; exit }' "${file}"
+  awk -F= -v k="${key}" '$1 == k {
+    sub(/^[^=]*=/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); gsub(/^["'\'']|["'\'']$/, "")
+    value = $0
+  } END { print value }' "${file}"
 }
 
 detect_from_copilot_units() {
@@ -100,8 +103,19 @@ CAMERA_RESOLUTION="${CAMERA_RESOLUTION:-1280x720}"
 CAMERA_DEFAULT_SESSION_ID="${CLI_SESSION_ID:-$(read_env_key "${ENV_FILE}" CAMERA_DEFAULT_SESSION_ID)}"
 CAMERA_POLL_INTERVAL_MS="$(read_env_key "${ENV_FILE}" CAMERA_POLL_INTERVAL_MS)"
 CAMERA_POLL_INTERVAL_MS="${CAMERA_POLL_INTERVAL_MS:-5000}"
+CAMERA_STREAM_ENABLED="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_ENABLED)"
+CAMERA_STREAM_HOST="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_HOST)"
+CAMERA_STREAM_PORT="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_PORT)"
+CAMERA_STREAM_FPS="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_FPS)"
+CAMERA_STREAM_RESOLUTION="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_RESOLUTION)"
+CAMERA_STREAM_TOKEN="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_TOKEN)"
+if [[ ! "${CAMERA_STREAM_TOKEN}" =~ ^[^[:space:]]+$ || "${CAMERA_STREAM_TOKEN}" == "${HUB_HOST_TOKEN}" ||
+      "${CAMERA_STREAM_TOKEN}" == "$(read_env_key "${ENV_FILE}" HUB_HOST_TOKEN)" ]]; then
+  CAMERA_STREAM_TOKEN="$("${NODE_BIN}" -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))")"
+fi
 
 umask 077
+if [[ -f "${ENV_FILE}" ]]; then chmod 600 "${ENV_FILE}"; fi
 cat > "${ENV_FILE}" <<EOF
 # Camera Device Adapter environment configuration (managed by install-ubuntu-systemd.sh)
 HUB_URL=${HUB_URL}
@@ -112,6 +126,12 @@ CAMERA_SOURCE=${CAMERA_SOURCE}
 CAMERA_RESOLUTION=${CAMERA_RESOLUTION}
 CAMERA_DEFAULT_SESSION_ID=${CAMERA_DEFAULT_SESSION_ID}
 CAMERA_POLL_INTERVAL_MS=${CAMERA_POLL_INTERVAL_MS}
+CAMERA_STREAM_ENABLED=${CAMERA_STREAM_ENABLED:-false}
+CAMERA_STREAM_HOST=${CAMERA_STREAM_HOST:-127.0.0.1}
+CAMERA_STREAM_PORT=${CAMERA_STREAM_PORT:-18792}
+CAMERA_STREAM_FPS=${CAMERA_STREAM_FPS:-5}
+CAMERA_STREAM_RESOLUTION=${CAMERA_STREAM_RESOLUTION:-640x360}
+CAMERA_STREAM_TOKEN=${CAMERA_STREAM_TOKEN}
 EOF
 chmod 600 "${ENV_FILE}"
 
@@ -139,7 +159,7 @@ EOF
 echo "Configured ${ENV_FILE} (chmod 600)"
 echo "  CAMERA_DEVICE_ID:    ${CAMERA_DEVICE_ID}"
 echo "  CAMERA_DISPLAY_NAME: ${CAMERA_DISPLAY_NAME}"
-echo "  CAMERA_SOURCE:       ${CAMERA_SOURCE}"
+echo "  CAMERA_SOURCE:       [configured]"
 echo "  CAMERA_RESOLUTION:   ${CAMERA_RESOLUTION}"
 echo "  HUB_URL:             ${HUB_URL:-[not set]}"
 echo "  HUB_HOST_TOKEN:      $([[ -n "${HUB_HOST_TOKEN}" ]] && echo '[configured]' || echo '[not set]')"
@@ -148,7 +168,7 @@ echo "Wrote systemd user unit: ${UNIT_FILE}"
 systemctl --user daemon-reload
 if [[ -n "${HUB_URL}" && -n "${HUB_HOST_TOKEN}" ]]; then
   systemctl --user enable --now camera-device.service
-  systemctl --user status --no-pager camera-device.service || true
+  systemctl --user is-active camera-device.service
 else
   echo "Service installed but not started yet. Re-run with --hub-url and --host-token, then run:"
   echo "  systemctl --user enable --now camera-device.service"

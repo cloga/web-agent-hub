@@ -33,12 +33,16 @@ export function loadCameraSources(env = process.env) {
   return rows.map(row => ({ ...row, token: row.tokenEnv ? env[row.tokenEnv] : env.CAMERA_STREAM_TOKEN }));
 }
 
+function endpointFor(config) {
+  const { host, streamPort: port, token } = config;
+  if (typeof host !== 'string' || !isIP(host) || !isPrivateOrLoopbackAddress(host)
+    || !Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== 'string' || !/^\S+$/.test(token)) return null;
+  return { host, port, token };
+}
+
 // Numeric dial only. Neither heartbeat metadata nor tool arguments can set an
 // endpoint, request path, credentials or redirect policy.
-function request(config, live, signal) {
-  const { host, streamPort: port, token } = config;
-  if (!isIP(host) || !isPrivateOrLoopbackAddress(host) || !Number.isInteger(port) || port < 1 || port > 65535
-    || typeof token !== 'string' || !/^\S+$/.test(token)) throw new Error(unavailable);
+function request({ host, port, token }, live, signal) {
   return new Promise((resolve, reject) => {
     const req = http.get({ host, port, path: live ? '/stream.mjpeg' : '/frame.jpg', signal, agent: false,
       headers: { Authorization: `Bearer ${token}` } }, resolve);
@@ -47,12 +51,7 @@ function request(config, live, signal) {
   });
 }
 
-async function* jpegFrames(response, live) {
-  const mime = response.headers['content-type']?.split(';')[0].trim().toLowerCase();
-  if (response.statusCode !== 200 || mime !== (live ? 'multipart/x-mixed-replace' : 'image/jpeg')) {
-    response.destroy();
-    throw new Error(unavailable);
-  }
+async function* jpegFrames(response) {
   let pending = Buffer.alloc(0);
   for await (const chunk of response) {
     pending = Buffer.concat([pending, chunk]);
@@ -97,6 +96,7 @@ async function open(entry, live, outerSignal, options) {
   const abort = new AbortController();
   const signal = AbortSignal.any([outerSignal, abort.signal]);
   let frames;
+  let cause;
   const close = () => {
     abort.abort();
     void frames?.return().catch(() => options.logger?.warn?.('[screen_push] CAMERA_STREAM_UNAVAILABLE'));
@@ -114,14 +114,26 @@ async function open(entry, live, outerSignal, options) {
       if (!local.frames) throw new Error(unavailable);
       frames = local.frames;
     } else {
+      const endpoint = config && endpointFor(config);
+      if (!endpoint) {
+        cause = config ? 'missing_or_invalid_token_or_endpoint' : 'unregistered_source';
+        throw new Error(unavailable);
+      }
+      cause = 'upstream_connect_or_timeout';
       live &&= row.streaming !== false && config.streaming !== false && config.snapshotOnly !== true;
-      let response = await request(config, live, signal);
+      let response = await request(endpoint, live, signal);
       if (live && [404, 503].includes(response.statusCode)) {
         response.destroy();
         live = false;
-        response = await request(config, false, signal);
+        response = await request(endpoint, false, signal);
       }
-      frames = jpegFrames(response, live);
+      const mime = response.headers['content-type']?.split(';')[0].trim().toLowerCase();
+      if (response.statusCode !== 200 || mime !== (live ? 'multipart/x-mixed-replace' : 'image/jpeg')) {
+        cause = [401, 403].includes(response.statusCode) ? 'upstream_auth_failed' : 'upstream_stream_not_ready';
+        response.destroy();
+        throw new Error(unavailable);
+      }
+      frames = jpegFrames(response);
     }
     const { value: frame } = await frames.next();
     if (!frame || signal.aborted) throw new Error(unavailable);
@@ -129,6 +141,7 @@ async function open(entry, live, outerSignal, options) {
     return { frame, frames: live ? frames : null, close };
   } catch (err) {
     close();
+    if (cause && !outerSignal.aborted) options.logger?.warn?.(`[screen_push] ${unavailable} cause=${cause}`);
     throw new Error(['CAMERA_OFFLINE', 'CAMERA_PRIVACY_BLOCKED'].includes(err.message) ? err.message : unavailable);
   } finally {
     clearTimeout(timeout);
@@ -143,8 +156,8 @@ export function createCameraSourceRegistry(options = {}) {
     const configs = new Map(cameraSources.map(row => [row.deviceId, row]));
     const add = (row, device) => {
       const id = row.deviceId;
-      const config = configs.get(id) || {};
-      const aliases = [row.name, row.displayName, config.name, config.displayName, ...(Array.isArray(config.aliases) ? config.aliases : [])];
+      const config = configs.get(id);
+      const aliases = [row.name, row.displayName, config?.name, config?.displayName, ...(Array.isArray(config?.aliases) ? config.aliases : [])];
       entries.set(id, { row, config, device, aliases, id: publicId(id), online: !offline(row) && !offline(config),
         private: blocked(row) || blocked(config) || blocked(device) || (device && context.privacyMode === true) });
     };

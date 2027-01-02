@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { existsSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
 import { createStreamServer } from '../../camera-device/src/streamServer.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
-import { loadCameraSources } from '../src/cameraSourceRegistry.mjs';
+import { createCameraSourceRegistry, loadCameraSources } from '../src/cameraSourceRegistry.mjs';
 import { projectConnectorCommandResult } from '../src/hubConnectorCommands.mjs';
 import { createScreenTargets } from '../src/screenTargets.mjs';
 import { createSilentCamera } from '../src/silentCamera.mjs';
@@ -37,9 +41,8 @@ function child() {
   });
 }
 
-async function fixture(t) {
+async function fixture(t, token = randomUUID()) {
   const input = child();
-  const token = randomUUID();
   const server = createStreamServer({ port: 0, platform: 'linux', token, spawnImpl() {
     queueMicrotask(() => input.emit('spawn'));
     return input;
@@ -91,6 +94,144 @@ async function fixture(t) {
   t.after(() => screens.close());
   return { ...options, ...screens, token, viewer, calls, children, shots, server, input };
 }
+
+function installers(t) {
+  const cwd = mkdtempSync(join(tmpdir(), 'camera-install-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const config = join(cwd, '.web-agent-hub');
+  mkdirSync(config);
+  const bash = process.platform === 'win32'
+    ? join(process.env.ProgramW6432 || process.env.ProgramFiles, 'Git', 'bin', 'bash.exe') : 'bash';
+  const file = name => join(config, `${name}.env`);
+  const write = (name, env) => writeFileSync(file(name), Object.entries(env).map(([k, v]) => `${k}=${v}\n`).join(''));
+  function install(name, ...args) {
+    const script = fileURLToPath(new URL(`../../${name}/scripts/install-ubuntu-systemd.sh`, import.meta.url));
+    const result = spawnSync(bash, ['-c', 'HOME="$PWD"; systemctl() { :; }; script=$1; shift; source "$script" "$@"', 'bash', script, ...args], {
+      cwd, env: { ...process.env, USER: 'test', NODE_BIN: 'node' }, encoding: 'utf8', timeout: 15_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `${name} installer failed`);
+    if (process.platform !== 'win32') assert.equal(statSync(file(name)).mode & 0o777, 0o600);
+    const env = parseEnv(readFileSync(file(name), 'utf8'));
+    for (const [key, value] of Object.entries(env)) {
+      if (key.endsWith('_TOKEN') && value) assert.ok(!(result.stdout + result.stderr).includes(value), `${key} logged`);
+    }
+    return env;
+  }
+  return { write, install };
+}
+
+test('camera installer keeps capture opt-in and preserves a dedicated token and stream settings', t => {
+  const { install, write } = installers(t);
+  const host = randomUUID();
+  const initial = install('camera-device', '--host-token', host, '--device-id', 'lens');
+  const token = initial.CAMERA_STREAM_TOKEN;
+  assert.ok(token?.length >= 48 && token !== host);
+  assert.deepEqual(['ENABLED', 'HOST', 'PORT', 'FPS', 'RESOLUTION'].map(k => initial[`CAMERA_STREAM_${k}`]),
+    ['false', '127.0.0.1', '18792', '5', '640x360']);
+  const custom = { ...initial, CAMERA_STREAM_ENABLED: 'true', CAMERA_STREAM_HOST: lan(4),
+    CAMERA_STREAM_PORT: '19001', CAMERA_STREAM_FPS: '9', CAMERA_STREAM_RESOLUTION: '800x600' };
+  write('camera-device', custom);
+  const rerun = install('camera-device');
+  for (const [key, value] of Object.entries(custom)) assert.ok(rerun[key] === value, `${key} changed`);
+  write('camera-device', { ...custom, CAMERA_STREAM_TOKEN: host });
+  const repaired = install('camera-device');
+  assert.ok(repaired.CAMERA_STREAM_TOKEN?.length >= 48 && repaired.CAMERA_STREAM_TOKEN !== host);
+  assert.ok(repaired.HUB_HOST_TOKEN === host);
+});
+
+test('gateway installer preserves mappings and opt-out, never imports a Hub token or invalid endpoint', t => {
+  const { install, write } = installers(t);
+  const cameraHost = randomUUID(), gatewayHost = randomUUID(), token = randomUUID();
+  const local = { CAMERA_DEVICE_ID: 'lens', HUB_HOST_TOKEN: cameraHost, CAMERA_STREAM_TOKEN: token };
+  const run = () => install('stackchan-gateway', '--lan-ip', lan(1));
+  write('camera-device', local);
+  const defaults = run();
+  assert.deepEqual(JSON.parse(defaults.STACKCHAN_CAMERA_SOURCES_JSON), [
+    { kind: 'camera', deviceId: 'lens', host: '127.0.0.1', streamPort: 18792, tokenEnv: 'CAMERA_STREAM_TOKEN' },
+  ]);
+  assert.ok(defaults.CAMERA_STREAM_TOKEN === token && defaults.HUB_HOST_TOKEN !== cameraHost);
+  write('camera-device', { ...local, CAMERA_STREAM_TOKEN: randomUUID(), CAMERA_STREAM_PORT: '19100' });
+  const rerun = run();
+  assert.equal(rerun.STACKCHAN_CAMERA_SOURCES_JSON, defaults.STACKCHAN_CAMERA_SOURCES_JSON);
+  assert.ok(rerun.CAMERA_STREAM_TOKEN === token);
+  const manual = JSON.stringify([{ kind: 'camera', deviceId: 'other', host: lan(3), streamPort: 1234 }]);
+  for (const mapping of [manual, '[]', '']) {
+    const saved = randomUUID();
+    write('stackchan-gateway', { STACKCHAN_CAMERA_SOURCES_JSON: mapping, CAMERA_STREAM_TOKEN: saved });
+    const env = run();
+    assert.equal(env.STACKCHAN_CAMERA_SOURCES_JSON || '', mapping);
+    assert.ok(env.CAMERA_STREAM_TOKEN === saved);
+  }
+  write('stackchan-gateway', { HUB_HOST_TOKEN: gatewayHost });
+  for (const invalid of [{ CAMERA_STREAM_TOKEN: '' }, { CAMERA_STREAM_TOKEN: cameraHost },
+    { CAMERA_STREAM_TOKEN: gatewayHost }, { CAMERA_STREAM_HOST: 'example.org' }, { CAMERA_STREAM_HOST: '203.0.113.2' },
+    { CAMERA_STREAM_PORT: '65536' }, { CAMERA_STREAM_PORT: '80junk' }]) {
+    write('camera-device', { ...local, ...invalid });
+    const env = run();
+    assert.ok(!env.STACKCHAN_CAMERA_SOURCES_JSON && !env.CAMERA_STREAM_TOKEN);
+    assert.ok(env.HUB_HOST_TOKEN === gatewayHost);
+  }
+  write('camera-device', { ...local, CAMERA_STREAM_HOST: lan(6), CAMERA_STREAM_PORT: '19100' });
+  const [source] = loadCameraSources(run());
+  assert.equal(source.host, lan(6));
+  assert.equal(source.streamPort, 19100);
+});
+
+test('installed loopback mapping feeds distinct live camera frames through screen_push to TV', async t => {
+  const { install, write } = installers(t);
+  const env = install('camera-device', '--host-token', randomUUID(), '--device-id', 'lens');
+  const { server, input, children, homeAssistant, spawnImpl } = await fixture(t, env.CAMERA_STREAM_TOKEN);
+  write('camera-device', { ...env, CAMERA_STREAM_PORT: server.port });
+  const gateway = install('stackchan-gateway', '--lan-ip', lan(1), '--host-token', randomUUID());
+  const cameraSources = loadCameraSources(gateway);
+  assert.equal(cameraSources.length, 1);
+  const screens = createScreenTargets({ cameraSources, lanUrl, homeAssistant, spawnImpl, verifyDelayMs: 0 });
+  t.after(() => screens.close());
+  input.stdout.write(jpeg);
+  const result = await screens.push({ ...tv, cameraDeviceId: 'lens' }, false, {
+    sources: [{ deviceId: 'lens', kind: 'camera', online: true, streaming: true }],
+  });
+  assert.equal(result.mode, 'live_hls');
+  assert.equal(result.playbackVerified, true);
+  assert.equal(server.status().clients, 1);
+  assert.deepEqual(children[0].frame, jpeg);
+  const next = once(children[0].stdin, 'data', { signal: AbortSignal.timeout(3000) });
+  const second = Buffer.from([255, 216, 255, 224, 2, 255, 217]);
+  input.stdout.write(second);
+  assert.deepEqual((await next)[0], second);
+  await screens.close();
+  await until(() => server.status().clients === 0);
+});
+
+test('camera registry logs only fixed failure causes and keeps the public error opaque', async t => {
+  let status;
+  const upstream = http.createServer((req, res) => {
+    if (!status) return req.socket.destroy();
+    res.writeHead(status, { Location: 'https://example.org/private' }).end('sensitive response');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => upstream.close());
+  const row = { kind: 'camera', deviceId: 'session-sensitive', streaming: true };
+  const source = { ...row, host: '127.0.0.1', streamPort: upstream.address().port, token: randomUUID() };
+  async function check(cameraSources, cause, live = true) {
+    const warnings = [];
+    const registry = createCameraSourceRegistry({ cameraSources, logger: { warn: (...args) => warnings.push(args) } });
+    const resolved = registry.resolve(row.deviceId, { sources: [row] });
+    await assert.rejects(resolved.open(live, new AbortController().signal), { message: 'CAMERA_STREAM_UNAVAILABLE' });
+    assert.deepEqual(warnings, [[`[screen_push] CAMERA_STREAM_UNAVAILABLE cause=${cause}`]]);
+  }
+  await check([], 'unregistered_source');
+  await check([{ ...source, token: undefined }], 'missing_or_invalid_token_or_endpoint');
+  await check([{ ...source, host: 'example.org' }], 'missing_or_invalid_token_or_endpoint');
+  for (status of [401, 403]) await check([source], 'upstream_auth_failed');
+  status = 503;
+  await check([source], 'upstream_stream_not_ready');
+  await check([source], 'upstream_stream_not_ready', false);
+  status = 0;
+  await check([source], 'upstream_connect_or_timeout');
+});
 
 test('explicit screens, unique online selection, robot aliases, ambiguity, privacy and address restrictions', async (t) => {
   const { cameraSources, push, server, calls, shots, token } = await fixture(t);

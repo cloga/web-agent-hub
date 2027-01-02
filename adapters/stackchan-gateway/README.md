@@ -251,6 +251,8 @@ TV and Stage receipts do not verify physical display. Rendering uses local ffmpe
 
 Connected StackChan cameras use per-device silent leases. For external sources, register the camera with the Hub and configure `STACKCHAN_CAMERA_SOURCES_JSON` on the gateway as an array of local mappings. A `camera` or camera-equipped `mobile_robot` mapping needs `deviceId`, `kind`, numeric private or loopback `host`, integer `streamPort`, and optionally `tokenEnv` (the name of the local environment variable holding its stream token; default `CAMERA_STREAM_TOKEN`), `aliases` or `snapshotOnly`. Do not put secrets in this JSON. A registered `mobile_robot` can instead specify `mountedCameraId` or `cameraDeviceId` in its heartbeat or mapping. Enable the camera-device stream locally for USB or RTSP; the gateway never enables it, bypasses privacy or follows a redirect. The Hub limits external discovery to the caller's permitted devices. Only local configuration supplies endpoints and credentials.
 
+For `CAMERA_STREAM_UNAVAILABLE`, check the gateway journal for `cause=`: `unregistered_source` (no local mapping), `missing_or_invalid_token_or_endpoint` (check `tokenEnv`, host and port), `upstream_auth_failed` (check the dedicated token), `upstream_stream_not_ready` (check stream state and frame freshness), or `upstream_connect_or_timeout` (check the listener). The warning contains no endpoint or credentials.
+
 | Camera target | Duration (seconds) | Actual delivery |
 | --- | --- | --- |
 | `stackchan` | 3–120 (15) | `snapshot`, or `snapshot_refresh` with integer `refreshSec` 3–15. A new conversation, photo, disconnect or clear ends refresh. |
@@ -571,7 +573,8 @@ bash adapters/stackchan-gateway/scripts/install-ubuntu-systemd.sh
 
 The installer automatically:
 - Sets `TZ` and `STACKCHAN_TIMEZONE` to `Asia/Shanghai` by default. Exported values take precedence over saved values on reinstall.
-- Detects `HUB_URL` and `HUB_HOST_TOKEN` from existing `~/.web-agent-hub/` env files or `copilot-worker` systemd user units (or pass `--hub-url`, `--host-token`, `--lan-ip`).
+- Detects `HUB_URL` and `HUB_HOST_TOKEN` from existing `~/.web-agent-hub/` env files or `copilot-worker` systemd user units (or pass `--hub-url`, `--host-token`, `--lan-ip`). It does not import the camera's Hub token.
+- Preserves `STACKCHAN_CAMERA_SOURCES_JSON` and `CAMERA_STREAM_TOKEN`. If no mapping is set, it reads the same user's `camera-device.env` and registers a loopback/private IPv4 endpoint with a valid port and a dedicated token. Only `tokenEnv: "CAMERA_STREAM_TOKEN"` goes in the mapping; the token is copied separately unless it conflicts with a saved token. Set `STACKCHAN_CAMERA_SOURCES_JSON=[]` to opt out. Restart an already running gateway when idle to reload changes; start the camera stream separately before casting.
 - Generates strong random `STACKCHAN_DEVICE_TOKEN` and `STACKCHAN_CONTROL_TOKEN` when missing (preserving existing tokens and `chmod 600` on `~/.web-agent-hub/stackchan-gateway.env`, never printing plaintext secrets).
 - Configures `systemd --user` to run `src/supervisor.mjs` for online auto-updates and prints ready LAN `/stage` and `/xiaozhi/ota/` URLs.
 

@@ -36,6 +36,7 @@ done
 
 CONFIG_DIR="${HOME}/.web-agent-hub"
 ENV_FILE="${CONFIG_DIR}/stackchan-gateway.env"
+CAMERA_ENV="${CONFIG_DIR}/camera-device.env"
 UNIT_DIR="${HOME}/.config/systemd/user"
 UNIT_FILE="${UNIT_DIR}/stackchan-gateway.service"
 
@@ -44,7 +45,10 @@ mkdir -p "${CONFIG_DIR}" "${UNIT_DIR}"
 read_env_key() {
   local file="$1" key="$2"
   [[ -f "${file}" ]] || return 0
-  awk -F= -v k="${key}" '$0 !~ /^[[:space:]]*#/ && $1 == k { sub(/^[^=]*=/, ""); gsub(/^["'\'']|["'\'']$/, ""); print; exit }' "${file}"
+  awk -F= -v k="${key}" '$1 == k {
+    sub(/^[^=]*=/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); gsub(/^["'\'']|["'\'']$/, "")
+    value = $0
+  } END { print value }' "${file}"
 }
 
 detect_from_copilot_units() {
@@ -66,6 +70,7 @@ detect_from_hub_configs() {
   local key="$1" f val=""
   for f in "${ENV_FILE}" "${CONFIG_DIR}"/*.env "${CONFIG_DIR}"/config.env; do
     [[ -f "${f}" ]] || continue
+    if [[ "${f}" == "${CAMERA_ENV}" && "${key}" != HUB_URL ]]; then continue; fi
     val="$(read_env_key "${f}" "${key}")"
     if [[ -n "${val}" ]]; then echo "${val}"; return 0; fi
   done
@@ -136,7 +141,42 @@ AZURE_SPEECH_LANGUAGE="$(read_env_key "${ENV_FILE}" AZURE_SPEECH_LANGUAGE)"
 AZURE_SPEECH_LANGUAGE="${AZURE_SPEECH_LANGUAGE:-zh-CN}"
 HUB_AUTH_HEADER="$(read_env_key "${ENV_FILE}" HUB_AUTH_HEADER)"
 
+STACKCHAN_CAMERA_SOURCES_JSON="$(read_env_key "${ENV_FILE}" STACKCHAN_CAMERA_SOURCES_JSON)"
+CAMERA_STREAM_TOKEN="$(read_env_key "${ENV_FILE}" CAMERA_STREAM_TOKEN)"
+
+register_local_camera() {
+  local token camera_hub_token device host port
+  [[ -z "${STACKCHAN_CAMERA_SOURCES_JSON}" && -f "${CAMERA_ENV}" ]] || return 0
+  token="$(read_env_key "${CAMERA_ENV}" CAMERA_STREAM_TOKEN)"
+  camera_hub_token="$(read_env_key "${CAMERA_ENV}" HUB_HOST_TOKEN)"
+  [[ "${token}" =~ ^[^[:space:]]+$ && "${token}" != "${camera_hub_token}" &&
+     "${token}" != "${HUB_HOST_TOKEN}" && ( -z "${CAMERA_STREAM_TOKEN}" || "${CAMERA_STREAM_TOKEN}" == "${token}" ) ]] || return 0
+  device="$(read_env_key "${CAMERA_ENV}" CAMERA_DEVICE_ID)"
+  if [[ -n "${device}" && ( "${device}" == "${token}" || "${device}" == "${camera_hub_token}" || "${device}" == "${HUB_HOST_TOKEN}" ) ]]; then return 0; fi
+  host="$(read_env_key "${CAMERA_ENV}" CAMERA_STREAM_HOST)"
+  port="$(read_env_key "${CAMERA_ENV}" CAMERA_STREAM_PORT)"
+  STACKCHAN_CAMERA_SOURCES_JSON="$(cd "${GATEWAY_DIR}" && "${NODE_BIN}" --input-type=module - "${device}" "${host:-127.0.0.1}" "${port:-18792}" <<'NODE'
+import { isIPv4 } from 'node:net';
+import { hostname } from 'node:os';
+import { isPrivateOrLoopbackAddress } from './src/httpSecurity.mjs';
+
+const [id, address, port] = process.argv.slice(2);
+const deviceId = id || `camera-${hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-') || 'host'}`;
+const host = address === 'localhost' ? '127.0.0.1' : address;
+const streamPort = Number(port);
+if (/^[\w.:-]{1,80}$/.test(deviceId) && isIPv4(host) && isPrivateOrLoopbackAddress(host)
+    && (!host.startsWith('127.') || host === '127.0.0.1')
+    && /^\d+$/.test(port) && streamPort >= 1 && streamPort <= 65535) {
+  process.stdout.write(JSON.stringify([{ kind: 'camera', deviceId, host, streamPort, tokenEnv: 'CAMERA_STREAM_TOKEN' }]));
+}
+NODE
+)"
+  if [[ -n "${STACKCHAN_CAMERA_SOURCES_JSON}" ]]; then CAMERA_STREAM_TOKEN="${token}"; fi
+}
+register_local_camera
+
 umask 077
+if [[ -f "${ENV_FILE}" ]]; then chmod 600 "${ENV_FILE}"; fi
 cat > "${ENV_FILE}" <<EOF
 # StackChan Gateway environment configuration (managed by install-ubuntu-systemd.sh)
 STACKCHAN_HOST=${STACKCHAN_HOST}
@@ -150,6 +190,10 @@ STACKCHAN_DISPLAY_NAME=${STACKCHAN_DISPLAY_NAME}
 # Shared secrets (auto-generated when missing; never printed to stdout)
 STACKCHAN_DEVICE_TOKEN=${STACKCHAN_DEVICE_TOKEN}
 STACKCHAN_CONTROL_TOKEN=${STACKCHAN_CONTROL_TOKEN}
+
+# Local camera registration (use [] to disable automatic registration)
+STACKCHAN_CAMERA_SOURCES_JSON=${STACKCHAN_CAMERA_SOURCES_JSON}
+CAMERA_STREAM_TOKEN=${CAMERA_STREAM_TOKEN}
 
 # Dynamic Web Agent Hub session routing
 STACKCHAN_DEFAULT_SESSION_ID=${STACKCHAN_DEFAULT_SESSION_ID}
@@ -199,7 +243,7 @@ echo "Wrote systemd user unit: ${UNIT_FILE}"
 systemctl --user daemon-reload
 if [[ -n "${HUB_URL}" && -n "${HUB_HOST_TOKEN}" ]]; then
   systemctl --user enable --now stackchan-gateway.service
-  systemctl --user status --no-pager stackchan-gateway.service || true
+  systemctl --user is-active stackchan-gateway.service
 else
   echo "Service installed but not auto-started yet. Re-run with --hub-url and --host-token (or set HUB_URL and HUB_HOST_TOKEN in ${ENV_FILE}), then run:"
   echo "  systemctl --user enable --now stackchan-gateway.service"
