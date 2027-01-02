@@ -24,12 +24,12 @@ function validateMountedCameraId(raw) {
 }
 
 // Equal steps on both edges give the same area as a linear trapezoid.
-function profileStep(duration, elapsed) {
+function profileStep(duration, elapsed, continuing) {
   const ramp = duration >= 240 ? Math.min(180, Math.floor(duration / 4)) : 0;
   if (!ramp) return { scale: 1, next: duration };
   const count = Math.round(ramp / 60);
   const tail = duration - ramp;
-  if (elapsed >= ramp && elapsed < tail) return { scale: 1, next: tail };
+  if ((continuing || elapsed >= ramp) && elapsed < tail) return { scale: 1, next: tail };
   const offset = elapsed < ramp ? 0 : tail;
   const index = Math.floor((elapsed - offset) * count / ramp);
   return {
@@ -169,9 +169,12 @@ export function createRoverDeviceAdapter({
 
   async function drive(payload, signal, commandId, wait = false) {
     const replacedExpiry = stopTimer ? stopAt : 0;
+    const { velocity, angularVelocity = 0 } = payload;
+    // An identical hold renewal at cruise should not dip back to startup speed.
+    const continuing = !wait && replacedExpiry > nowMs() && motion?.acknowledged
+      && motion.command.velocity === velocity && motion.command.angularVelocity === angularVelocity;
     const seq = invalidateMotion();
     motion?.finish(true);
-    const { velocity, angularVelocity = 0 } = payload;
     const durationMs = Math.round(clampNumber(payload.durationMs ?? 500, 50, MAX_DRIVE_DURATION_MS, 500));
     const watchdogTimeoutMs = Math.round(clampNumber(payload.watchdogTimeoutMs ?? MAX_WATCHDOG_MS, 50, MAX_WATCHDOG_MS, MAX_WATCHDOG_MS));
     const minBat = clampNumber(payload.minBatteryPct ?? DEFAULT_MIN_BATTERY_PCT, DEFAULT_MIN_BATTERY_PCT, 100, DEFAULT_MIN_BATTERY_PCT);
@@ -231,9 +234,9 @@ export function createRoverDeviceAdapter({
       if (seq !== motionSeq) return cancelled;
       const pre = wait && !current.started;
       if (pre || (roverReachable && nowMs() - telemetryAt >= 1000)) {
-        // Never leave the old velocity applied while a replacement awaits telemetry.
-        if (!current.started && moving) {
-          if (replacedExpiry) armStop(replacedExpiry, 'watchdog');
+        // A hold can only borrow the unexpired guard. Stop before changing direction.
+        if (!current.started && replacedExpiry) armStop(replacedExpiry, 'watchdog');
+        if (!current.started && moving && !continuing) {
           const stopped = await sendStop('replacement', seq);
           if (seq !== motionSeq) return cancelled;
           if (!stopped.ok) {
@@ -267,13 +270,14 @@ export function createRoverDeviceAdapter({
       }
       deadline ??= now + durationMs;
       startedAtMs ??= now;
-      const step = profileStep(durationMs, now - startedAtMs);
+      const step = profileStep(durationMs, now - startedAtMs, continuing);
       const command = { velocity: velocity * step.scale, angularVelocity: angularVelocity * step.scale };
       const sliceMs = Math.min(deadline - now, watchdogTimeoutMs);
       const expiry = now + sliceMs;
       moving = velocity !== 0 || angularVelocity !== 0;
       integrate(now);
       speed = Math.abs(command.velocity);
+      current.command = command;
       current.acknowledged = false;
       const timer = armStop(expiry, expiry === deadline ? 'duration_complete' : 'watchdog');
       let driven;

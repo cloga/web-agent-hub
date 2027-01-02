@@ -287,12 +287,14 @@ test('multi-rover keyboard refuses ambiguity, transfers a hold safely and target
 test('continuous hold renews before the real 500ms rover watchdog and pointerup cancels renewals', async t => {
   const { mount, advance } = roverFixture(t);
   const events = [];
+  const speeds = [];
   let lastPulse;
   const adapter = createRoverDeviceAdapter({
     hubUrl: 'https://hub.example', hostToken: 'test-only', logger: {}, nowMs: Date.now,
     roverClient: {
       fetchTelemetry: async () => ({ batteryPct: 70 }),
-      drive: async () => events.push('drive'), stop: async () => events.push('stop'),
+      drive: async ({ velocity }) => { speeds.push(velocity); events.push('drive'); },
+      stop: async () => events.push('stop'),
     },
   });
   await adapter.refreshTelemetry();
@@ -310,6 +312,8 @@ test('continuous hold renews before the real 500ms rover watchdog and pointerup 
   await advance(1300);
   assert.equal(events.includes('stop'), false, 'watchdog fired mid-hold');
   assert.ok(events.length >= 5);
+  const cruise = speeds.indexOf(lastPulse.velocity);
+  assert.ok(cruise > 0 && speeds.slice(cruise).every(v => v === lastPulse.velocity), 'no speed dips on hold renewals');
   forward.dispatch('pointerup');
   assert.equal(events.at(-1), 'stop');
   const count = events.length;
@@ -321,7 +325,12 @@ test('continuous hold renews before the real 500ms rover watchdog and pointerup 
   assert.equal(events.at(-1), 'drive');
   await advance(50);
   assert.equal(events.at(-1), 'stop', 'the unrenewed hold must still time out at 500ms');
-  assert.equal(events.length, count + 2);
+  assert.deepEqual(events.slice(count), ['drive', 'drive', 'drive', 'drive', 'drive', 'stop']);
+  const [start, rising, peak, falling, end] = speeds.slice(-5);
+  assert.ok(start > 0 && start < rising && rising < peak && peak === lastPulse.velocity);
+  assert.ok(peak > falling && falling > end && end > 0);
+  await advance(500);
+  assert.equal(events.length, count + 6, 'the adapter must not restart the lost hold');
 });
 
 test('slow hold POSTs never overlap or delay release, blur, hiding or Space; late responses cannot restart motion', async t => {
