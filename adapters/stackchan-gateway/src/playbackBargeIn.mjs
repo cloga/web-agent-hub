@@ -84,6 +84,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     clearWatch(device);
     device.replyPlayback = false;
     device.dialogPlayback = false;
+    device.activePlaybackText = '';
     device.onFirstPlaybackPacket = null;
     device.playbackStartedAt = null;
   }
@@ -94,6 +95,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     else clearWatch(device);
     device.replyPlayback = true;
     device.dialogPlayback = dialogPlayback;
+    device.activePlaybackText = '';
     device.playbackStartedAt = Date.now();
     // tts:start can precede synthesis by seconds. Re-anchor once, not per sentence.
     device.onFirstPlaybackPacket = () => {
@@ -135,6 +137,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     const watch = { times, input, frameMs, pendingFrames: audioChunks.length, gapSignal };
     let rms = null, peakRms = 0, echoFloorRms = 0;
     let volume = null, absoluteRms = baseRms, echoMargin = 0, threshold = baseRms;
+    let loudTts = 0, echoCap;
     watch.vad = createAutoListenVad({
       device: input,
       audioCodec,
@@ -144,7 +147,11 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
       getWindowRmsThreshold(firstChunk, lastChunk) {
         const current = getVolume?.();
         volume = Number.isFinite(current) ? Math.min(100, Math.max(0, current)) : null;
-        absoluteRms = baseRms + 4 * Math.max(0, (volume ?? 70) - 70);
+        // Full-volume CoreS3 TTS can leave up to ~1350 RMS even with AEC.
+        loudTts = music ? 0 : Math.max(0, (volume ?? 70) - 80);
+        absoluteRms = baseRms + 4 * Math.max(0, (volume ?? 70) - 70) + 24 * loudTts;
+        echoCap = music ? 600 : 640 + 16 * loudTts;
+        echoFloorRms = Math.min(echoFloorRms, echoCap);
         echoMargin = Math.round(1.5 * echoFloorRms);
         // Use receipt times, not async decode completion. Exclude pre-packet music gaps.
         const startAt = device.playbackStartedAt;
@@ -177,10 +184,12 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
         else if (metrics.rms < echoMargin) reason = 'below_echo_margin';
         else if (metrics.rms < threshold) reason = 'startup_guard';
         countByKind(telemetry, 'playbackRejectedWindows', kind, reason);
-        // Learn only from rejected windows. Clip before smoothing so a loud
-        // transient cannot mask speech or drive the music gate above RMS 900.
+        // Learn only from rejected windows. At high TTS volume retain the
+        // echo estimate through short syllable gaps, not through volume drops.
         if (rms !== null && reason !== 'neural_unavailable') {
-          echoFloorRms += 0.3 * (Math.min(music ? 600 : 640, rms) - echoFloorRms);
+          const target = Math.min(echoCap, rms);
+          const rate = loudTts ? (target > echoFloorRms ? 0.4 : 0.08) : 0.3;
+          echoFloorRms += rate * (target - echoFloorRms);
         }
       },
       logger,

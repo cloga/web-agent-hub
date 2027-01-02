@@ -16,7 +16,7 @@ import { createMusicPlayer } from '../src/musicPlayer.mjs';
 import { createStageHub } from '../src/stageHub.mjs';
 import { renderStageCss, renderStageJs } from '../src/stagePage.mjs';
 import { formatMusicScreenBanner, resolveMusicSourceLabel } from '../src/stageMusicFragment.mjs';
-import { createListenModeController, normalizeTurnTraceRecord } from '../src/turnTrace.mjs';
+import { createListenModeController } from '../src/turnTrace.mjs';
 import { executeLayer1VoiceCommand, parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 
 function buildMinimalOggOpusPage(packetPayload = Buffer.from([0xf8, 0xff, 0xfe, 0x01])) {
@@ -530,22 +530,24 @@ for (const outcome of ['unavailable', 'rejected', 'stop', 'pause', 'replacement'
   });
 }
 
-for (const [text, decision] of [['', 'empty_asr'], ['a.', 'noise_filtered']]) {
-  test(`auto TTS ignores RMS 394 and attributes ${decision} only to the interrupting capture`, async (t) => {
-    await checkTtsInterruption(t, text, decision);
-  });
-}
-
-async function checkTtsInterruption(t, text, decision) {
+test('an ALERT plays to completion through empty, failed, noisy and self-echo probes without leaking transcripts', async (t) => {
   const synth = Promise.withResolvers(), traces = [];
+  const results = ['', null, 'a.', 'NEW REQUEST'];
   const { gateway, connect } = await gatewayFixture(t, {
     initialVolume: 100,
-    turnTrace: { record: (entry) => traces.push(normalizeTurnTraceRecord(entry)) },
-    speechProvider: { configured: true, synthesize: () => synth.promise, transcribe: async () => ({ text }) },
+    turnTrace: { record: (entry) => traces.push(entry) },
+    speechProvider: {
+      configured: true, synthesize: () => synth.promise,
+      async transcribe() {
+        const text = results.shift();
+        if (text === null) throw new Error('ASR offline');
+        return { text };
+      },
+    },
   });
-  const { ws, listen, send, messages } = await connect();
+  const { ws, listen, messages } = await connect();
   listen('auto');
-  const reply = gateway.speak({ text: '正在播报。' });
+  const reply = gateway.speak({ text: 'Your new, request is ready.' });
   try {
     await until(() => messages.some((m) => m.type === 'tts' && m.state === 'start'), 'tts started');
     const frame = Buffer.alloc(1920).fill(Buffer.from([0x8a, 0x01]));
@@ -553,27 +555,65 @@ async function checkTtsInterruption(t, text, decision) {
     const stats = () => gateway.getStatus().telemetry;
     await until(() => stats().bargeIns || stats().playbackRejectedWindowsByKind?.tts?.below_rms === 4, 'echo classified');
     assert.equal(stats().bargeIns, 0);
-    for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920, 7));
-    await until(() => messages.some((m) => m.interrupt), 'strong speech interrupted TTS');
-    for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920));
-    await until(() => traces.length === 1, 'ASR decision');
-    assert.equal(traces[0].decision, decision);
-    const detail = traces[0].audio.bargeIn;
-    assert.equal(detail.kind, 'tts');
-    assert.equal(detail.volume, 100);
-    assert.equal(detail.windowCount, 3);
-    assert.equal(detail.rms, 1799);
-    assert.equal(detail.carriedFrames, 8);
-    assert.equal(stats().bargeInOutcomes.tts[decision], 1);
-    assert.equal(stats().bargeInOutcomes.tts.suspectedFalse, 1);
-    send({ type: 'listen', state: 'stop', text: '停止' });
-    await until(() => traces.length === 2, 'independent command');
-    assert.equal(traces[1].audio.bargeIn, undefined);
-    assert.equal(stats().bargeInOutcomes.tts.layer1_cmd, undefined);
+    for (const [n, reason] of ['empty_asr', 'asr_error', 'noise', 'tts_echo'].entries()) {
+      for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920, 7));
+      await until(() => stats().bargeIns || stats().bargeInRmsBucketsByKind?.tts?.['1200plus'] === n + 1, 'TTS onset');
+      assert.equal(stats().bargeIns, 0, 'VAD alone must not stop an announcement');
+      for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920));
+      await until(() => traces.length > n, 'ASR decision');
+      assert.deepEqual(traces[n], { decision: 'barge_in_ignored', decisionReason: reason });
+      assert.equal(messages.some((m) => m.state === 'stop'), false);
+    }
+    assert.equal(stats().playbackSuppressedFrames, 0);
+    assert.equal(stats().bargeIns, 0);
+    assert.deepEqual(results, []);
   } finally {
     synth.resolve({ audio: Buffer.from('ID3\x03ok') });
     await reply;
   }
+  const result = await reply;
+  assert.equal(result.spokenSentences, 1);
+  assert.ok(result.sentPackets > 0);
+  await until(() => messages.some((m) => m.state === 'stop'), 'natural stop');
+  assert.equal(messages.some((m) => m.interrupt), false);
+});
+
+for (const source of ['alert', 'layer1']) {
+  test(`${source} TTS stops only after a verified command and attributes the original audio once`, async (t) => {
+    const synth = Promise.withResolvers(), final = Promise.withResolvers(), traces = [];
+    let calls = 0;
+    const { gateway, connect } = await gatewayFixture(t, {
+      turnTrace: { record: (entry) => traces.push(entry) },
+      speechProvider: { configured: true, synthesize: () => synth.promise, transcribe() { calls++; return final.promise; } },
+    });
+    const { ws, listen, send, messages } = await connect();
+    listen('auto');
+    const reply = source === 'alert' ? gateway.speak({ text: 'Say STOP to interrupt.' })
+      : send({ type: 'listen', state: 'stop', text: '音量调到50' });
+    try {
+      await until(() => messages.some((m) => m.state === 'start' && m.type === 'tts'), 'non-dialog TTS');
+      for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920, 7));
+      await until(() => gateway.getStatus().telemetry.bargeInRmsBucketsByKind?.tts, 'speech onset');
+      send({ type: 'listen', state: 'stop' });
+      await until(() => calls, 'ASR pending');
+      assert.equal(messages.some((m) => m.interrupt), false);
+      final.resolve({ text: 'STOP' });
+      await until(() => messages.some((m) => m.interrupt) && traces.some((r) => r.audio?.bargeIn), 'verified stop');
+      const accepted = traces.find((r) => r.audio?.bargeIn);
+      assert.equal(accepted.decision, 'layer1_cmd');
+      assert.equal(accepted.audio.bargeIn.kind, 'tts');
+      assert.equal(accepted.audio.bargeIn.dialog, false);
+      assert.equal(accepted.audio.bargeIn.windowCount, 3);
+      assert.equal(accepted.audio.bargeIn.rms, 1799);
+      assert.equal(gateway.getStatus().telemetry.bargeIns, 1);
+      assert.equal(gateway.getStatus().telemetry.bargeInOutcomes.tts.layer1_cmd, 1);
+      assert.equal(calls, 1);
+    } finally {
+      final.resolve({ text: '' });
+      synth.resolve({ audio: Buffer.from('ID3\x03ok') });
+      await reply;
+    }
+  });
 }
 
 test('ambient music interruptions carry short commands through ASR, confirmation, resume, skip and pause', async (t) => {

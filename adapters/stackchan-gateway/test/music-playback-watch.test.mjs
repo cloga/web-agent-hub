@@ -47,6 +47,37 @@ function fixture(t, { decode, stopOnSpeech = true, music = true, getVolume, vad 
   return { playback, device, telemetry, lastDiagnostics, turns, push };
 }
 
+test('volume 100 TTS rejects three neural-positive RMS 1318 echo windows but carries real speech immediately', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const { playback, device, turns, push, lastDiagnostics } = fixture(t, { music: false, getVolume: () => 100 });
+  playback.start(device);
+  t.mock.timers.tick(500);
+  push(590, 10); // Five rejected windows left the old floor at 491 and threshold at 880.
+  push(1318, 6);
+  await setImmediate();
+  assert.equal(turns.length, 0, JSON.stringify(lastDiagnostics.lastBargeIn));
+  push(1600, 6);
+  await setImmediate();
+  assert.deepEqual(turns, [[1318, 1318, ...Array(6).fill(1600)]]);
+  assert.equal(lastDiagnostics.lastBargeIn.windowCount, 3);
+});
+
+test('high-volume TTS retains the learned echo margin across a syllable gap', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const { playback, device, turns, push } = fixture(t, { music: false, getVolume: () => 100 });
+  playback.start(device);
+  t.mock.timers.tick(500);
+  push(-1318, 20);
+  await setImmediate();
+  push(491, 2);
+  push(1370, 6);
+  await setImmediate();
+  assert.equal(turns.length, 0);
+  push(1500, 6);
+  await setImmediate();
+  assert.equal(turns.length, 1);
+});
+
 test('01:27 TTS: an RMS 394 final window breaks a neural candidate instead of dispatching eight frames', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const { playback, device, telemetry, turns, push } = fixture(t, { music: false });
@@ -106,7 +137,8 @@ for (const music of [false, true]) {
     t.mock.timers.tick(500);
     push(-3000, 20);
     await setImmediate();
-    push(music ? 800 : 910, 8);
+    const bleed = music ? 800 : 1380; // Above the absolute floor, below the learned echo margin.
+    push(bleed, 8);
     await setImmediate();
     assert.equal(turns.length, 0);
     assert.equal(telemetry.playbackRejectedWindowsByKind[kind].below_echo_margin, 4);
@@ -116,7 +148,7 @@ for (const music of [false, true]) {
     const event = lastDiagnostics.lastBargeIn;
     assert.equal(event.windowCount, fastFrames / 2);
     assert.equal(event.carriedFrames, music ? 10 : 8);
-    assert.ok(event.echoFloorRms > 0 && event.threshold > (music ? 800 : 910));
+    assert.ok(event.echoFloorRms > 0 && event.threshold > bleed);
     assert.equal(telemetry.bargeInRmsBucketsByKind[kind][music ? '600to1199' : '1200plus'], 1);
   });
 }

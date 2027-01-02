@@ -37,6 +37,7 @@ export function createStreamingSpeaker({
   let streamTruncated = false, detailHintQueued = false, holdStumped = false;
   const enqueuedChunkTexts = [];
   const startSentence = (text) => {
+    device.activePlaybackText = text;
     if (agentTrace) agentTrace.spoken += text;
     if (!canSynth) agentTrace?.spokenChunks?.push(text);
     device.conn.sendJson(buildTtsState('sentence_start', text));
