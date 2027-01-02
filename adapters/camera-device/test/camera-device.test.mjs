@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -121,6 +121,11 @@ describe('buildFfmpegCaptureArgs', () => {
     const queryUrl = 'rtsp://192.168.31.210:554/stream1?username=admin&password=fake_fixture_hash&channel=1';
     const queryArgs = buildFfmpegCaptureArgs({ source: queryUrl, platform: 'linux' });
     assert.equal(queryArgs[queryArgs.indexOf('-i') + 1], queryUrl);
+
+    const source = 'rtsp://camera.test:8554/hub-camera/live';
+    const snapshot = buildFfmpegCaptureArgs({ source });
+    assert.deepEqual(snapshot.slice(5, 13), ['-probesize', '32', '-analyzeduration', '1', '-threads', '1', '-i', source]);
+    assert.ok(!buildFfmpegCaptureArgs({ source, streamFps: 5 }).includes('-probesize'));
   });
 
   it('rejects unsafe, non-RTSP, and invalid device sources and redacts RTSP credentials in errors', async () => {
@@ -201,6 +206,23 @@ describe('buildFfmpegCaptureArgs', () => {
 });
 
 describe('captureSingleFrame', () => {
+  it('redacts RTSP userinfo from stderr, command errors and malformed URLs', async () => {
+    const source = 'rtsp://cam:private%40value@camera.test:8554/live';
+    const error = `${source} RTSPS://cam:private@camera.test/other?token=private`;
+    for (const execFileImpl of [
+      (_bin, _args, _opts, done) => done(new Error('exit'), null, Buffer.from(error)),
+      (_bin, _args, _opts, done) => done(new Error(error)),
+      async () => { throw new Error(error); },
+    ]) {
+      await assert.rejects(captureSingleFrame({ source, execFileImpl }), (err) => {
+        assert.doesNotMatch(err.message, /private|cam:/);
+        assert.match(err.message, /rtsp:\/\/\[REDACTED\]@camera\.test:8554\/live rtsps:\/\/\[REDACTED\]@camera\.test\/other\?\[redacted\]/);
+        return true;
+      });
+    }
+    assert.throws(() => buildFfmpegCaptureArgs({ source: 'rtsp://cam:private@[' }), /^Error: Invalid RTSP URL\.$/);
+  });
+
   it('validates JPEG magic bytes and returns frame metadata', async () => {
     let seenCall = null;
     const mockExecFile = (bin, args, opts, cb) => {
@@ -739,6 +761,49 @@ describe('standalone camera-device process', () => {
 });
 
 describe('install-ubuntu-systemd.sh', () => {
+  const bash = process.platform === 'win32' ? path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin', 'bash.exe') : 'bash';
+  it('isolates instance configuration and preserves it on reinstall', {
+    skip: process.platform === 'win32' && !fs.existsSync(bash),
+  }, () => {
+    const script = `
+      set -eu
+      HOME="$(mktemp -d)"
+      export HOME USER=fixture
+      cleanup() {
+        rm -f "$HOME"/.web-agent-hub/camera-device{,-phone}.env "$HOME"/calls
+        rm -f "$HOME"/.config/systemd/user/camera-device{,-phone}.service
+        rmdir "$HOME"/.web-agent-hub "$HOME"/.config/systemd/user "$HOME"/.config/systemd "$HOME"/.config "$HOME"
+      }
+      trap cleanup EXIT
+      systemctl() { echo "$*" >> "$HOME/calls"; }
+      export -f systemctl
+      install() { bash scripts/install-ubuntu-systemd.sh "$@"; }
+      install --hub-url https://hub.test --host-token fixture
+      base="$HOME/.web-agent-hub/camera-device"
+      original="$(cat "$base.env")"
+      install --instance phone --source rtsp://cam:private@phone.test/live --stream-port 18793
+      phone="$(cat "$base-phone.env")"
+      install --instance phone
+      test "$original" = "$(cat "$base.env")"
+      test "$phone" = "$(cat "$base-phone.env")"
+      grep -q '^CAMERA_STREAM_PORT=18793$' "$base-phone.env"
+      grep -q '^CAMERA_STREAM_PORT=18792$' "$base.env"
+      for key in CAMERA_DEVICE_ID CAMERA_STREAM_TOKEN; do
+        test "$(grep "^$key=" "$base.env")" != "$(grep "^$key=" "$base-phone.env")"
+      done
+      grep -q 'enable --now camera-device-phone.service' "$HOME/calls"
+      grep -q 'EnvironmentFile=.*camera-device-phone.env' "$HOME/.config/systemd/user/camera-device-phone.service"
+      if install --instance ../invalid || install --stream-port 65536 || install --stream-port 0; then exit 1; fi
+    `;
+    // Git Bash emulates each fork; several installs can exceed 30s during parallel Windows verification.
+    const result = spawnSync(bash, ['-c', script], {
+      cwd: ADAPTER_DIR, encoding: 'utf8', timeout: process.platform === 'win32' ? 120_000 : 30_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout + result.stderr, /private/);
+  });
+
   it('uses LF line endings and puts ffmpeg locations on the service PATH', () => {
     const script = fs.readFileSync(path.join(ADAPTER_DIR, 'scripts', 'install-ubuntu-systemd.sh'), 'utf8');
     assert.equal(script.includes('\r'), false, 'installer must use LF line endings');
