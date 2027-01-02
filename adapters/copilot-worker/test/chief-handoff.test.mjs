@@ -285,6 +285,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'device_take_photo',
     'get_host_telemetry',
     'get_quick_summary',
+    'git_readonly',
     'handoff_to_chief',
     'list_devices',
     'music_control',

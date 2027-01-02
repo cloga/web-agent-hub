@@ -114,7 +114,7 @@ export function buildSanitizedChildEnv(sourceEnv = process.env, { platform = pro
   return out;
 }
 
-function defaultExecFile(file, args, opts) {
+export function execDiagnosticFile(file, args, opts) {
   return new Promise((resolve) => {
     try {
       nodeExecFile(file, args, { ...opts, shell: false, windowsHide: true }, (err, stdout, stderr) => {
@@ -341,7 +341,7 @@ export async function runReadonlyHostDiagnostic(input = {}, {
   platform = process.platform,
   env = process.env,
   signal = null,
-  execFileImpl = defaultExecFile,
+  execFileImpl = execDiagnosticFile,
   fsImpl = fs,
   osImpl = os,
 } = {}) {

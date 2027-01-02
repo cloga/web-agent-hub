@@ -130,6 +130,14 @@ Normal game turns retain their assigned host. Verifiers prefer independent machi
 and retain the existing same-host fallback in a separate readonly session.
 Older heartbeats remain compatible.
 
+`git_readonly` lets direct chat, voice and background research on DSH and Copilot
+inspect a bound local Git workspace without a shell or remote provider. Use `log`
+(default 10, maximum 30, optional literal `grep`), `show` (`ref`, optional
+`statOnly`), `status`, `diff_stat` (`baseRef`, optional `headRef`) or `blame`
+(`path`, `startLine`, `endLine`, up to 120 lines). Paths are literal, relative
+to the repository root and confined to the workspace. Output is redacted and
+bounded. No-tools turns and unbound workspaces do not receive the tool.
+
 `get_quick_summary` (DSH and Copilot) reads `GET /api/readonly/quick-summary`
 with a member cookie or host token and owned `sessionId`. Choose `preset=all`,
 one preset, or comma-separated `sections`: `device_health`, `disconnect_trace`,

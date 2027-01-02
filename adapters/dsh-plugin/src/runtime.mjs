@@ -17,7 +17,7 @@ import { resolveWorkspaceMainDirectory } from './workspaceEnv.mjs';
 import { resolveDshAgentTeamDirective, stripTeamSlashPrefix } from './agentTeam.mjs';
 import { stripSystemInjections as stripSharedSystemInjections } from '../../shared/hostTaskContext.mjs';
 import { evaluateDshHostActionApproval, isApprovalOrBoundaryQuestion, resolveDshPermissionPolicy, UNATTENDED_AUTOPILOT_QUESTION_REJECTION } from './dshPolicy.mjs';
-import { isAdoMcpTool, isBuiltinReadTool, isReadonlyDiagnosticTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
+import { isAdoMcpTool, isBuiltinReadTool, isReadonlyDiagnosticTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, isTurnReadonlyDiagnostic, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
 import { buildDshAttachmentBlocks, deliverDshSteer } from './promptBlocks.mjs';
 import { createHubToolRegistry, resolveAgentToolsService } from './hubToolRegistry.mjs';
@@ -1223,7 +1223,9 @@ export function createCordisRunner(ctx, { modelContextLimits = null, sharedHandl
           activeByDshSession.set(effectiveSessionId, activeTurn);
           const teamPlan = resolveDshAgentTeamDirective({ ctx, agent, fleetMode, restricted, isSuperMasterAsk, isolatedReport });
           const effectivePrompt = (teamPlan.active ? stripTeamSlashPrefix(prompt) : '') || prompt;
-          const cleanSysPrompt = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '', toolPolicyPrompt({ executionMode, localEditPolicy, allowReadonlyDiagnostics: allowDiagAsk }), teamPlan.directive, interactiveWrap?.instructions].filter(Boolean).join('\n\n');
+          const cleanSysPrompt = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '',
+            toolPolicyPrompt({ executionMode, localEditPolicy, allowReadonlyDiagnostics: allowDiagAsk, gitReadonlyAvailable: ownHubNames.has('git_readonly') }),
+            teamPlan.directive, interactiveWrap?.instructions].filter(Boolean).join('\n\n');
           const withSystemPrompt = cleanSysPrompt ? `${cleanSysPrompt}\n\n[人类当前提问]\n${effectivePrompt}` : effectivePrompt;
           const finalPrompt = member && member.systemPromptHint
             ? `[家庭成员指引: ${member.systemPromptHint}]\n\n${withSystemPrompt}`
@@ -1492,7 +1494,7 @@ export function startRuntime(ctx, opts = {}) {
     const toolName = req.toolName || '';
     // DSH's ApprovalRequest has a runtime-qualified toolName, but no permission kind.
     const registeredHubTool = ((SUPER_MASTER_PROJECT_TOOLS.has(toolName) && active.member?.role === 'owner')
-      || toolName === 'read_tool_output_slice' || (active.allowReadonlyDiagnostics === true && isReadonlyDiagnosticTool(toolName)))
+      || isTurnReadonlyDiagnostic(toolName) || (active.allowReadonlyDiagnostics === true && isReadonlyDiagnosticTool(toolName)))
       && !req.serverName && (req.kind == null || req.kind === 'custom-tool') && active.ownsRegisteredHubTool(toolName);
     const kind = registeredHubTool ? 'custom-tool'
       : req.kind ?? (isAdoMcpTool(String(toolName).trim().toLowerCase()) ? 'mcp' : undefined);

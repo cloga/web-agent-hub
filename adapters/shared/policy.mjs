@@ -84,7 +84,8 @@ export function isAdoMcpServer(name) {
 
 export const SUPER_MASTER_PROJECT_TOOLS = new Set(['list_projects', 'create_project']);
 
-export const READONLY_DIAGNOSTIC_TOOLS = new Set(['inspect_host_readonly', 'read_tool_output_slice']);
+const TURN_DIAGNOSTICS = new Set(['read_tool_output_slice', 'git_readonly']);
+export const READONLY_DIAGNOSTIC_TOOLS = new Set(['inspect_host_readonly', ...TURN_DIAGNOSTICS]);
 export const READONLY_CHIEF_TOOLS = new Set([
   'get_global_directory', 'list_repo_pull_requests', 'get_github_auth_status', 'list_projects',
   'ask_agents', 'get_task_status', 'read_session_reference', 'get_host_telemetry', 'read_memory_entries',
@@ -93,6 +94,10 @@ export const READONLY_CHIEF_TOOLS = new Set([
 
 export function isReadonlyDiagnosticTool(name) {
   return READONLY_DIAGNOSTIC_TOOLS.has(String(name || '').trim().toLowerCase());
+}
+
+export function isTurnReadonlyDiagnostic(name) {
+  return TURN_DIAGNOSTICS.has(name);
 }
 
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
@@ -183,7 +188,7 @@ export function isToolAllowedUnderLocalEditPolicy(toolName, localEditPolicy, { s
     return !serverName && (!requestKind || requestKind === 'hook');
   }
   if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !serverName;
-  if (name === 'read_tool_output_slice') return !serverName && (!kind || kind === 'custom-tool' || kind === 'hook');
+  if (isTurnReadonlyDiagnostic(name)) return !serverName && (!kind || kind === 'custom-tool' || kind === 'hook');
   if (UNSAFE_READONLY_TOOL_RE.test(name) || ACTIONS_MUTATION_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name)) return false;
   if (SAFE_READ_TOOLS.has(name)) return true;
   if (isAdoMcpTool(name)) return ADO_MCP_READ_TOOLS.has(name.replace(ADO_MCP_PREFIX_RE, ''));
@@ -195,12 +200,13 @@ export function isRestrictedToolMode({ executionMode, localEditPolicy } = {}) {
     || isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
 }
 
-export function toolPolicyPrompt({ executionMode, localEditPolicy, allowReadonlyDiagnostics = false } = {}) {
+export function toolPolicyPrompt({ executionMode, localEditPolicy, allowReadonlyDiagnostics = false, gitReadonlyAvailable = false } = {}) {
   if (executionMode === 'no_tools') {
     return 'No-tools game isolation: no tools, skills, agents, shell commands, or file access are available. Answer directly.';
   }
   if (!isRestrictedToolMode({ executionMode, localEditPolicy })) return '';
   const base = 'Read-only local tool boundary: use view/read/read_image/grep/glob/list/search/web_fetch/web_search'
+    + (gitReadonlyAvailable ? ', git_readonly (local log, show, status, diff_stat, blame)' : '')
     + (allowReadonlyDiagnostics ? ', inspect_host_readonly (allowlisted zero-shell host diagnostics), ' : ' ')
     + 'or read-only MCP tools. '
     + 'Do not execute shell commands, edit files, run code, or delegate to unrestricted local agents. '

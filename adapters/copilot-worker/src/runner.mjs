@@ -54,6 +54,7 @@ import {
   isAdoMcpTool,
   isGitHubMcpTool,
   isReadonlyDiagnosticTool,
+  isTurnReadonlyDiagnostic,
   isSuperMasterRestrictedLocalEditPolicy,
   isToolAllowedUnderLocalEditPolicy,
   isTurnLifecycleToolName,
@@ -2088,7 +2089,8 @@ export function createCopilotRunner({
       .filter((name) => isReadonlyDiagnosticTool(name)));
     const systemPromptText = [
       typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
-      toolPolicyPrompt({ executionMode: policyExecMode, localEditPolicy, allowReadonlyDiagnostics }),
+      toolPolicyPrompt({ executionMode: policyExecMode, localEditPolicy, allowReadonlyDiagnostics,
+        gitReadonlyAvailable: registeredDiagnosticTools.has('git_readonly') }),
       !superMasterMain && ctx.interactiveWrap?.instructions,
     ].filter(Boolean).join('\n\n');
     const nativeContextEligible = !isAsk && !isHostAction && !isNoTools && ctx.nativeContextEligible === true;
@@ -2297,7 +2299,7 @@ export function createCopilotRunner({
       const canInvokeProjectTool = (req, name, kind) => registeredProjectTools.has(name)
         && (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.readOnly !== false
         && req.managedApprovalRequired !== true && req.requestSandboxBypass !== true && !ctx.signal?.aborted;
-      const canInvokeDiagnosticTool = (req, name, kind) => (allowReadonlyDiagnostics || name === 'read_tool_output_slice')
+      const canInvokeDiagnosticTool = (req, name, kind) => (allowReadonlyDiagnostics || isTurnReadonlyDiagnostic(name))
         && registeredDiagnosticTools.has(String(name || '').trim().toLowerCase())
         && (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.readOnly !== false
         && req.managedApprovalRequired !== true && req.requestSandboxBypass !== true && !ctx.signal?.aborted;

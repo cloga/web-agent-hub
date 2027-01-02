@@ -553,14 +553,14 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
           assert.equal(sessionId, 'native');
           return this.createSession({ ...options, resumed: true });
         }
-        async createSession({ hooks, tools, systemMessage, resumed = false }) {
+        async createSession({ hooks, tools, systemMessage, onPermissionRequest, resumed = false }) {
           return {
             sessionId: 'native',
             on(listener) { this.emit = listener; return () => {}; },
             send: () => assert.fail('Budget must not send a second prompt'),
             abort: () => assert.fail('Budget must not abort the current prompt'),
             sendAndWait: ({ prompt }) => new Promise((resolve) => started({
-              prompt, resumed, instructions: [systemMessage?.content, hooks?.onUserPromptSubmitted?.({ prompt })?.additionalContext]
+              prompt, resumed, onPermissionRequest, instructions: [systemMessage?.content, hooks?.onUserPromptSubmitted?.({ prompt })?.additionalContext]
                 .filter(Boolean).join('\n\n'),
               tool: (name) => tools.find((tool) => tool.name === name).handler,
               guardOutput: (text) => hooks.onPostToolUse({ toolName: 'view', toolResult: { textResultForLlm: text } })?.modifiedResult?.textResultForLlm ?? text,
@@ -686,6 +686,39 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: direct readonly voice can inspect Git without shell or write permissions`, async (t) => {
+    const started = Promise.withResolvers();
+    let turn;
+    t.after(() => turn?.finish());
+    const h = harness(t, adapterType, { runner: interactiveRunner(adapterType, started.resolve), inspectGitWorkspace: async () => null });
+    execFileSync('git', ['init', '-q'], { cwd: h.root });
+    fs.writeFileSync(path.join(h.root, 'untracked.txt'), 'test');
+    const pending = h.start('git-voice', '', {
+      foregroundInteractive: true, phaseProfile: 'stackchan', executionMode: 'autopilot',
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'family' },
+      ...(adapterType === 'dsh' ? { dshSessionId: 'native' } : {}),
+    }, 'server', 'git-voice');
+    turn = await Promise.race([started.promise, pending.then(() => assert.fail('Turn ended before prompt'))]);
+    turn.admit?.();
+    assert.match(turn.instructions, /git_readonly/);
+    const args = { action: 'status' };
+    assert.equal(turn.deny('git_readonly', args), undefined);
+    const result = JSON.parse(await turn.tool('git_readonly')(args));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.match(result.stdout, /\?\? untracked\.txt/);
+    if (turn.onPermissionRequest) {
+      assert.equal((await turn.onPermissionRequest({ kind: 'custom-tool', toolName: 'git_readonly' })).kind, 'approve-once');
+      assert.match((await turn.onPermissionRequest({ kind: 'mcp', toolName: 'git_readonly', serverName: 'remote', readOnly: true })).kind, /^denied/);
+    }
+    for (const name of ['bash', 'powershell', 'git', 'edit', 'write']) {
+      if (turn.onPermissionRequest) assert.match((await turn.onPermissionRequest({ kind: 'custom-tool', toolName: name })).kind, /^denied/);
+      else assert.match(turn.deny(name, {}), /Read-only/);
+    }
+    turn.finish();
+    turn = null;
+    await pending;
+  });
+
   test(`${adapterType}: native hooks spill failures and allow scoped readonly recovery`, async (t) => {
     const turns = [];
     t.after(() => turns.forEach((turn) => turn.finish()));
