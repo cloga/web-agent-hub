@@ -9,7 +9,8 @@ import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemet
 import { buildVoiceprintAttestation, createAsrDecisionTrace, createUtteranceAudioPrep, hasEnrolledSpeakerProfiles, prepareTurnVoiceprint, recordSpeakerDiagnostics, reportTurnError, recordAgentTurnTelemetry } from './asrTurnDiagnostics.mjs';
 import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
-import { rmsToDbfs, formatSilentStatusSummary, isUserRequestingPassive, isExplicitWakeOrDirectCall } from './turnTrace.mjs';
+import { rmsToDbfs, isUserRequestingPassive, isExplicitWakeOrDirectCall } from './turnTrace.mjs';
+import { showSilentListenCue } from './listenModeVoice.mjs';
 import { isMusicActive } from './musicOutputControl.mjs';
 import { createThinkingProgressTracker } from './thinkingProgress.mjs';
 import { backgroundTurnOptions } from './backgroundTurnWatcher.mjs';
@@ -518,28 +519,10 @@ export function createGatewayAsrTurnHandler({
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
         device.pendingPowerOff = null;
       }
-      const applySilentVisualCue = (kind, { isPassive = false, reason = '', silentReason = '' } = {}) => {
-        const listenState = listenMode?.getState?.(device.id);
-        const curMode = listenState?.mode || 'ambient';
-        const standby = listenState?.standby || listenState?.passiveReason === 'voice_standby';
-        const passiveActive = isPassive || kind === 'passive_skip' || curMode === 'passive';
-        const fbState = passiveActive ? 'passive' : 'silent';
-        const summary = formatSilentStatusSummary({
-          kind, reason, silentReason, listenState: curMode,
-          speakerName: speakerMatch?.speakerName || '',
-          speakerScore: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null,
-          isPassive: passiveActive, standby,
-        });
-        // A device-supplied final transcript is a completed capture, not a request to stop standby.
-        if (isContinuousListen(device.mode) && (!explicitStop || (standby && inlineText)) && device.conn.readyState === 'open') {
-          resumeAutoListening(device, { feedbackState: fbState });
-        } else {
-          hardwareCtrl.setFeedbackState(device, passiveActive ? 'passive' : 'idle');
-        }
-        hardwareCtrl.showScreenBubble?.(device, summary.bubble);
-        stage?.updateSubtitle?.({ author: standby ? 'StackChan (待机)' : 'StackChan (旁听)', text: summary.detail, emotion: 'neutral', session: sessionRouter.getActiveSession() });
-        return summary;
-      };
+      const applySilentVisualCue = (kind, cue) => showSilentListenCue(kind, cue, {
+        device, listenState: listenMode?.getState?.(device.id), speakerMatch, explicitStop, inlineText,
+        resumeAutoListening, hardwareCtrl, stage, sessionRouter,
+      });
       const finishFiltered = (kind, traceDecision, reason, sp = {}) => {
         recordFiltered?.({ at: new Date().toISOString(), kind, speakerName: sp.name ?? (speakerMatch?.speakerName || ''), score: sp.score ?? (Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null), minScore: sp.minScore ?? null, reason, transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace(traceDecision, reason);

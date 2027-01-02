@@ -1,6 +1,6 @@
 import { normalizeSpeedPreset } from './speedPresets.mjs';
-import { isContinuousListen } from './playbackBargeIn.mjs';
-import { normalizeWakePrefix, STANDBY_BUBBLE, STANDBY_EXIT_RE } from './turnTrace.mjs';
+import { normalizeWakePrefix, STANDBY_EXIT_RE } from './turnTrace.mjs';
+import { executeListenModeVoiceCommand } from './listenModeVoice.mjs';
 import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
 import { stopVoiceContent } from './musicOutputControl.mjs';
 import { parseSmartHomeVoiceCommand, executeSmartHomeVoiceCommand } from './homeAssistant.mjs';
@@ -490,56 +490,10 @@ export async function executeLayer1VoiceCommand(cmd, {
       await speakToDevice(device, '请先在网页端绑定算力节点后再开启新阶段。', { emotion: 'neutral', signal });
       return true;
     }
-    case 'listen_mode': {
-      if (cmd.action === 'quiet_lock') {
-        await stopVoiceContent(musicOutput, audioFocus, 'pause', logger);
-        if (signal?.aborted) return true;
-        hardwareCtrl?.stopPulse?.(device);
-        if (typeof listenMode?.enterQuietLock === 'function') listenMode.enterQuietLock(device?.id, 'quiet_lock');
-        else listenMode?.enterPassive?.(device?.id, 'quiet_lock', { quietUntilWake: true });
-        ambientGate?.recordQuietLock?.(device?.id);
-        const quietBubble = '已静音旁听 · 叫小智唤醒';
-        if (isContinuousListen(device?.mode) && device?.conn?.readyState === 'open' && typeof resumeAutoListening === 'function') {
-          resumeAutoListening(device, { feedbackState: 'passive' });
-        } else if (typeof hardwareCtrl?.setFeedbackState === 'function') {
-          hardwareCtrl.setFeedbackState(device, 'passive');
-        } else {
-          toIdle();
-        }
-        hardwareCtrl?.showScreenBubble?.(device, quietBubble);
-        stage?.updateSubtitle?.({ author: 'StackChan (旁听)', text: quietBubble, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
-        return true;
-      }
-      if (cmd.action === 'standby' || cmd.action === 'passive') {
-        const standby = cmd.action === 'standby';
-        if (standby) {
-          if (typeof listenMode?.enterStandby === 'function') listenMode.enterStandby(device?.id, 'voice_standby');
-          else listenMode?.enterPassive?.(device?.id, 'voice_standby', { quietUntilWake: true });
-        } else {
-          listenMode?.enterPassive?.(device?.id, 'voice_command');
-        }
-        await speakToDevice(device, standby ? '好的，我先进入待机，有事叫你好小智就行。' : '好，我先旁听不插嘴，叫我再聊。', {
-          emotion: 'happy', signal, postState: 'passive',
-        });
-        if (signal?.aborted) return true;
-        if (isContinuousListen(device?.mode) && device?.conn?.readyState === 'open' && typeof resumeAutoListening === 'function') {
-          resumeAutoListening(device, { feedbackState: 'passive' });
-        } else {
-          hardwareCtrl?.setFeedbackState?.(device, 'passive');
-        }
-        if (standby) {
-          hardwareCtrl?.showScreenBubble?.(device, STANDBY_BUBBLE);
-          stage?.updateSubtitle?.({ author: 'StackChan (待机)', text: STANDBY_BUBBLE, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
-        }
-        return true;
-      }
-      if (cmd.action === 'active') {
-        listenMode?.enterActive?.(device?.id, 'voice_command');
-        await speakToDevice(device, '好嘞，我回来了，你说吧。', { emotion: 'happy', signal });
-        return true;
-      }
-      return false;
-    }
+    case 'listen_mode': return executeListenModeVoiceCommand(cmd, {
+      device, listenMode, ambientGate, musicOutput, audioFocus, hardwareCtrl,
+      speakToDevice, resumeAutoListening, signal, stage, sessionRouter, setIdle: toIdle, logger,
+    });
     case 'gaze': {
       if (!speakerGaze) {
         await speakToDevice(device, '当前暂不支持头部朝向调节。', { emotion: 'neutral', signal });
