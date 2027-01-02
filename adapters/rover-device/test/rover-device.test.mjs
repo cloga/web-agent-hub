@@ -474,3 +474,35 @@ test('storage fallback polls after one second and enforces the 250ms floor', asy
     await adapter.stop();
   }
 });
+
+test('mountedCameraId is validated and reported in rover heartbeats (#1656)', async () => {
+  const beats = [];
+  const roverClient = {
+    baseUrl: 'http://localhost',
+    fetchTelemetry: async () => ({ voltage: 11.5, batteryPct: 60, tempC: 22 }),
+    stop: async () => {},
+  };
+  const adapter = createRoverDeviceAdapter({
+    hubUrl: 'https://hub.example',
+    hostToken: crypto.randomUUID(),
+    deviceId: 'rover-dell-7400',
+    mountedCameraId: 'camera-rover-eye',
+    roverClient,
+    fetchImpl: async (_url, init) => {
+      beats.push(JSON.parse(init.body));
+      return Response.json({ ok: true, commands: [] });
+    },
+  });
+  await adapter.heartbeatOnce();
+  assert.equal(beats[0].mountedCameraId, 'camera-rover-eye');
+  assert.equal(adapter.getState().mountedCameraId, 'camera-rover-eye');
+
+  for (const invalid of ['192.168.31.210', 'rtsp://192.168.31.210/stream1', 'bad id', 'a'.repeat(81)]) {
+    assert.throws(() => createRoverDeviceAdapter({
+      hubUrl: 'https://hub.example',
+      hostToken: crypto.randomUUID(),
+      mountedCameraId: invalid,
+      roverClient,
+    }), /ROVER_MOUNTED_CAMERA_ID/);
+  }
+});

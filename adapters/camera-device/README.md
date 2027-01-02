@@ -39,7 +39,7 @@ Zero-dependency, privacy-first camera adapter for Web Agent Hub. Connects USB UV
 - **Linux (V4L2)**: Default `CAMERA_SOURCE=/dev/video0` (only `/dev/video<N>` paths are accepted).
 - **Windows (DirectShow)**: List camera names with `ffmpeg -list_devices true -f dshow -i dummy`, then set e.g. `CAMERA_SOURCE="Integrated Camera"` or `CAMERA_SOURCE="SJCAM"`.
 - **macOS (AVFoundation)**: List device indices with `ffmpeg -f avfoundation -list_devices true -i ""`, then set e.g. `CAMERA_SOURCE=0`.
-- **RTSP IP Camera**: Set `CAMERA_SOURCE="rtsp://camera.local:554/stream1"` (only `rtsp://` and `rtsps://` schemes are allowed).
+- **RTSP IP Camera**: Set `CAMERA_SOURCE="rtsp://camera.local:554/stream1"` (only `rtsp://` and `rtsps://` schemes are allowed; standard multi-parameter query strings such as `?username=...&password=...` are supported, and credentials/queries are redacted from error messages).
 
 ## Quick Install on Ubuntu (`systemd --user`)
 

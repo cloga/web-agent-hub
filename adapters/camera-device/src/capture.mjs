@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SHELL_META_RE = /[;&|`$><\\!\n\r]/;
+const RTSP_UNSAFE_RE = /[;|`$><\\!\s\x00-\x1f\x7f]/;
 const RESOLUTION_RE = /^\d{2,5}x\d{2,5}$/;
 const LINUX_VIDEO_RE = /^\/dev\/video\d{1,3}$/;
 const MAC_INDEX_RE = /^\d{1,3}(?::(?:\d{1,3}|none))?$/;
@@ -62,12 +63,38 @@ function validateInputFormat(raw) {
   return value;
 }
 
-function parseRtspSource(source) {
+export function redactRtspUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'rtsp:' && parsed.protocol !== 'rtsps:') return '[redacted-url]';
+    const port = parsed.port ? `:${parsed.port}` : '';
+    const query = parsed.search ? '?[redacted]' : '';
+    return `${parsed.protocol}//${parsed.hostname}${port}${parsed.pathname}${query}`;
+  } catch {
+    return '[redacted-rtsp-url]';
+  }
+}
+
+export function redactRtspText(text) {
+  return String(text ?? '').replace(/\brtsps?:\/\/[^\s'"<>()]+/gi, (match) => redactRtspUrl(match));
+}
+
+function parseRtspSource(rawSource) {
+  const value = String(rawSource ?? '').trim();
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new Error('Invalid source: control characters are not allowed.');
+  }
+  if (value.startsWith('-')) {
+    throw new Error('Invalid source: must not start with "-".');
+  }
+  if (RTSP_UNSAFE_RE.test(value)) {
+    throw new Error('Invalid source: unsafe characters are not allowed in RTSP URL.');
+  }
   let parsed;
   try {
-    parsed = new URL(source);
+    parsed = new URL(value);
   } catch {
-    throw new Error(`Invalid RTSP URL: "${source}".`);
+    throw new Error('Invalid RTSP URL.');
   }
   if (parsed.protocol !== 'rtsp:' && parsed.protocol !== 'rtsps:') {
     throw new Error(`Unsupported URL protocol "${parsed.protocol}": only rtsp:// and rtsps:// are allowed.`);
@@ -75,7 +102,10 @@ function parseRtspSource(source) {
   if (!parsed.hostname) {
     throw new Error('Invalid RTSP URL: hostname is required.');
   }
-  return source;
+  if (parsed.hash) {
+    throw new Error('Invalid RTSP URL: fragments are not allowed.');
+  }
+  return value;
 }
 
 export function buildFfmpegCaptureArgs({
@@ -87,15 +117,19 @@ export function buildFfmpegCaptureArgs({
   inputFormat = '',
   streamFps,
 } = {}) {
-  const cleanSource = validateCommonString(source, 'source');
-  if (cleanSource.startsWith('-')) {
+  const rawSource = String(source ?? '').trim();
+  if (CONTROL_CHAR_RE.test(rawSource)) {
+    throw new Error('Invalid source: control characters are not allowed.');
+  }
+  if (rawSource.startsWith('-')) {
     throw new Error('Invalid source: must not start with "-".');
   }
+  const isNetworkSource = rawSource.includes('://');
+  const cleanSource = isNetworkSource ? parseRtspSource(rawSource) : validateCommonString(rawSource, 'source');
   const cleanResolution = validateResolution(resolution);
   const cleanTransport = validateRtspTransport(rtspTransport);
   const cleanInputFormat = validateInputFormat(inputFormat);
 
-  const isNetworkSource = cleanSource.includes('://');
   const skipFrames = warmupFrames === undefined
     ? (platform === 'linux' && !isNetworkSource ? 8 : 0)
     : validateWarmupFrames(warmupFrames);
@@ -111,11 +145,10 @@ export function buildFfmpegCaptureArgs({
   ];
 
   if (isNetworkSource) {
-    const rtspUrl = parseRtspSource(cleanSource);
     return [
       '-hide_banner', '-loglevel', 'error',
       '-rtsp_transport', cleanTransport,
-      '-i', rtspUrl,
+      '-i', cleanSource,
       ...outputArgs,
     ];
   }
@@ -168,13 +201,17 @@ export function buildFfmpegCaptureArgs({
 }
 
 function runExecFile(execFileImpl, bin, args, options) {
+  const formatErr = (err, stderr) => {
+    const detail = stderr ? redactRtspText(Buffer.from(stderr).toString('utf8').trim()) : '';
+    const msg = redactRtspText(err?.message || err);
+    return new Error(detail ? `ffmpeg failed: ${detail}` : `ffmpeg failed: ${msg}`);
+  };
   if (typeof execFileImpl === 'function') {
     if (execFileImpl.length >= 4) {
       return new Promise((resolve, reject) => {
         execFileImpl(bin, args, options, (err, stdout, stderr) => {
           if (err) {
-            const detail = stderr ? Buffer.from(stderr).toString('utf8').trim() : '';
-            reject(new Error(detail ? `ffmpeg failed: ${detail}` : `ffmpeg failed: ${err.message || err}`));
+            reject(formatErr(err, stderr));
             return;
           }
           resolve(stdout);
@@ -189,8 +226,7 @@ function runExecFile(execFileImpl, bin, args, options) {
   return new Promise((resolve, reject) => {
     execFile(bin, args, options, (err, stdout, stderr) => {
       if (err) {
-        const detail = stderr ? Buffer.from(stderr).toString('utf8').trim() : '';
-        reject(new Error(detail ? `ffmpeg failed: ${detail}` : `ffmpeg failed: ${err.message || err}`));
+        reject(formatErr(err, stderr));
         return;
       }
       resolve(stdout);
@@ -210,8 +246,8 @@ export async function captureSingleFrame({
   execFileImpl = null,
   signal,
 } = {}) {
-  const cleanSource = validateCommonString(source, 'source');
-  const tryMjpegFallback = inputFormat === undefined && platform === 'linux' && !cleanSource.includes('://');
+  const isNetworkSource = String(source ?? '').trim().includes('://');
+  const tryMjpegFallback = inputFormat === undefined && platform === 'linux' && !isNetworkSource;
   const primaryFormat = tryMjpegFallback ? 'mjpeg' : (inputFormat || '');
   const args = buildFfmpegCaptureArgs({
     source, platform, resolution, rtspTransport, warmupFrames, inputFormat: primaryFormat,
