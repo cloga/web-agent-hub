@@ -11,7 +11,7 @@ import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio, DEFAULT
 import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalTts, createBidirectionalTtsDownlinkSession } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
 import { createPlaybackPauseTracker, mergePlaybackPauseMetrics, PREFETCH_AHEAD, startSentencePreparation } from './playbackPause.mjs';
-import { recordPlaybackSentence } from './playbackBargeIn.mjs';
+import { recordPlaybackSentence, setReplyPlayback } from './playbackBargeIn.mjs';
 import { buildAgentTimingMetrics, waitForVoiceTurnReply } from './streamingTurnWait.mjs';
 import { cancelPhotoPose, hasActivePhotoPose } from './photoPose.mjs';
 import { analyzeStumpedReply, holdStumpedReply, speakStumpedReply, stumpedEmotion, stripStumpedMarkers, STUMPED_LINE } from './stumpedReaction.mjs';
@@ -213,8 +213,7 @@ export function createStreamingSpeaker({
     startedTts = true;
     if (ttsStartAt === null) ttsStartAt = Date.now();
     // Send tts:start FIRST so firmware schedules SetDeviceState(Speaking) + ResetDecoder() before LVGL lock work.
-    device.activePlaybackText = '';
-    device.onReplyPlayback?.(true);
+    setReplyPlayback(device, true);
     device.conn.sendJson(buildTtsState('start'));
     const spokenEmotion = holdStumped ? stumpedEmotion(device) : (emotion && emotion !== 'neutral' ? emotion : 'happy');
     device.conn.sendJson(buildEmotionMessage(spokenEmotion));
@@ -225,10 +224,8 @@ export function createStreamingSpeaker({
     if (device && device.activeStreamSpeaker === speakerApi) device.activeStreamSpeaker = null;
     if (!startedTts || stoppedTts) return;
     stoppedTts = true;
-    if (isStaleEpoch()) return;
-    device.activePlaybackText = '';
-    if (device?.conn?.readyState === 'open') {
-      device.onReplyPlayback?.(false);
+    if (!isStaleEpoch() && device?.conn?.readyState === 'open') {
+      setReplyPlayback(device, false);
       if (holdStumped && !effectiveSignal.aborted) holdStumpedReply(device, signal, hardwareCtrl, audioEpoch);
       device.conn.sendJson(buildTtsState('stop'));
     }

@@ -5,6 +5,11 @@ import { createAutoListenVad, DEFAULT_SPEECH_RMS_THRESHOLD } from './vad.mjs';
 
 export const isContinuousListen = (mode) => mode === 'auto' || mode === 'realtime';
 
+export function setReplyPlayback(device, started) {
+  device.activePlaybackText = '';
+  device.onReplyPlayback?.(started);
+}
+
 // The previous two chunks may still be draining when the next sentence starts.
 export function recordPlaybackSentence(device, text) {
   const sentence = text.trim().replace(/\s+/gu, ' ');
