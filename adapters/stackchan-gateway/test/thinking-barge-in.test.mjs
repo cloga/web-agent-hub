@@ -109,6 +109,34 @@ function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true
   };
 }
 
+for (const [scenario, tool, threshold, deadline] of [
+  ['one running tool', { phase: 'start', totalCount: 1, activeCount: 1 }, undefined, 25_000],
+  ['two finished tools', { phase: 'finish', totalCount: 2, activeCount: 0 }, undefined, 25_000],
+  ['no deltas', null, undefined, 45_000],
+  ['no deltas with a later threshold', null, 35_000, 55_000],
+]) {
+  test(`background handoff at ${deadline}ms: ${scenario}`, async (t) => {
+    const f = fixture(t, { voiceBgHandoffMs: threshold });
+    f.hubClient.listMessages = async () => [{ role: 'assistant', turnId: 't1', status: 'completed', content: 'RESULT' }];
+    const turn = f.say('QUERY');
+    await new Promise(setImmediate);
+    if (tool) f.tool({ name: 'search', ...tool });
+    t.mock.timers.tick(deadline - 1);
+    await new Promise(setImmediate);
+    assert.deepEqual(f.spoken, []);
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
+    assert.deepEqual(f.spoken, [BACKGROUND_HANDOFF_PHRASE]);
+    await turn;
+    assert.equal(f.telemetry.lastTurn.handoffReason, tool ? 'heavy_tools' : 'timeout');
+    assert.deepEqual(f.stops, []);
+    await f.watcher.tick();
+    await f.watcher.tick();
+    assert.equal(f.spoken.length, 2);
+    assert.match(f.spoken[1], /RESULT/);
+  });
+}
+
 test('heavy tools release foreground without stopping the Hub turn; quiet completion waits for idle', async (t) => {
   const f = fixture(t, { voiceBgHandoffMs: 25 });
   const messages = [];
@@ -171,7 +199,7 @@ test('explicit synchronous wait keeps heavy tools in the foreground until user c
   const pending = f.say('QUERY waitForReply=true');
   await new Promise(setImmediate);
   f.tool({ phase: 'start', totalCount: 3, activeCount: 1 });
-  t.mock.timers.tick(100);
+  t.mock.timers.tick(45_001);
   await new Promise(setImmediate);
   assert.ok(f.device.activeTurnAbort);
   f.device.activeTurnAbort.abort();
@@ -186,7 +214,7 @@ for (const [scenario, elapsed, count] of [
 ]) {
   test(`pre-TTS interruption: ${scenario}`, async (t) => {
     const f = fixture(t, { count, delayedDispatch: scenario === 'pending dispatch' });
-    const oldTurn = f.say('请查一下旧问题');
+    const oldTurn = f.say(scenario === 'slow handoff' ? '请查一下旧问题，同步等待' : '请查一下旧问题');
     await new Promise(setImmediate);
     if (scenario === 'tool' || scenario === 'slow handoff') {
       f.tool({ phase: 'start', name: 'handoff_to_chief', totalCount: 1 });

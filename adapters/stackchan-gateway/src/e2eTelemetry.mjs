@@ -496,7 +496,7 @@ export function recordGatewayE2eTurn(store, {
   const recInput = {
     ts: new Date(now).toISOString(),
     ok: Boolean((completed || turnMetrics?.backgrounded) && !error),
-    ...(turnMetrics?.backgrounded ? { backgrounded: true, handoffReason: reply?.status === 'background_handoff' ? 'heavy_tools' : 'timeout' } : {}),
+    ...(turnMetrics?.backgrounded ? { backgrounded: true, handoffReason: turnMetrics.handoffReason ?? 'timeout' } : {}),
     ...(error ? { error: 'turn_failed' } : {}),
     vadMethod: lastDiagnostics?.lastVadMethod || '',
     ...normalizeDenoiseMetrics(asrTurnSummary?.denoiseMs != null ? asrTurnSummary : { denoiseMs: lastDiagnostics?.lastDenoiseMs }),

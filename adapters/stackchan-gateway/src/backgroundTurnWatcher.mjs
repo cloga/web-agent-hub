@@ -38,7 +38,11 @@ export async function handleUnansweredTurn({
       stage?.updateSubtitle?.({ author: 'StackChan', text: BACKGROUND_HANDOFF_PHRASE, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
       await speakToDevice(device, BACKGROUND_HANDOFF_PHRASE, { emotion: 'neutral', signal });
     } else {
-      await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
+      const interrupted = reply.status === 'failed' && /\bdisposed\b|\brestarted\b|\breload/i.test(reply.content || '');
+      const phrase = interrupted
+        ? '刚才后台刚好切了一下版本，这条没来得及答完，你再说一遍就行。'
+        : '抱歉，助手暂时没有返回结果。';
+      await speakToDevice(device, phrase, { emotion: 'sad', signal });
     }
   }
   return handedOff;

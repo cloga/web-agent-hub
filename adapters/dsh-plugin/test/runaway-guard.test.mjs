@@ -6,6 +6,29 @@ import fs from 'node:fs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/runawayGuard.mjs';
 
+test('DSH file tools credit successful mutations, not failures or similar read tools', () => {
+  for (const toolName of ['fs_write', 'fs_edit', 'write_to_file', 'patch_file', 'remove_file', 'save_file']) {
+    assert.equal(fingerprintRunawayOutcome(true, 'ok', undefined, { toolName }).progressKind, 'file_change', toolName);
+    assert.equal(fingerprintRunawayOutcome(false, null, 'failed', { toolName }).progressKind, undefined, toolName);
+  }
+  for (const toolName of ['fs_read', 'fs_edit_preview', 'read_patch_file']) {
+    assert.equal(fingerprintRunawayOutcome(true, 'ok', undefined, { toolName }).progressKind, undefined, toolName);
+  }
+});
+
+test('DSH commands credit passing tests only with successful verification evidence', () => {
+  for (const toolName of ['shell_exec', 'run_shell', 'run_bash', 'command_exec', 'run_code']) {
+    const check = (success, text) => fingerprintRunawayOutcome(success, [{ type: 'text', text }], undefined, { toolName });
+    const pass = check(true, '12 passed, 0 failed');
+    assert.equal(pass.progressKind, 'test_pass', toolName);
+    assert.equal(pass.failureCount, 0, toolName);
+    assert.equal(check(true, 'ok').progressKind, undefined, toolName);
+    assert.equal(check(true, '12 passed, 1 failed').progressKind, undefined, toolName);
+    assert.equal(check(false, '12 passed').progressKind, undefined, toolName);
+  }
+  assert.equal(fingerprintRunawayOutcome(true, '12 passed', undefined, { toolName: 'shell_exec_log' }).progressKind, undefined);
+});
+
 test('DSH bridge: enforces shared root tool-call warning and circuit breaker even when runner resolves after abort', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-runaway-dsh-'));
   try {

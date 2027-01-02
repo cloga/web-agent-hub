@@ -167,10 +167,11 @@ test('real wire tool steps infer missing active counts without overriding explic
       hubClient, sessionId, turnId, voiceBgHandoffMs: 10, speaker: { notifyTool() {} },
     });
     await new Promise(setImmediate);
+    const totalCount = scenario === 'parallel' ? 2 : 1;
     const emit = (step, extra = {}) => ws.emit('message', JSON.stringify({
-      type: 'message', data: { type: 'turn.tool', sessionId, turnId, payload: { totalCount: 2, step, ...extra } },
+      type: 'message', data: { type: 'turn.tool', sessionId, turnId, payload: { totalCount, step, ...extra } },
     }));
-    const step = { status: 'running', label: 'search', ordinal: 2, revision: 2 };
+    const step = { status: 'running', label: 'search', ordinal: totalCount, revision: 2 };
     if (scenario === 'legacy') emit({ phase: 'start', name: 'search' });
     else emit(step, scenario === 'zero' ? { activeCount: 0 } : scenario === 'malformed' ? { activeCount: null } : {});
     if (scenario === 'finished') {
@@ -241,9 +242,10 @@ test('deadline rechecks late tool activity, ignores replays, and cancels only fo
     },
   });
   await new Promise(setImmediate);
-  t.mock.timers.tick(10);
   for (let i = 0; i < 3; i++) events.onTool({ name: 'search', phase: 'start', ordinal: 1, revision: 1 });
   events.onTool({ name: 'search', phase: 'finish', ordinal: 1, revision: 2, activeCount: 0 });
+  t.mock.timers.tick(10);
+  events.onTool({ name: 'search', phase: 'start', ordinal: 1, revision: 1 });
   await new Promise(setImmediate);
   assert.equal(pollSignal.aborted, false);
   events.onTool({ name: 'search', phase: 'start', ordinal: 2, activeCount: 1 });
@@ -280,9 +282,9 @@ test('discarded pre-tool drafts do not block handoff even while synthesis is unr
   assert.equal((await pending).backgrounded, true);
 });
 
-test('slow, disabled, cancelled and already streaming turns never hand off early', async (t) => {
+test('light turns stay until the silent deadline; disabled, cancelled and started turns never hand off', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100_000 });
-  for (const scenario of ['no tools', 'two finished', 'disabled', 'cancelled', 'terminal', 'started', 'audio']) {
+  for (const scenario of ['no tools', 'one finished', 'disabled', 'cancelled', 'terminal', 'started', 'audio']) {
     const controller = new AbortController();
     const final = Promise.withResolvers();
     const sent = Promise.withResolvers();
@@ -303,11 +305,11 @@ test('slow, disabled, cancelled and already streaming turns never hand off early
     if (scenario === 'started' || scenario === 'audio') events.onDelta({ delta: 'SYNTHETIC_RESPONSE。' });
     if (scenario === 'started') await new Promise(setImmediate);
     if (scenario === 'audio') await sent.promise;
-    if (scenario === 'two finished') events.onTool({ phase: 'finish', totalCount: 2, activeCount: 0 });
+    if (scenario === 'one finished') events.onTool({ phase: 'finish', totalCount: 1, activeCount: 0 });
     else if (scenario !== 'no tools') events.onTool({ phase: 'start', totalCount: 3, activeCount: 1 });
     if (scenario === 'cancelled') controller.abort();
     if (scenario === 'terminal') events.onTerminalHint({ type: 'turn.done' });
-    t.mock.timers.tick(11);
+    t.mock.timers.tick(['no tools', 'one finished'].includes(scenario) ? 44_999 : 45_001);
     await new Promise(setImmediate);
     final.resolve({ status: 'completed', content: '[SILENT]' });
     const out = await pending;
@@ -408,6 +410,32 @@ test('createBackgroundTurnWatcher defers announcement while device is busy and s
     assert.equal(stageUpdates.length, 1);
   } finally {
     watcher.stop();
+  }
+});
+
+test('only explicit runtime interruptions prompt a retry, including aborted Hub messages', async () => {
+  const retry = '刚才后台刚好切了一下版本，这条没来得及答完，你再说一遍就行。';
+  const generic = '抱歉，助手暂时没有返回结果。';
+  for (const [status, content, expected] of [
+    ['aborted', 'Runtime disposed', retry], ['failed', 'Worker RESTARTED', retry],
+    ['error', 'Host reloading', retry], ['failed', 'Request aborted', generic],
+    ['failed', 'Failed to preload', generic],
+  ]) {
+    const spoken = [];
+    const hubClient = createHubClient({
+      hubUrl: 'https://hub.example.test',
+      fetchImpl: async () => ({ ok: true, text: async () => JSON.stringify({
+        messages: [{ role: 'system', turnId: 't1', status, content }],
+      }) }),
+    });
+    const out = await runStreamingTurnReply({
+      hubClient: { waitForTurnReply: hubClient.waitForTurnReply }, sessionId: 's1', turnId: 't1',
+      device: { id: 'device', conn: { readyState: 'open', sendJson() {} } },
+      onBackgroundTimeout: () => assert.fail('failed turns must not be tracked'),
+      speakToDevice: async (_, text) => spoken.push(text),
+    });
+    assert.equal(out.reply.status, 'failed');
+    assert.deepEqual(spoken, [expected], content);
   }
 });
 

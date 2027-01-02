@@ -6,13 +6,14 @@ function finiteNonNeg(value) {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 
-export function buildAgentTimingMetrics(msg, { firstRawDeltaAt, agentDispatchAt, replyReadyAt, observedToolCount, observedTools }) {
+export function buildAgentTimingMetrics(msg, { firstRawDeltaAt, agentDispatchAt, replyReadyAt, observedToolCount, observedTools, handoffReason }) {
   const rm = msg?.reasoningMeta;
   return {
     agentTtftMs: firstRawDeltaAt !== null
       ? Math.max(0, firstRawDeltaAt - agentDispatchAt)
       : (finiteNonNeg(rm?.ttftMs) ?? finiteNonNeg(msg?.turnTelemetry?.ttftMs)),
     agentTotalMs: Math.max(0, replyReadyAt - agentDispatchAt),
+    ...(handoffReason ? { handoffReason } : {}),
     ...voiceToolMetrics(msg, { toolCalls: observedToolCount || null, toolBreakdown: observedTools }),
     model: String(
       msg?.effectiveModel
@@ -31,21 +32,25 @@ export async function waitForVoiceTurnReply({
 }) {
   let firstRawDeltaAt = null, observedToolCount = 0, deltaSub = null, failed = false;
   const steps = new Map();
-  // The activity lease can keep extending. This separate deadline owns only the local HTTP wait.
+  // The activity lease can keep extending. These deadlines own only the local HTTP wait.
   const result = voiceBgHandoffMs > 0 ? Promise.withResolvers() : null;
   const poll = result ? new AbortController() : null;
   const pollSignal = poll && signal ? AbortSignal.any([signal, poll.signal]) : poll?.signal ?? signal;
   let toolRunning = false, terminal = false;
+  let handoffReason;
   const deadline = agentDispatchAt + voiceBgHandoffMs;
-  function checkHandoff() {
+  const noDeltaHandoffMs = Math.max(voiceBgHandoffMs + 20_000, 45_000);
+  function checkHandoff(silentDeadline = false) {
     if (!result || terminal || pollSignal.aborted || Date.now() < deadline) return;
-    const heavy = observedToolCount >= 3 || (observedToolCount >= 2 && toolRunning);
-    if (!heavy) return;
+    const heavy = observedToolCount >= 2 || (observedToolCount >= 1 && toolRunning);
+    if (!heavy && !silentDeadline) return;
     if (speaker.hasSentReplyAudio?.() || speaker.hasStartedReply?.()) return;
+    handoffReason = heavy ? 'heavy_tools' : 'timeout';
     result.resolve({ status: 'background_handoff', content: '', message: null });
     poll.abort();
   }
   const timer = result ? setTimeout(checkHandoff, Math.max(0, deadline - Date.now())) : null;
+  const noDeltaTimer = result ? setTimeout(() => checkHandoff(true), Math.max(0, agentDispatchAt + noDeltaHandoffMs - Date.now())) : null;
   try {
     const activityLease = typeof hubClient.createTurnLease === 'function' ? hubClient.createTurnLease() : null;
     if (typeof hubClient.subscribeTurnDeltas === 'function') {
@@ -94,13 +99,14 @@ export async function waitForVoiceTurnReply({
     // immediately, even if abort rejects a request after the foreground has left.
     if (result && !poll.signal.aborted) wait().then(result.resolve, result.reject);
     const reply = await (result ? result.promise : wait());
-    return { reply, firstRawDeltaAt, observedToolCount, observedTools: [...steps.values()] };
+    return { reply, firstRawDeltaAt, observedToolCount, observedTools: [...steps.values()], handoffReason };
   } catch (err) {
     failed = true;
     throw err;
   } finally {
     terminal = true;
     clearTimeout(timer);
+    clearTimeout(noDeltaTimer);
     try {
       await deltaSub?.close?.();
     } catch (err) {
