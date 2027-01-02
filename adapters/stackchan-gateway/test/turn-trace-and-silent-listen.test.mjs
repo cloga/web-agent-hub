@@ -518,6 +518,7 @@ test('createGatewayAsrTurnHandler resumes auto listening and resets manual idle 
 test('createGatewayAsrTurnHandler prepares voiceprint audio during streaming ASR and caps long utterances to 45s', async () => {
   const events = [];
   let denoisedBytes = 0;
+  let highpassBytes = 0;
   let identifiedBytes = 0;
   let decodedOpusPackets = 0;
   let truncated;
@@ -544,6 +545,11 @@ test('createGatewayAsrTurnHandler prepares voiceprint audio during streaming ASR
       },
     },
     audioFrontend: {
+      preprocessChunkPcm16: (pcm) => {
+        events.push('highpass');
+        highpassBytes = pcm.length;
+        return pcm;
+      },
       processUtterancePcm16: (pcm) => {
         events.push('denoise');
         denoisedBytes = pcm.length;
@@ -600,10 +606,11 @@ test('createGatewayAsrTurnHandler prepares voiceprint audio during streaming ASR
 
   await handler(device, { vadReason: 'silence' });
   assert.equal(decodedOpusPackets, 750);
-  assert.equal(denoisedBytes, 750 * 1920);
+  assert.equal(denoisedBytes, 0, 'long >12s streaming turn must use high-pass rather than slow offline neural denoise');
+  assert.equal(highpassBytes, 750 * 1920);
   assert.equal(identifiedBytes, 750 * 1920 + 44);
   assert.equal(truncated, true);
-  assert.ok(events.indexOf('asr_finish_start') < events.indexOf('decode_end'), 'asrSession.finish must start before local decode/denoise completes');
+  assert.ok(events.indexOf('asr_finish_start') < events.indexOf('decode_end'), 'asrSession.finish must start before local decode/highpass completes');
 });
 
 test('silent & passive visual cues show distinct LED states, zero-audio screen bubble, and stage subtitle', async () => {

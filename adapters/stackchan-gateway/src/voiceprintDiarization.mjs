@@ -14,6 +14,7 @@ const WINDOW_MS = 1600;
 const WINDOW_STEP_MS = 900;
 const MIN_SEGMENT_SIMILARITY = 0.25;
 const MIN_ENROLLMENT_SIMILARITY = 0.35;
+const MAX_MULTI_SEGMENT_SCORE_LIFT = 0.10;
 
 function readPcm(audio, rate) {
   const raw = Buffer.isBuffer(audio) ? audio : audio instanceof Uint8Array ? Buffer.from(audio) : Buffer.alloc(0);
@@ -236,9 +237,13 @@ function speakerDetails(segments) {
   }));
 }
 
-function hasDissimilarPair(samples) {
-  return samples.some(({ embedding: a }, i) => a && samples.slice(i + 1)
-    .some(({ embedding: b }) => b && a.length === b.length && dotCosine(a, b) < MIN_SEGMENT_SIMILARITY));
+function hasDissimilarPair(samples, { skipSameMatched = false } = {}) {
+  return samples.some((first, i) => first.embedding && samples.slice(i + 1).some((second) => {
+    if (!second.embedding || first.embedding.length !== second.embedding.length) return false;
+    if (skipSameMatched && first.matched && second.matched
+      && first.bestProfile?.id && first.bestProfile.id === second.bestProfile?.id) return false;
+    return dotCosine(first.embedding, second.embedding) < MIN_SEGMENT_SIMILARITY;
+  }));
 }
 
 function isTransitionWindow(scored, index) {
@@ -256,7 +261,7 @@ export function resolveVoiceprintTurn({ samples, localChecks = [], complete }, p
   const ambiguous = scored.find((sample, i) => sample.reason === 'ambiguous_speaker' && !isTransitionWindow(scored, i))
     || checks.find((sample) => sample.reason === 'ambiguous_speaker');
   const distinct = new Set(hits.map((sample) => sample.bestProfile.id)).size;
-  const mixed = distinct < 2 && (hasDissimilarPair(all)
+  const mixed = distinct < 2 && (hasDissimilarPair(all, { skipSameMatched: true })
     || checks.some((sample) => sample.matched && sample.bestProfile.id !== hits[0]?.bestProfile.id));
   const partial = hits.length > 0 && (!complete || checks.some((sample) => !sample.matched));
   const multiSpeaker = distinct > 1 && !ambiguous;
@@ -269,8 +274,11 @@ export function resolveVoiceprintTurn({ samples, localChecks = [], complete }, p
   const matched = singleMatch || multiSpeaker || sticky;
   const speakers = speakerDetails(scored);
   const cleanMatch = singleMatch && hits.length === scored.length ? representative : null;
-  // The display score is the strongest rounded hit. Attest the conservative bounds instead.
-  const score = Math.min(1, ...all.map((s) => s.score));
+  // Use duration-weighted utterance score bounded above the weakest slice (including localChecks) to avoid p^N collapse and weak-segment injection.
+  const totalWeight = scored.reduce((sum, s) => sum + Math.max(1, s.durationMs), 0);
+  const weightedScore = scored.reduce((sum, s) => sum + s.score * Math.max(1, s.durationMs), 0) / Math.max(1, totalWeight);
+  const minSegmentScore = Math.min(1, ...all.map((s) => s.score));
+  const score = cleanMatch ? Math.min(1, weightedScore, minSegmentScore + MAX_MULTI_SEGMENT_SCORE_LIFT) : minSegmentScore;
   const secondBestScore = profiles.length > 1 ? Math.max(...all.map((s) => s.secondBestScore)) : null;
   return {
     cleanMatch, sticky, representative,

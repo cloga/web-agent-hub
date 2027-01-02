@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  DEFAULT_ONNX_MIN_RMS,
   DEFAULT_ONNX_MIN_SCORE,
   pcm16ToFloat32,
   createOnnxVoiceprintExtractor,
 } from '../src/onnxVoiceprint.mjs';
-import { createSpeakerProfileStore } from '../src/speakerProfile.mjs';
+import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_RMS } from '../src/speakerProfile.mjs';
+import { createGatewayAudioRuntime } from '../src/gatewayAudioRuntime.mjs';
 import { runVoiceprintBenchmark } from '../scripts/verify-voiceprint.mjs';
 
 function makeTonePcm16(freqHz, durationSec = 0.5, sampleRate = 16000, amp = 9000) {
@@ -78,6 +80,8 @@ test('createOnnxVoiceprintExtractor runs mock sherpa-onnx-node SpeakerEmbeddingE
     assert.equal(onnx.available, true);
     assert.equal(onnx.backend, 'sherpa-onnx');
     assert.equal(onnx.minScore, DEFAULT_ONNX_MIN_SCORE);
+    assert.equal(onnx.minRms, DEFAULT_ONNX_MIN_RMS);
+    assert.equal(DEFAULT_ONNX_MIN_RMS, 80);
 
     const store = createSpeakerProfileStore({
       gatePolicy: 'enrolled_only',
@@ -122,4 +126,98 @@ test('runVoiceprintBenchmark achieves >=90% TAR and <=5% FAR on built-in multi-s
   assert.equal(report.passed, true);
   assert.ok(report.tar >= 90, `Expected TAR >= 90%, got ${report.tar}%`);
   assert.ok(report.far <= 5, `Expected FAR <= 5%, got ${report.far}%`);
+});
+
+test('gatewayAudioRuntime and speakerProfile reject empty or non-positive minRms overrides and preserve ONNX/spectral defaults and minMargin', async () => {
+  const noopLogger = { info() {}, warn() {}, error() {} };
+  const baseDeps = { devices: new Map(), stage: {}, sessionRouter: {}, speechProvider: {}, hubClient: {}, logger: noopLogger };
+  const tmpModel = path.join(os.tmpdir(), `mock-runtime-3dspeaker-${Date.now()}.onnx`);
+  fs.writeFileSync(tmpModel, 'mock-onnx');
+  const fakeSherpa = {
+    SpeakerEmbeddingExtractor: class {
+      constructor() { this.dim = 4; }
+      createStream() { return { samples: null, acceptWaveform({ samples }) { this.samples = samples; }, inputFinished() {} }; }
+      compute() { return new Float32Array([1, 0, 0, 0]); }
+    },
+  };
+  const baseEnv = { STACKCHAN_ONNX_DENOISE: 'false', STACKCHAN_SILERO_VAD: 'false' };
+  const sample = makeTonePcm16(220, 0.5, 16000, 4000);
+  try {
+    const onnxDefault = createGatewayAudioRuntime({
+      ...baseDeps,
+      options: { voiceprintModelPath: tmpModel, voiceprintLoader: () => fakeSherpa },
+      env: { ...baseEnv },
+    });
+    assert.equal(onnxDefault.speakerProfiles.getInfo().backend, 'sherpa-onnx');
+    assert.equal(onnxDefault.speakerProfiles.getInfo().minRms, DEFAULT_ONNX_MIN_RMS);
+
+    for (const bad of ['', '   ', '0', '-10', 'abc']) {
+      const rt = createGatewayAudioRuntime({
+        ...baseDeps,
+        options: { voiceprintModelPath: tmpModel, voiceprintLoader: () => fakeSherpa },
+        env: { ...baseEnv, STACKCHAN_VOICEPRINT_MIN_RMS: bad },
+      });
+      assert.equal(rt.speakerProfiles.getInfo().minRms, DEFAULT_ONNX_MIN_RMS, `ONNX fallback for ${JSON.stringify(bad)}`);
+    }
+
+    for (const bad of ['', '   ', '0', '-10', 'abc']) {
+      const rt = createGatewayAudioRuntime({
+        ...baseDeps,
+        env: { ...baseEnv, STACKCHAN_ONNX_VOICEPRINT: 'false', STACKCHAN_VOICEPRINT_MIN_RMS: bad },
+      });
+      assert.equal(rt.speakerProfiles.getInfo().minRms, DEFAULT_VOICEPRINT_MIN_RMS, `spectral fallback for ${JSON.stringify(bad)}`);
+    }
+
+    const custom = createGatewayAudioRuntime({
+      ...baseDeps,
+      options: { voiceprintModelPath: tmpModel, voiceprintLoader: () => fakeSherpa },
+      env: { ...baseEnv, STACKCHAN_VOICEPRINT_MIN_RMS: '95' },
+    });
+    assert.equal(custom.speakerProfiles.getInfo().minRms, 95);
+
+    for (const [raw, expected] of [
+      ['', 0.05], ['   ', 0.05], ['-0.1', 0.05], ['3', 0.05], ['abc', 0.05], ['0', 0], ['0.12', 0.12],
+    ]) {
+      const rt = createGatewayAudioRuntime({
+        ...baseDeps,
+        options: { voiceprintModelPath: tmpModel, voiceprintLoader: () => fakeSherpa },
+        env: { ...baseEnv, STACKCHAN_VOICEPRINT_MIN_MARGIN: raw },
+      });
+      assert.equal((await rt.speakerProfiles.enroll('Owner', sample)).ok, true);
+      const id = await rt.speakerProfiles.identify(sample);
+      assert.equal(id.evidence.minMargin, expected, `minMargin for ${JSON.stringify(raw)}`);
+    }
+
+    for (const bad of ['', '  ', 0, -5, NaN]) {
+      assert.equal(createSpeakerProfileStore({ minRms: bad }).getInfo().minRms, DEFAULT_VOICEPRINT_MIN_RMS);
+    }
+
+    // Lowered STACKCHAN_VOICEPRINT_MIN_RMS overrides must reach both ONNX and spectral extractors
+    const onnxLow = createGatewayAudioRuntime({
+      ...baseDeps,
+      options: { voiceprintModelPath: tmpModel, voiceprintLoader: () => fakeSherpa },
+      env: { ...baseEnv, STACKCHAN_VOICEPRINT_MIN_RMS: '50' },
+    });
+    assert.equal((await onnxLow.speakerProfiles.enroll('Owner', sample)).ok, true);
+    const quietOnnx = await onnxLow.speakerProfiles.identify(makeTonePcm16(220, 0.5, 16000, 90)); // RMS ~64
+    assert.equal(quietOnnx.matched, true);
+    assert.equal(quietOnnx.reason, 'matched');
+    const tooQuietOnnx = await onnxLow.speakerProfiles.identify(makeTonePcm16(220, 0.5, 16000, 50)); // RMS ~35
+    assert.equal(tooQuietOnnx.matched, false);
+    assert.equal(tooQuietOnnx.reason, 'low_rms');
+
+    const spectralLow = createGatewayAudioRuntime({
+      ...baseDeps,
+      env: { ...baseEnv, STACKCHAN_ONNX_VOICEPRINT: 'false', STACKCHAN_VOICEPRINT_MIN_RMS: '80' },
+    });
+    assert.equal((await spectralLow.speakerProfiles.enroll('Owner', sample)).ok, true);
+    const quietSpectral = await spectralLow.speakerProfiles.identify(makeTonePcm16(220, 0.5, 16000, 140)); // RMS ~99
+    assert.equal(quietSpectral.matched, true);
+    assert.equal(quietSpectral.reason, 'matched');
+    const tooQuietSpectral = await spectralLow.speakerProfiles.identify(makeTonePcm16(220, 0.5, 16000, 80)); // RMS ~57
+    assert.equal(tooQuietSpectral.matched, false);
+    assert.equal(tooQuietSpectral.reason, 'low_rms');
+  } finally {
+    fs.unlinkSync(tmpModel);
+  }
 });

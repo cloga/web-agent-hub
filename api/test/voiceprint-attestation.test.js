@@ -763,4 +763,36 @@ test('verification enforces strict flags, confidence floors, freshness and a bou
   assert.equal(Object.keys(session.turnVoiceprintAttestations).length, 30);
   assert.equal(session.turnVoiceprintAttestations.t_0, undefined);
   assert.equal(session.turnVoiceprintAttestations.t_30.sourceTurnId, 't_30');
+
+  // Heartbeat-verified sherpa-onnx backend uses 0.56 score / 0.10 margin floor; client payload cannot spoof backend
+  const onnxAuth = { ...auth, voiceprintBackend: 'sherpa-onnx' };
+  const checkOnnx = (patch) => sanitizeVoiceprintAttestation({ ...proof(now), ...patch }, onnxAuth, now);
+  assert.equal(checkOnnx({ score: 0.56, secondBestScore: 0.46, margin: 0.10 }).verifiedOwner, true);
+  assert.equal(checkOnnx({ score: 0.56, secondBestScore: null, margin: null }).verifiedOwner, true);
+  assert.equal(checkOnnx({ score: 0.559, secondBestScore: 0.10, margin: 0.459 }).rejectionReason, 'low_score');
+  assert.equal(checkOnnx({ score: 0.56, secondBestScore: 0.47, margin: 0.09 }).rejectionReason, 'low_margin');
+  assert.equal(check({ voiceprintBackend: 'sherpa-onnx', backend: 'sherpa-onnx', score: 0.60, secondBestScore: 0.10, margin: 0.50 }).rejectionReason, 'low_score');
+});
+
+test('heartbeat-confirmed sherpa-onnx backend authorizes 0.56..0.67 Owner turns end-to-end through Chief handoff while spectral stays 0.68', async (t) => {
+  const { gateway, send, turn } = await handoffFixture(t);
+  const beatWithBackend = (backend) => handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({
+    deviceId, kind: 'stackchan', needsConfigRestore: true, desiredConfig: config,
+    diagnostics: { voiceprints: { ...config, backend, profiles: [{ ...profile, embedding: [1] }] } },
+  }) });
+
+  assert.equal((await beatWithBackend('spectral')).status, 200);
+  const spectralTurn = await turn(gateway, { score: 0.62, secondBestScore: 0.08, margin: 0.54 });
+  assert.equal(spectralTurn.entry.verifiedOwner, false);
+  assert.equal(spectralTurn.entry.rejectionReason, 'low_score');
+  assert.equal((await send(spectralTurn.turnId)).fallbackReason, 'voiceprint_unverified');
+
+  assert.equal((await beatWithBackend('sherpa-onnx')).status, 200);
+  const onnxTurn = await turn(gateway, { score: 0.62, secondBestScore: 0.08, margin: 0.54 });
+  assert.equal(onnxTurn.entry.verifiedOwner, true);
+  assert.equal((await send(onnxTurn.turnId)).authMode, 'voiceprint_owner_auto');
+
+  const narrowMargin = await turn(gateway, { score: 0.62, secondBestScore: 0.53, margin: 0.09 });
+  assert.equal(narrowMargin.entry.verifiedOwner, false);
+  assert.equal(narrowMargin.entry.rejectionReason, 'low_margin');
 });

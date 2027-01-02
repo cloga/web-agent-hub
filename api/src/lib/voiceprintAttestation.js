@@ -9,6 +9,10 @@ const { confirmedOwnerSettings } = require('./deviceVoiceprintOwner');
 const MAX_AGE_MS = 60_000;
 const IN_TURN_MAX_AGE_MS = 300_000;
 const MAX_TURNS = 30;
+const ONNX_MIN_SCORE = 0.56;
+const ONNX_MIN_MARGIN = 0.10;
+const LEGACY_MIN_SCORE = 0.68;
+const LEGACY_MIN_MARGIN = 0.08;
 const reasons = new Set(['matched', 'sticky_followup', 'partial_coverage', 'ambiguous_speaker',
   'multi_speaker', 'mixed_speakers', 'below_threshold', 'low_rms']);
 const number = (n, min = 0, max = 1) => Number.isFinite(n) && n >= min && n <= max ? n : null;
@@ -27,10 +31,13 @@ function identityRejection(e, auth, ownerProfileId, now, maxAgeMs = MAX_AGE_MS) 
   if (e.boundMemberId !== 'owner' || !e.profileId || e.profileId !== ownerProfileId) return 'not_bound';
   if (e.matched !== true || e.multiSpeaker !== false || e.stickyUsed !== false || e.complete !== true
     || e.hasEarlierAudio !== false || e.reason !== 'matched' || !e.segmentCount) return 'unsafe_audio';
-  if (e.score === null || e.effectiveMinScore === null || e.score < Math.max(0.68, e.effectiveMinScore)) return 'low_score';
+  const isOnnx = auth.voiceprintBackend === 'sherpa-onnx';
+  const scoreFloor = isOnnx ? ONNX_MIN_SCORE : LEGACY_MIN_SCORE;
+  const marginFloor = isOnnx ? ONNX_MIN_MARGIN : LEGACY_MIN_MARGIN;
+  if (e.score === null || e.effectiveMinScore === null || e.score < Math.max(scoreFloor, e.effectiveMinScore)) return 'low_score';
   if (e.minMargin === null) return 'invalid_margin';
   if (e.secondBestScore !== null && e.secondBestScore >= 0) {
-    const floor = Math.max(0.08, e.minMargin);
+    const floor = Math.max(marginFloor, e.minMargin);
     if (e.margin === null || e.margin < floor || e.score - e.secondBestScore + Number.EPSILON < floor) return 'low_margin';
   }
   const age = now - Date.parse(e.verifiedAt);
@@ -90,7 +97,12 @@ function verifiedOwnerTurn(session, sourceTurnId, record, scope = 'readonly') {
   if (!grant || grant.memberId !== session.memberId || findMemberById(grant.memberId)?.role !== ROLES.OWNER
     || (grant.allowedHostId && grant.allowedHostId !== session.hostId)
     || (grant.allowedSessionId !== sourceSessionId && grant.createdSessionId !== sourceSessionId)) return null;
-  const auth = { deviceId: record.deviceId, deviceKind: record.kind, desiredConfig: confirmedOwnerSettings(record) };
+  const auth = {
+    deviceId: record.deviceId,
+    deviceKind: record.kind,
+    desiredConfig: confirmedOwnerSettings(record),
+    voiceprintBackend: record.diagnostics?.voiceprints?.backend || '',
+  };
   return rejection(e, auth, Date.now(), scope) ? null : e;
 }
 

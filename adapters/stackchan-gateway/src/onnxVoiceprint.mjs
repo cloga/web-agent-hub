@@ -11,6 +11,7 @@ export const DEFAULT_ONNX_MODEL_PATH = path.join(
   '3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx',
 );
 export const DEFAULT_ONNX_MIN_SCORE = 0.48;
+export const DEFAULT_ONNX_MIN_RMS = 80;
 const MIN_ONNX_SAMPLES = 3200; // 200ms @ 16kHz
 
 function stripWavHeader(buf) {
@@ -95,6 +96,7 @@ export function createOnnxVoiceprintExtractor({
     modelPath: resolvedModelPath,
     dim: 32,
     minScore: null,
+    minRms: null,
     reason,
     extract: null,
   });
@@ -124,10 +126,11 @@ export function createOnnxVoiceprintExtractor({
 
   const dim = Number(extractor.dim) || 192;
 
-  function extract(pcm16Buffer, { sampleRate = 16000 } = {}) {
+  function extract(pcm16Buffer, { sampleRate = 16000, minRms = DEFAULT_ONNX_MIN_RMS } = {}) {
     const t0 = Date.now();
     const { samples, rms, sampleCount } = pcm16ToFloat32(pcm16Buffer);
-    if (sampleCount < MIN_ONNX_SAMPLES || rms < 80) {
+    const rmsFloor = Number.isFinite(Number(minRms)) && Number(minRms) > 0 ? Number(minRms) : DEFAULT_ONNX_MIN_RMS;
+    if (sampleCount < MIN_ONNX_SAMPLES || rms < rmsFloor) {
       return {
         ok: false,
         embedding: null,
@@ -171,6 +174,7 @@ export function createOnnxVoiceprintExtractor({
     modelPath: resolvedModelPath,
     dim,
     minScore: DEFAULT_ONNX_MIN_SCORE,
+    minRms: DEFAULT_ONNX_MIN_RMS,
     reason: 'ok',
     extract,
   };

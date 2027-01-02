@@ -65,6 +65,7 @@ export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFronte
       if (getHighpassWav && durationMs > MAX_VOICEPRINT_AUDIO_MS) return { wav: getHighpassWav() };
       return { wav: audio?.wav, getHighpassWav };
     },
+    getHighpassWav: () => getHighpassWav?.() || null,
     get built() { return built; },
     get durationMs() { return durationMs == null ? null : Math.round(durationMs); },
     get exceedsTurnLimit() { return durationMs > MAX_TURN_VOICEPRINT_AUDIO_MS; },
@@ -85,28 +86,54 @@ export async function prepareTurnVoiceprint({ streaming, rawChunks, rawChunkByte
   const channels = Math.max(1, Math.min(2, Math.floor(Number(device.audioChannels) || 1)));
   const maxBytes = rate * channels * 2 * MAX_TURN_VOICEPRINT_AUDIO_MS / 1000;
   const maxPackets = Math.max(1, Math.ceil(MAX_TURN_VOICEPRINT_AUDIO_MS / Math.max(10, Number(device.audioFrameDurationMs) || 60)));
+  const denoiseLimitBytes = rate * channels * 2 * MAX_VOICEPRINT_AUDIO_MS / 1000;
+  const denoiseLimitPackets = Math.max(1, Math.ceil(MAX_VOICEPRINT_AUDIO_MS / Math.max(10, Number(device.audioFrameDurationMs) || 60)));
   const opus = device.audioFormat === 'opus';
   const capped = streaming && (opus ? rawChunks.length > maxPackets : rawChunkBytes > maxBytes);
+  const longStreaming = streaming && (opus ? rawChunks.length > denoiseLimitPackets : rawChunkBytes > denoiseLimitBytes);
   const onError = (err) => {
     logger?.warn?.(`[stackchan-gateway] voiceprint analysis failed: ${err?.message || err}`);
     return null;
   };
   let audio;
+  let truncated = capped;
+  let usedNeuralDenoise = false;
   try {
-    audio = capped ? await prepareUplinkWav(opus ? rawChunks.slice(0, maxPackets) : takeAudioPrefix(rawChunks, maxBytes), device, {
-      codec, logger,
-      preprocessPcm16: (pcm, opts) => audioFrontend.processUtterancePcm16(pcm.subarray(0, maxBytes), opts).pcm,
-    }) : (prep.built || await prep.ensure());
+    if (capped || longStreaming) {
+      const sourceChunks = capped
+        ? (opus ? rawChunks.slice(0, maxPackets) : takeAudioPrefix(rawChunks, maxBytes))
+        : rawChunks;
+      audio = await prepareUplinkWav(sourceChunks, device, {
+        codec, logger,
+        preprocessPcm16: (pcm, opts) => {
+          if (pcm.length > maxBytes) truncated = true;
+          return highpassOnlyPcm16(audioFrontend, pcm.subarray(0, maxBytes), opts);
+        },
+      });
+    } else {
+      audio = prep.built || await prep.ensure();
+      usedNeuralDenoise = Boolean(prep.denoise?.denoiseApplied);
+      if (prep.exceedsTurnLimit === true) truncated = true;
+    }
   } catch (err) { return onError(err); }
   if (!audio?.wav?.length || signal.aborted) return null;
 
   const identify = async (result) => {
     if (signal.aborted) return null;
     try {
-      return await speakerProfiles.identify(audio.wav, {
-        sampleRate: rate, stickyKey: device.id || '', truncated: capped || prep.exceedsTurnLimit === true,
+      const opts = {
+        sampleRate: rate, stickyKey: device.id || '', truncated,
         utterances: result?.utterances?.length ? result.utterances : result?.segments,
-      });
+      };
+      let match = await speakerProfiles.identify(audio.wav, opts);
+      if (match?.reason === 'low_rms' && usedNeuralDenoise && !signal.aborted) {
+        const hpWav = prep.getHighpassWav?.();
+        if (hpWav?.length) {
+          logger?.info?.('[stackchan-gateway] voiceprint_retry reason=low_rms input=highpass');
+          match = await speakerProfiles.identify(hpWav, opts);
+        }
+      }
+      return match;
     } catch (err) { return onError(err); }
   };
   if (audio.pcmBytes * 1000 < SHORT_VOICEPRINT_TURN_MS * rate * channels * 2) {

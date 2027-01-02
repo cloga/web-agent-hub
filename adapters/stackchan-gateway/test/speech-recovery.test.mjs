@@ -147,3 +147,119 @@ test('short or quiet empty streams stay silent and do not use REST', async () =>
     assert.deepEqual([rest.length, spoken.length, summary.emptyCount, summary.failed], [0, 0, 1, 0]);
   }
 });
+
+test('long streaming turns (>12s..45s) identify on high-pass audio without offline neural denoise or truncation', async () => {
+  const longPcm = Buffer.alloc(18_000 * 32);
+  for (let i = 0; i < longPcm.length; i += 2) longPcm.writeInt16LE(Math.round(800 * Math.sin(i / 10)), i);
+  const calls = [];
+  const { neuralCalls } = await turn({
+    inputPcm: longPcm,
+    result: { ok: true, text: '这是一段超过十二秒的长语音测试', metrics: { ...metrics, rawAudioDurationMs: 18_000 } },
+    speakerProfiles: {
+      identify: async (wav, opts) => {
+        calls.push({ wavBytes: wav.length, truncated: opts.truncated });
+        return { matched: true, multiSpeaker: false, speakerName: 'Owner', score: 0.72, reason: 'matched', segments: [] };
+      },
+    },
+  });
+  assert.equal(neuralCalls, 0, 'long streaming turn must not stall on offline neural denoise');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].truncated, false);
+  assert.equal(calls[0].wavBytes, longPcm.length + 44);
+});
+
+test('identification retries once on high-pass audio only when neural denoise yields low_rms, never below_threshold', async () => {
+  for (const [firstReason, expectedAttempts] of [['low_rms', 2], ['below_threshold', 1]]) {
+    const attempts = [];
+    const { logs } = await turn({
+      result: { ok: true, text: '查一下状态', metrics },
+      denoised: true,
+      speakerProfiles: {
+        identify: async (wav) => {
+          attempts.push(wav);
+          if (attempts.length === 1) return { matched: false, reason: firstReason, score: 0.4, segments: [] };
+          return { matched: true, multiSpeaker: false, speakerName: 'Owner', score: 0.65, reason: 'matched', segments: [] };
+        },
+      },
+    });
+    assert.equal(attempts.length, expectedAttempts, firstReason);
+    if (expectedAttempts === 2) {
+      assert.deepEqual(attempts[1].subarray(44), filtered);
+      assert.match(JSON.stringify(logs), /voiceprint_retry reason=low_rms input=highpass/);
+    }
+  }
+});
+
+test('longStreaming Opus decoding past 45s and neural hop-cropped >45s audio both mark truncated and fail closed', async () => {
+  const store = createSpeakerProfileStore({
+    minScore: 0.48, gatePolicy: 'enrolled_only', backend: 'sherpa-onnx',
+    externalExtractor: async () => ({ ok: true, embedding: [1, 0], rms: 600, voicedFrames: 16 }),
+  });
+  await store.enroll('Owner', Buffer.alloc(1000 * 32, 4));
+  const decoded48s = Buffer.alloc(48_000 * 32);
+  for (let i = 0; i < decoded48s.length; i += 2) decoded48s.writeInt16LE(i % 4 ? -600 : 600, i);
+
+  const opusResults = [];
+  const handleOpus = createGatewayAsrTurnHandler({
+    asrTelemetry: createAsrTelemetryStore(), getAsrProvider: () => 'auto', speakerProfiles: {
+      getInfo: store.getInfo,
+      getGatePolicy: store.getGatePolicy,
+      identify: async (wav, opts) => {
+        const res = await store.identify(wav, opts);
+        opusResults.push({ truncated: opts.truncated, reason: res.reason, complete: res.evidence.complete });
+        return res;
+      },
+    },
+    speechProvider: { configured: false },
+    audioCodec: { decodeOpusToPcm16: async () => decoded48s },
+    audioFrontend: {
+      preprocessChunkPcm16: (input, opts) => applyHighpassPcm16(input, { ...opts, cutoffHz: 120 }),
+      processUtterancePcm16: (input) => ({ pcm: input, denoised: false }),
+    },
+    getDevicePipelineMode: () => 'stt_only',
+    stopDeviceVad() {}, releaseDialogFocus() {}, schedulePostTurn() {},
+    hardwareCtrl: { setFeedbackState() {}, stopPulse() {} }, stage: { updateSubtitle() {} },
+    werewolf: { isActive: () => false }, sessionRouter: { getActiveSession: () => null },
+    speakToDevice: async () => {}, logger: { info() {}, warn() {} }, lastDiagnostics: {}, telemetry: { sttErrors: 0 },
+  });
+  await handleOpus({
+    id: 'opus-48s', mode: 'manual', listening: true, conn: { readyState: 'open', sendJson() {} },
+    audioFormat: 'opus', audioSampleRate: 16000, audioFrameDurationMs: 60,
+    audioChunks: Array.from({ length: 400 }, () => Buffer.from([1, 2, 3, 4])),
+    asrSession: { backend: 'volcengine', finish: async () => ({ ok: true, text: '长语音', metrics }), abort() {} },
+  }, {});
+  assert.equal(opusResults.length, 1);
+  assert.deepEqual(opusResults[0], { truncated: true, reason: 'partial_coverage', complete: false });
+
+  const croppedResults = [];
+  const raw45001 = Buffer.alloc(45_001 * 32);
+  for (let i = 0; i < raw45001.length; i += 2) raw45001.writeInt16LE(i % 4 ? -600 : 600, i);
+  const handleRest = createGatewayAsrTurnHandler({
+    asrTelemetry: createAsrTelemetryStore(), getAsrProvider: () => 'azure', speakerProfiles: {
+      getInfo: store.getInfo,
+      getGatePolicy: store.getGatePolicy,
+      identify: async (wav, opts) => {
+        const res = await store.identify(wav, opts);
+        croppedResults.push({ truncated: opts.truncated, reason: res.reason, complete: res.evidence.complete });
+        return res;
+      },
+    },
+    speechProvider: { configured: true, transcribe: async () => ({ text: '长语音', provider: 'azure' }) },
+    audioCodec: { decodeOpusToPcm16: async () => Buffer.alloc(0) },
+    audioFrontend: {
+      preprocessChunkPcm16: (input, opts) => applyHighpassPcm16(input, { ...opts, cutoffHz: 120 }),
+      processUtterancePcm16: (input) => ({ pcm: input.subarray(0, 45_000 * 32), denoised: true }),
+    },
+    getDevicePipelineMode: () => 'stt_only',
+    stopDeviceVad() {}, releaseDialogFocus() {}, schedulePostTurn() {},
+    hardwareCtrl: { setFeedbackState() {}, stopPulse() {} }, stage: { updateSubtitle() {} },
+    werewolf: { isActive: () => false }, sessionRouter: { getActiveSession: () => null },
+    speakToDevice: async () => {}, logger: { info() {}, warn() {} }, lastDiagnostics: {}, telemetry: { sttErrors: 0 },
+  });
+  await handleRest({
+    id: 'rest-45001', mode: 'manual', listening: true, conn: { readyState: 'open', sendJson() {} },
+    audioFormat: 'pcm', audioSampleRate: 16000, audioChunks: [raw45001],
+  }, {});
+  assert.equal(croppedResults.length, 1);
+  assert.deepEqual(croppedResults[0], { truncated: true, reason: 'partial_coverage', complete: false });
+});
