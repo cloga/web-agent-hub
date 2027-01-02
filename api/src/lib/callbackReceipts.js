@@ -4,6 +4,14 @@ const { createHash } = require('node:crypto');
 const { sanitizeId } = require('./protocol');
 
 const prefixes = { chief: 'chh_cb_', host: 'hac_cb_' };
+const RESEARCH_CALLBACK_PREFIX = 'cb_vbr_';
+const cardPrefixes = [RESEARCH_CALLBACK_PREFIX, ...Object.values(prefixes).map((prefix) => `m_${prefix}`)];
+
+function isReservedCallbackMessageId(raw) {
+  // Compare the key both stores will use, before any host receipt can be persisted.
+  const id = sanitizeId(raw);
+  return cardPrefixes.some((prefix) => id.startsWith(prefix));
+}
 
 function legacyCallbackClientItemId(kind, refId) {
   return `${prefixes[kind]}${String(refId).replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 64);
@@ -16,6 +24,14 @@ function callbackClientItemId(kind, refId) {
 
 function callbackMessageId(kind, refId) {
   return `m_${prefixes[kind]}${createHash('sha256').update(refId).digest('hex').slice(0, 32)}`;
+}
+
+function storedChiefCallbackFields(message) {
+  const { chiefCallback, scope, highPrivacy, handoffTurnId } = message.meta || {};
+  if (message.role !== 'assistant' || chiefCallback !== true || typeof highPrivacy !== 'boolean'
+    || (scope !== 'readonly' && scope !== 'action') || !handoffTurnId || sanitizeId(handoffTurnId) !== handoffTurnId
+    || message.messageId !== callbackMessageId('chief', handoffTurnId)) return {};
+  return { meta: { chiefCallback, scope, highPrivacy, handoffTurnId } };
 }
 
 function queuedCallback(item) {
@@ -170,6 +186,7 @@ function queuedInputFields(options, previous) {
 }
 
 module.exports = {
+  RESEARCH_CALLBACK_PREFIX, isReservedCallbackMessageId, storedChiefCallbackFields,
   callbackClientItemId, callbackMessageId, queuedCallback, queuedInputFields, isVoiceCallbackSession, callbackQueueResult,
   canEnqueueCallback, obsoleteCallback, removeWaitingCallbacks, retireCallbackReservation, consumeSourceCallback, callbackWakeStatus,
   isCallbackWakeInput, isCallbackWakeTurn, hideCallbackFailure,

@@ -203,30 +203,32 @@ export function coalesceSpokenSentences(sentences, {
   return merged;
 }
 
-const VOICE_TOOL_DISCIPLINE = '直接答，不调工具；状态用get_quick_summary，禁串行grep/glob/read，只读查询同一步并行≤3次；深研用start_background_research异步后台跑，报错不盲目重试，代查转Chief 一次。';
-const SCREEN_HINT = '静默 screen_push：image、card、webpage（保留原始公网链接），摄像头/小车第一视角 kind="camera"：小屏快照/刷新 target=stackchan，副屏实时 target=stage，仅明确要求共享电视才 target=tv。屏或源不明先确认，不改投、不泄密；停播清屏原目标 clear=true。';
+const VOICE_SPEECH = '口语简答，禁念内部术语/英文标识符/工具名(Chief/stage/workOrder/工单/turnId)。审批说“请在网页端确认”。后台只说“我在后台查，查好后我会主动告诉你”。';
+const VOICE_TOOL_DISCIPLINE = '状态:get_quick_summary；本机轻查并行grep/glob/view直答，深查start_background_research即止。不盲目重试。';
+const SCREEN_HINT = '静默 screen_push：image、card、webpage（保留原始公网链接），摄像头/小车第一视角 kind="camera"。口语称“我自己的小屏”（快照/刷新 target=stackchan）、“电脑网页画面”（实时 target=stage），仅明确要求共享到“电视”才用 target=tv。禁说“副屏”或“stage”。屏不明用这三种称呼简短确认，源不明也先确认，不改投、不泄密；停播清屏原目标 clear=true。';
 
 export const VOICE_TURN_PROMPT_PREFIX =
-  '[StackChan 语音对话] 保持正常思考深度，用自然口语直接给结论（优先 1~3 句，避免长列表、表格和 Markdown）；静默执行工具，不输出中间进度或英文过程说明，只说最终口语结论；长内容简述要点并提示在网页端查看。'
-  + VOICE_TOOL_DISCIPLINE
+  '[StackChan 语音对话] 保持正常思考深度，静默执行工具，只说结论（优先 1~3 句，省略过程、列表、表格和 Markdown），长文简述要点并提示看网页。'
+  + VOICE_SPEECH + VOICE_TOOL_DISCIPLINE
   + '（本机内置免等待语音口令：待机「进入待机 / 保持安静」不断开收音，「你好小智 / 退出待机」恢复对话；设备「休眠」会断开。声纹「记住我的声音，我是XXX / 开启声纹过滤 / 关闭声纹过滤 / 清空声纹」、控制「大声点 / 小声点 / 换个音色 / 看我 / 回正 / 暂停 / 继续 / 闭嘴 / 新开对话 / 玩狼人杀 / 你会哪些口令」，需要深入思考时直接说「认真想想…」，用户询问用法时可直接告知。）';
 
 export const VOICE_TURN_PROMPT_COMPACT_PREFIX =
-  '[StackChan 语音对话] 口语简答无Markdown，只说结论。' + VOICE_TOOL_DISCIPLINE;
+  '[StackChan 语音对话] ' + VOICE_SPEECH + VOICE_TOOL_DISCIPLINE;
 
 const VOICE_CHIEF_ROUTING =
-  '代查调handoff_to_chief(scope="readonly", readonlyCategory=分类)：日志log_inspection、宿主机host_service_diagnostics、设备device_asr_diagnostics、PR/CI work_order_pr_status、代码code_config_readonly。'
-  + '须Owner 声纹和白名单才直转；pending_approval提示去网页「待你拍板」批准即止。'
-  + '操作手机、改代码、改配置、部署、重启、提PR、写文件只调handoff_to_chief(scope="action")交「待你拍板」，勿自行执行。';
+  '闲聊免工具；本机代码/配置轻查不转Chief，禁串行，每步并行≤3次；多文件深查异步即止，自动播报，勿让追问。'
+  + '仅跨机/多节点/Chief 台账诊断调一次handoff_to_chief(scope="readonly",readonlyCategory=log_inspection|host_service_diagnostics|device_asr_diagnostics|work_order_pr_status)，慢查加waitForReply=false。'
+  + '仅Owner 声纹+白名单直转；pending_approval去网页「待你拍板」批准即止。'
+  + '手机、改代码/配置、部署、重启、提PR、写文件只调handoff_to_chief(scope="action")交「待你拍板」，禁自行执行。';
 
 export const VOICE_FRONT_DESK_HINT =
-  '只读语音前台（已启用 Skill）：非隐私只读查询和只读查询类 Skill 优先直接完成。'
+  '只读语音前台（已启用 Skill）：非隐私只读查询类 Skill 优先直答。'
   + VOICE_CHIEF_ROUTING
-  + '长时重研究用 waitForReply=false 异步转后台，简报即结束，严禁在同一轮调用 read_chief_handoff_result 轮询。财务实盘、公司机密、个人隐私须网页确认，不公放敏感明细，不向公开仓库传隐私。';
+  + '异步提交后简报即止，严禁在同一轮调用 read_chief_handoff_result 轮询。财务实盘、公司机密、个人隐私须网页确认，不公放敏感明细，不向公开仓库传隐私。';
 
 export const VOICE_FRONT_DESK_COMPACT_HINT =
-  '只读语音前台（已启用 Skill）：非隐私只读直答。' + VOICE_CHIEF_ROUTING
-  + '重研究用 waitForReply=false 转后台即止，不轮询。财务/隐私须网页确认，不公放、不传公开仓库。';
+  '只读语音前台（已启用 Skill）：' + VOICE_CHIEF_ROUTING
+  + '不轮询。财务/机密/隐私须网页确认，不公放、不传公开仓库。';
 
 const PASSIVE_RULE = '仅用户明确要求安静、别插嘴、旁听或暂时休息时，才在开头加 [PASSIVE]；调音量、播放音乐、设备控制和正常问答严禁使用 [PASSIVE]。';
 
@@ -307,7 +309,7 @@ export function buildVoiceTurnPrompt(
     contextTags.push(`音量：${peakRmsDb} dBFS`);
   }
   const contextLine = contextTags.length > 0 ? `（${contextTags.join('，')}）` : '';
-  const screenHint = /屏|电视|网页|图片|卡片|展示|投放|撤下|收起|显示|摄像头|第一视角|停播|screen|display|webpage|camera|stage|\btv\b/i.test(isMultiSpeaker ? cleanFormatted : clean) ? SCREEN_HINT : '';
+  const screenHint = /屏|电视|网页|电脑画面|图片|卡片|展示|投放|撤下|收起|显示|摄像头|第一视角|停播|screen|display|webpage|camera|stage|\btv\b/i.test(isMultiSpeaker ? cleanFormatted : clean) ? SCREEN_HINT : '';
   const prefix = [basePrefix, frontDeskHint, ambientHint, screenHint, cleanCapabilityHint, cleanPresetHint, contextLine].filter(Boolean).join('\n');
   const voiceprintHint = describeVoiceprintTurn(speakerMatch);
   if (voiceprintHint) {

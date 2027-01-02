@@ -370,6 +370,42 @@ test('handleChiefHandoffReadback tracks running -> completed reply and queued tu
   assert.equal(completed.jsonBody.messageId, 'm_ro_reply');
 });
 
+test('approved voice readonly callbacks preserve both privacy signals through storage and message readback', async (t) => {
+  const store = await setupFixture(t);
+  const { createDeferredChiefHandoffApproval } = require('./chief-handoff-fixture');
+  const { publishChiefHandoffCallbacksIfNeeded } = require('../src/lib/chiefHandoffCallback');
+  const { handleListMessages } = require('../src/functions/sessions');
+  const member = { memberId: 'owner-1', role: 'owner' };
+  const sourceSession = await store.createSession({
+    sessionId: 's_voice', hostId: 'host-a', memberId: member.memberId, phaseProfile: 'stackchan', title: 'StackChan',
+  });
+  const sendToGroup = async () => ({ sent: true });
+  for (const [id, privacyGated, auditPrivacy] of [['normal', false, false], ['gate', true, false], ['audit', false, true]]) {
+    const deferred = await createDeferredChiefHandoffApproval(store, {
+      hostAuth: { hostId: 'host-a' }, sourceSession, sourceSessionId: sourceSession.sessionId,
+      sourceTurnId: `t_${id}`, chiefSession: await store.getSession('s_chief'), member,
+      summary: id, prompt: `Check ${id}`, scope: 'readonly', isVoice: true, privacyGated, sendToGroup,
+      voiceprintAudit: { summary: 'Diagnostic', highPrivacy: auditPrivacy, authMode: 'manual_approval' },
+    });
+    assert.equal(deferred.jsonBody.status, 'pending_approval');
+    const { turnId, dispatched } = await resolveChiefHandoffApproval({
+      store, runId: deferred.jsonBody.runId, member, decision: 'allowed-once', sendToGroup,
+    });
+    assert.equal(dispatched, true);
+    const chiefSession = await store.getSession('s_chief');
+    const highPrivacy = privacyGated || auditPrivacy;
+    assert.equal(chiefSession.chiefHandoffCallbacks[turnId].highPrivacy, highPrivacy);
+    const [result] = await publishChiefHandoffCallbacksIfNeeded(store, {
+      chiefSession, turnIds: [turnId], message: { role: 'assistant', content: 'Result' }, sendToGroup,
+    });
+    assert.equal(result.wakeStatus, 'skipped_voice_session');
+    const read = await handleListMessages({ ...makeRequest(), params: { sessionId: sourceSession.sessionId } });
+    assert.equal(read.status, 200);
+    const card = read.jsonBody.messages.find((message) => message.messageId === result.messageId);
+    assert.deepEqual(card.meta, { chiefCallback: true, scope: 'readonly', highPrivacy, handoffTurnId: turnId });
+  }
+});
+
 test('approved action Chief handoff registers callback, pushes completion/failure card, wakes writable source session once, and skips wake for readonly source', async (t) => {
   const store = await setupFixture(t);
   const { publishChiefHandoffCallbacksIfNeeded } = require('../src/lib/chiefHandoffCallback');
@@ -413,6 +449,9 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   assert.equal(ordMsgsAfterAsyncRo.length, 1);
   assert.match(ordMsgsAfterAsyncRo[0].content, /✅ Chief 交接已完成/);
   assert.match(ordMsgsAfterAsyncRo[0].content, /所有宿主机均在线正常/);
+  assert.deepEqual(ordMsgsAfterAsyncRo[0].meta, {
+    chiefCallback: true, scope: 'readonly', highPrivacy: false, handoffTurnId: asyncRoTurnId,
+  });
 
   // 2. Approved action handoff registers callback on Chief session
   const actRes = await handleChiefHandoff(makeRequest({
@@ -617,6 +656,7 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   assert.equal(wakes.length, 3, 'StackChan voice session must never be auto-woken by Chief handoff callback');
   const scMsgs = (await store.listMessages('s_stackchan_voice')).filter((m) => m.role === 'assistant');
   assert.equal(scMsgs.length, 1);
+  assert.equal(scMsgs[0].meta.scope, 'action');
   assert.ok(scMsgs[0].content.length < 1500, 'StackChan callback card should stay compact');
   assert.doesNotMatch(scMsgs[0].content, /\/\?session=/);
   assert.deepEqual(scMsgs[0].dispatchedSessions.map((link) => link.sessionId), ['s_workorder', 's_remote_exec']);

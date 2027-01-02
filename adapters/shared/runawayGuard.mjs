@@ -51,6 +51,8 @@ const MAX_PATTERNS = 64;
 const WRAPUP_GRACE_MS = 15_000;
 const WRAPUP_GRACE_ATTEMPTS = 2;
 const VOICE_CODE_SEARCH_TOOLS = new Set(['grep', 'glob', 'read', 'read_file', 'view', 'find', 'rg', 'list_dir', 'list', 'search']);
+const VOICE_CODE_SEARCH_WARN = 6;
+const VOICE_READONLY_ROUTING = '本机代码/配置轻查请并行独立只读，取必要片段后直答；本机多文件只读深查用 start_background_research 异步提交即结束本轮；仅跨机或 Chief 台账诊断用 handoff_to_chief(scope="readonly", waitForReply=false)。';
 const WRAPUP_INSTRUCTION = 'Stop calling exploratory or write tools. Return your final summary or structured verdict now as a concise Checkpoint handoff with: (1) completed work & verification status, (2) branch/worktree/PR links & key files, and (3) remaining items or concrete blocker & next step.';
 const CHECKPOINT_WRAPUP_INSTRUCTION = 'Soft-brake checkpoint reached. Stop exploratory or rework tool calls. Preserve or commit verified incremental work if safe, then return a concise Checkpoint handoff with: (1) completed work & verification status, (2) branch/worktree/PR links & key files, and (3) concrete blocker or non-converging failure & next step.';
 
@@ -149,7 +151,8 @@ export function createTurnRunawayGuard({
   const budgets = resolveRunawayBudgets({ env, ...budgetOverrides });
   const voice = advisory === 'voice';
   if (advisory) Object.assign(budgets, { toolCallCap: 0, progressLeaseWindow: 0,
-    toolCallWarn: parseBudget(voice ? env.HUB_VOICE_TOOL_CALL_WARN : env.HUB_DIRECT_TOOL_CALL_WARN, voice ? 5 : 25) });
+    toolCallWarn: parseBudget(voice ? env.HUB_VOICE_TOOL_CALL_WARN : env.HUB_DIRECT_TOOL_CALL_WARN, voice ? 8 : 25) });
+  const voiceUrgent = voice && budgets.toolCallWarn > 0 ? Math.max(14, budgets.toolCallWarn * 2) : 0;
   const budgetRenewalCap = parseBudget(maxBudgetRenewals ?? env?.HUB_MAX_BUDGET_RENEWALS, DEFAULT_MAX_BUDGET_RENEWALS);
   const readonlyLeaseRenewalCap = parseBudget(maxReadonlyLeaseRenewals ?? env?.HUB_MAX_READONLY_LEASE_RENEWALS, DEFAULT_MAX_READONLY_LEASE_RENEWALS);
   const isReadonlyMode = ['readonly', 'ask'].includes(String(executionMode || '').trim().toLowerCase());
@@ -582,12 +585,12 @@ export function createTurnRunawayGuard({
     const { toolCallWarn, toolCallCap } = budgets;
     if (advisory) {
       if (rootToolCalls === toolCallWarn) return emitWarning(root, { code: 'tool_call_warn', stage: 'nudge', severity: 'info', count: rootToolCalls, limit: toolCallWarn, label: `已调用 ${rootToolCalls} 次工具。` },
-        voice ? '如证据足够请直接给口语结论；查状态/断线/PR优先一次调 get_quick_summary，深度排查用 handoff_to_chief(scope="readonly", waitForReply=false) 异步交后台；若需继续深挖请并行独立只读查询并只读必要片段。'
+        voice ? `证据足够请直接给口语结论。查状态优先一次 get_quick_summary。${VOICE_READONLY_ROUTING}`
           : '如证据足够请直接给结论；若需继续深挖请并行独立只读查询并只读必要片段。');
-      if (voice && toolCallWarn > 0 && rootToolCalls === toolCallWarn * 2) return emitWarning(root, { code: 'voice_tool_call_urgent_nudge', stage: 'nudge', severity: 'warning', count: rootToolCalls, limit: toolCallWarn * 2, label: `语音轮次已调用 ${rootToolCalls} 次工具。` },
-        '请立即停止继续检索并直接给口语结论；未完的深度排查请用 handoff_to_chief(scope="readonly", waitForReply=false) 异步转后台。');
-      if (isVoiceCodeSearch && root.voiceCodeSearchCalls === 3 && rootToolCalls !== toolCallWarn) return emitWarning(root, { code: 'voice_code_search_nudge', stage: 'nudge', severity: 'info', count: root.voiceCodeSearchCalls, limit: 3, label: `语音轮次已连续检索代码 ${root.voiceCodeSearchCalls} 次。` },
-        '查状态/断线/进度请改用一次 get_quick_summary；深度源码排查请用 handoff_to_chief(scope="readonly", waitForReply=false) 异步交后台，勿继续串行翻代码。');
+      if (rootToolCalls === voiceUrgent) return emitWarning(root, { code: 'voice_tool_call_urgent_nudge', stage: 'nudge', severity: 'warning', count: rootToolCalls, limit: voiceUrgent, label: `语音轮次已调用 ${rootToolCalls} 次工具。` },
+        `请立即停止串行检索，尽快给出口语结论。${VOICE_READONLY_ROUTING}`);
+      if (isVoiceCodeSearch && root.voiceCodeSearchCalls === VOICE_CODE_SEARCH_WARN) return emitWarning(root, { code: 'voice_code_search_nudge', stage: 'nudge', severity: 'info', count: root.voiceCodeSearchCalls, limit: VOICE_CODE_SEARCH_WARN, label: `语音轮次已检索代码 ${root.voiceCodeSearchCalls} 次。` },
+        `查状态/断线/进度请用一次 get_quick_summary，勿串行翻代码。${VOICE_READONLY_ROUTING}`);
       return startAlert;
     }
     const alert = budgetAlert(root, 'tool_call', rootToolCalls, toolCallWarn, toolCallCap, '本轮工具调用次数',

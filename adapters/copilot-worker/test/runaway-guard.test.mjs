@@ -1152,7 +1152,7 @@ test('runawayGuard: readonly & orchestration progress lease renews on distinct t
   assert.equal(orchGuard.snapshot().stats.leaseRenewals, 2);
 });
 
-test('runawayGuard: advisory voice emits code-search nudge at 3, warn at 5, urgent nudge at 10 without blocking; direct is unaffected', () => {
+test('runawayGuard: voice allows short local lookups, then nudges at 6/8/16 without blocking; direct is unaffected', () => {
   const voiceAlerts = [];
   const voiceGuard = createTurnRunawayGuard({
     advisory: 'voice',
@@ -1160,24 +1160,27 @@ test('runawayGuard: advisory voice emits code-search nudge at 3, warn at 5, urge
     onWarn: (a) => voiceAlerts.push(a),
   });
   const codeTools = ['grep', 'glob', 'read', 'view', 'rg', 'find', 'list_dir', 'search', 'read_file', 'list'];
-  for (let i = 1; i <= 12; i += 1) {
+  assert.equal(voiceGuard.budgets.toolCallCap, 0);
+  for (let i = 1; i <= 17; i += 1) {
     const id = `v-${i}`;
     const name = codeTools[(i - 1) % codeTools.length];
     assert.equal(voiceGuard.denyToolForWrapup(name, id), undefined);
     voiceGuard.observeRootToolStart(name, id, fingerprintRunawayArgs({ step: i }));
     voiceGuard.observeToolFinish({ callId: id, outcomeKind: 'success', outcomeHash: `out-${i}` });
     const notice = voiceGuard.takePendingNudge();
-    if (i === 3) assert.match(notice || '', /get_quick_summary/);
-    else if (i === 5) assert.match(notice || '', /并行独立只读/);
-    else if (i === 10) assert.match(notice || '', /立即停止继续检索/);
-    else assert.equal(notice, undefined);
+    if ([6, 8, 16].includes(i)) {
+      assert.match(notice, /本机.*并行独立只读.*直答/);
+      assert.match(notice, /本机.*深查.*start_background_research/);
+      assert.match(notice, /仅跨机.*Chief 台账.*handoff_to_chief\(scope="readonly", waitForReply=false\)/);
+      if (i === 6) assert.match(notice, /get_quick_summary/);
+    } else assert.equal(notice, undefined);
   }
   assert.deepEqual(
     voiceAlerts.map(({ code, count, limit, severity }) => ({ code, count, limit, severity })),
     [
-      { code: 'voice_code_search_nudge', count: 3, limit: 3, severity: 'info' },
-      { code: 'tool_call_warn', count: 5, limit: 5, severity: 'info' },
-      { code: 'voice_tool_call_urgent_nudge', count: 10, limit: 10, severity: 'warning' },
+      { code: 'voice_code_search_nudge', count: 6, limit: 6, severity: 'info' },
+      { code: 'tool_call_warn', count: 8, limit: 8, severity: 'info' },
+      { code: 'voice_tool_call_urgent_nudge', count: 16, limit: 16, severity: 'warning' },
     ],
   );
   assert.equal(voiceGuard.isBreached(), false);
@@ -1190,9 +1193,9 @@ test('runawayGuard: advisory voice emits code-search nudge at 3, warn at 5, urge
     onWarn: (a) => nonCodeAlerts.push(a),
   });
   const nonCodeTools = ['get_quick_summary', 'list_devices', 'get_host_telemetry', 'device_get_diagnostics'];
-  for (let i = 1; i <= 4; i += 1) {
+  for (let i = 1; i <= 7; i += 1) {
     const id = `nc-${i}`;
-    const name = nonCodeTools[i - 1];
+    const name = nonCodeTools[(i - 1) % nonCodeTools.length];
     nonCodeGuard.observeRootToolStart(name, id, fingerprintRunawayArgs({ step: i }));
     nonCodeGuard.observeToolFinish({ callId: id, outcomeKind: 'success', outcomeHash: `nc-${i}` });
   }

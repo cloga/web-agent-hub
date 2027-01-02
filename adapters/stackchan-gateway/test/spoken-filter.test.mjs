@@ -29,10 +29,13 @@ import { encodeWsFrame } from '../src/wsServer.mjs';
 test('full and compact voice screen requests route explicitly and retain tool discipline', () => {
   for (const compact of [false, true]) {
     assert.match(buildVoiceTurnPrompt('小车第一视角', { compact }), /kind="camera".*快照.*实时.*确认/);
-    for (const transcript of ['网页摘要投屏', '机器人小屏图片', '电视清屏', '浏览器副屏卡片']) {
+    for (const transcript of ['网页摘要投屏', '机器人小屏图片', '电视清屏', '浏览器副屏卡片', '电脑画面放大']) {
       const prompt = buildVoiceTurnPrompt(transcript, { compact });
       assert.match(prompt, /screen_push.*image.*card.*webpage/);
-      assert.match(prompt, /小屏.*target=stackchan.*副屏.*target=stage.*明确.*电视.*target=tv/);
+      assert.match(prompt, /我自己的小屏.*快照.*target=stackchan/);
+      assert.match(prompt, /电脑网页画面.*实时.*target=stage/);
+      assert.match(prompt, /明确.*电视.*target=tv/);
+      assert.match(prompt, /禁说.*副屏.*stage.*不明.*三种称呼.*确认/);
       assert.match(prompt, /clear=true/);
       assert.match(prompt, /不盲目重试/);
       assert.match(prompt, /原始公网链接/);
@@ -40,26 +43,38 @@ test('full and compact voice screen requests route explicitly and retain tool di
   }
 });
 
-test('both voice prompts prefer get_quick_summary, forbid serial grep/glob/read loops, and stay within char budget', () => {
+test('both voice prompts separate direct local lookups, async local research and Chief diagnostics within budget', () => {
   for (const [prefix, desk, budget] of [
     [VOICE_TURN_PROMPT_PREFIX, VOICE_FRONT_DESK_HINT, 378 + 594],
     [VOICE_TURN_PROMPT_COMPACT_PREFIX, VOICE_FRONT_DESK_COMPACT_HINT, 130 + 461],
   ]) {
     assert.match(prefix, /get_quick_summary/);
-    assert.match(prefix, /禁串行.*grep\/glob\/read/);
-    assert.match(prefix, /只读查询同一步并行≤3次/);
-    assert.match(prefix, /start_background_research/);
-    assert.match(prefix, /不盲目重试.*Chief 一次/);
-    assert.match(desk, /重研究.*waitForReply=false.*后台.*(?:不轮询|严禁在同一轮调用)/);
+    assert.match(prefix, /本机.*并行grep\/glob\/view直答.*深查start_background_research即止/);
+    assert.match(prefix, /不盲目重试/);
+    assert.match(desk, /本机代码\/配置.*不转Chief.*禁串行.*并行≤3次/);
+    assert.match(desk, /多文件.*异步.*自动播报.*勿让追问/);
+    assert.match(desk, /仅跨机.*多节点.*Chief 台账.*一次handoff_to_chief.*慢.*waitForReply=false/);
+    assert.match(desk, /不轮询|严禁在同一轮调用/);
+    assert.doesNotMatch(desk, /重研究.*waitForReply|代码code_config_readonly/);
+    assert.match(desk, /隐私.*网页确认.*不公放/);
     assert.ok(prefix.length + desk.length <= budget);
   }
 });
 
-test('both front desk prompts route five diagnostic categories and keep writes behind approval', () => {
+test('both voice prefixes forbid internal identifiers and provide short approval and callback speech', () => {
+  for (const prefix of [VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX]) {
+    assert.match(prefix, /禁念.*术语.*英文标识符.*工具名.*Chief.*stage.*workOrder.*工单.*turnId/);
+    assert.match(prefix, /审批.*网页端确认/);
+    assert.match(prefix, /后台只说.*查好后我会主动告诉你/);
+    assert.doesNotMatch(prefix, /稍后再问|还没收到结果/);
+  }
+});
+
+test('both front desk prompts keep remote diagnostic categories and writes behind their respective gates', () => {
   for (const compact of [true, false]) {
     const prompt = buildVoiceTurnPrompt('查日志', { compact, readonlyFrontDesk: true });
     assert.match(prompt, /scope="readonly".*readonlyCategory/);
-    for (const category of ['log_inspection', 'host_service_diagnostics', 'device_asr_diagnostics', 'work_order_pr_status', 'code_config_readonly']) {
+    for (const category of ['log_inspection', 'host_service_diagnostics', 'device_asr_diagnostics', 'work_order_pr_status']) {
       assert.ok(prompt.includes(category), category);
     }
     assert.match(prompt, /Owner 声纹.*待你拍板.*批准/);

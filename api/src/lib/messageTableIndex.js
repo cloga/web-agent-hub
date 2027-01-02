@@ -3,6 +3,7 @@
 const { getRow, ordinal, readRange, writeConflict } = require('./tablePagination');
 const { sanitizeEscalationMeta } = require('./adaptiveModelEscalation');
 const { sanitizeAdmission } = require('./turnEscalationPolicy');
+const { storedChiefCallbackFields } = require('./callbackReceipts');
 
 const STATE = '!m1';
 const FORWARD = '!m1f';
@@ -37,6 +38,7 @@ function queuedMessageFields(message) {
     ...(midTurnPolicy ? { midTurnPolicy } : {}),
     ...(escalationMeta ? { escalationMeta } : {}),
     ...(message.enqueuedAt ? { enqueuedAt: message.enqueuedAt } : {}),
+    ...storedChiefCallbackFields(message),
     ...(message.hidden === true && message.callbackMeta ? { callbackMeta: message.callbackMeta } : {}),
   };
 }

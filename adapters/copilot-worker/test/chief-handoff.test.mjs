@@ -72,6 +72,7 @@ test('handoff_to_chief forwards readonly queries directly without approval promp
   });
   assert.equal(noWait.ok, true);
   assert.equal(noWait.turnId, 't_c1');
+  assert.match(noWait.message, /Chief/);
   assert.equal(apiCalls.length, beforeLen + 1);
 });
 
@@ -434,7 +435,10 @@ test('voice actions forward optional dev intake and explain direct, reused and r
     const result = await tool.execute({ scope: 'action', actionCategory: data.authMode ? undefined : actionCategory, summary: '分页', prompt: '新增分页' });
     assert.equal(result.approved, data.status !== 'pending_approval');
     for (const key of ['authMode', 'decisionExplanation', 'deduplicated', 'alreadySubmitted']) assert.equal(result[key], data[key]);
-    assert.ok(result.message.includes(data.decisionExplanation));
+    assert.doesNotMatch(result.message, /主动告诉你|Chief|turnId|PR/);
+    if (result.pendingApproval) assert.match(result.message, /网页端确认/);
+    else if (result.alreadySubmitted) assert.match(result.message, /已提交/);
+    else assert.match(result.message, /已通过.*验证/);
     assert.equal(result.doNotPollInSameTurn, true);
   }
 });
@@ -459,14 +463,41 @@ test('categorized voice requests wait only for a confirmed auto handoff; pending
   assert.equal(pending.approved, false);
   assert.equal(pending.decisionId, 'dec_1');
   assert.equal(pending.fallbackReason, 'voiceprint_unverified');
-  assert.match(pending.message, /待你拍板.*批准/);
+  assert.match(pending.message, /需要你在网页端确认一下/);
+  assert.doesNotMatch(pending.message, /主动告诉你|Chief|turnId/);
   assert.equal(pending.doNotPollInSameTurn, true);
   assert.deepEqual(methods, ['POST']);
   const direct = await tool.execute(args);
   assert.equal(direct.reply, '在线');
   assert.equal(direct.decisionExplanation, '只读免审直通');
-  assert.match(direct.message, /只读免审直通/);
+  assert.doesNotMatch(direct.message, /主动告诉你|Chief|turnId/);
   assert.deepEqual(methods, ['POST', 'POST', 'GET']);
+});
+
+test('voice readonly timeouts promise a callback, but private approvals and actions do not', async () => {
+  const input = { summary: '跨机状态', prompt: '查询节点', scope: 'readonly', readonlyCategory: 'host_service_diagnostics' };
+  const run = (data, args = input) => buildHandoffToChiefTool({
+    async _hubApiRequest(method) {
+      return { ok: true, data: method === 'POST' ? data : { status: 'running', scope: 'readonly' } };
+    },
+  }, { sessionId: 's_voice', turnId: 't_source', isVoiceTurn: true, pollIntervalMs: 10 }).execute({ ...args, timeoutSeconds: 0.01 });
+  const slow = await run({ authMode: 'voiceprint_owner_auto', turnId: 't_slow', decisionExplanation: 'Chief 已接收' });
+  assert.equal(slow.timedOut, true);
+  assert.equal(slow.turnId, 't_slow');
+  assert.match(slow.message, /查好后我会主动告诉你.*立即结束本轮/);
+  assert.doesNotMatch(slow.message, /Chief|turnId|t_slow|追问|稍后再问/);
+  const privateResult = await run({ pendingApproval: true, privacyGated: true, decisionExplanation: 'Chief 隐私审批' });
+  assert.equal(privateResult.approved, false);
+  assert.equal(privateResult.privacyGated, true);
+  assert.match(privateResult.message, /网页端确认.*不公放/);
+  assert.doesNotMatch(privateResult.message, /主动告诉你|Chief/);
+  const privateReuse = await run({ alreadySubmitted: true, status: 'queued', turnId: 't_private', privacyGated: true });
+  assert.match(privateReuse.message, /网页端查看.*不公放/);
+  assert.doesNotMatch(privateReuse.message, /主动告诉你|Chief|t_private/);
+  const action = await run({ status: 'pending_approval' }, { ...input, scope: 'action' });
+  assert.equal(action.pendingApproval, true);
+  assert.match(action.message, /网页端确认/);
+  assert.doesNotMatch(action.message, /主动告诉你|Chief/);
 });
 
 test('uncategorized voice turns force handoff_to_chief(scope=readonly) fire-and-forget and clamp same-turn read_chief_handoff_result polling to zero wait (#1541)', async () => {
@@ -477,7 +508,7 @@ test('uncategorized voice turns force handoff_to_chief(scope=readonly) fire-and-
       if (method === 'POST') {
         return { ok: true, httpStatus: 202, data: { chiefSessionId: 's_chief', turnId: 't_voice_bg_1', queued: true } };
       }
-      return { ok: true, httpStatus: 200, data: { status: 'queued', turnId: 't_voice_bg_1', chiefSessionId: 's_chief', reply: null } };
+      return { ok: true, httpStatus: 200, data: { status: 'queued', scope: 'readonly', turnId: 't_voice_bg_1', chiefSessionId: 's_chief', reply: null } };
     },
   };
 
@@ -502,6 +533,8 @@ test('uncategorized voice turns force handoff_to_chief(scope=readonly) fire-and-
   assert.equal(hRes.turnId, 't_voice_bg_1');
   assert.equal(hRes.waitForReply, false);
   assert.equal(hRes.asyncCallback, true);
+  assert.match(hRes.message, /查好后我会主动告诉你.*立即结束本轮/);
+  assert.doesNotMatch(hRes.message, /Chief|turnId|t_voice_bg_1|追问|稍后再问/);
   assert.equal(hRes.doNotPollInSameTurn, true);
   assert.equal(apiCalls[0].body.asyncCallback, true, 'voice readonly handoff must request Hub asyncCallback');
   assert.equal(apiCalls.filter((c) => c.method === 'GET').length, 0, 'voice readonly handoff must not synchronously poll');
@@ -513,6 +546,7 @@ test('uncategorized voice turns force handoff_to_chief(scope=readonly) fire-and-
   assert.equal(rRes.ok, true);
   assert.equal(rRes.status, 'queued');
   assert.equal(rRes.waitClampedToZero, true);
+  assert.equal(rRes.message, hRes.message);
   assert.equal(rRes.doNotPollInSameTurn, true);
   assert.equal(apiCalls.filter((c) => c.method === 'GET').length, 1);
   assert.ok(elapsedMs < 1500, `same-turn read_chief_handoff_result must not block (took ${elapsedMs}ms)`);

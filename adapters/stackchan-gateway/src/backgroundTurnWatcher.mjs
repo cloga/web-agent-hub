@@ -2,7 +2,7 @@ import { parseAgentReplyDirective } from './turnTrace.mjs';
 import { stripStumpedMarkers } from './stumpedReaction.mjs';
 import { extractSpokenSentences } from './spokenFilter.mjs';
 
-export const BACKGROUND_HANDOFF_PHRASE = '查询时间较长，已转后台继续处理，查好后告诉你。';
+export const BACKGROUND_HANDOFF_PHRASE = '正在后台帮你查，查好后我会主动告诉你。';
 export const BACKGROUND_ANNOUNCE_PREFIX = '刚才查的事情有结果了：';
 export const DEFAULT_BG_POLL_INTERVAL_MS = 3000;
 export const DEFAULT_BG_MAX_WAIT_MS = 10 * 60 * 1000;
@@ -56,16 +56,30 @@ export function isDeviceIdleForAnnouncement(device, listenMode = null) {
   return true;
 }
 
-export function buildBackgroundAnnouncement(rawContent, { maxChars = 160 } = {}) {
-  rawContent = stripStumpedMarkers(rawContent);
-  const directive = parseAgentReplyDirective(rawContent);
+const CALLBACK_CARD_HEADER = /^\*\*(?:✅|⚠️) (?:Chief 交接(?:已完成|执行失败)|后台深度研究(?:已完成|未完成))\*\*[^\n]*(?:\n- \*\*(?:事项|主题)\*\*[：:][^\n]*)?/u;
+
+export function buildBackgroundAnnouncement(rawContent, { maxChars = 160, callback = false } = {}) {
+  const text = stripStumpedMarkers(rawContent).trim();
+  const answer = text.replace(CALLBACK_CARD_HEADER, '').trim();
+  const directive = parseAgentReplyDirective(answer);
   if (directive.silent) return '';
-  const body = String(directive.spokenText || rawContent || '').trim();
-  if (!body) return '';
-  const extracted = extractSpokenSentences(body, { maxSentences: 3, maxChars });
+  if (!directive.spokenText) return '';
+  const extracted = extractSpokenSentences(directive.spokenText, { maxSentences: 3, maxChars });
   const spoken = String(extracted?.text || '').trim();
   if (!spoken) return '';
-  return `${BACKGROUND_ANNOUNCE_PREFIX}${spoken}`;
+  return callback || answer !== text ? spoken : `${BACKGROUND_ANNOUNCE_PREFIX}${spoken}`;
+}
+
+function isAnnounceableCallback(msg) {
+  if (msg?.hidden || msg?.meta?.highPrivacy === true || String(msg?.role || '').toLowerCase() !== 'assistant') return false;
+  const id = String(msg.messageId || '');
+  const meta = msg.meta;
+  if (id.startsWith('m_chh_cb_') || meta?.chiefCallback === true) {
+    return id.startsWith('m_chh_cb_') && meta?.chiefCallback === true
+      && meta.scope === 'readonly' && meta.highPrivacy === false
+      && typeof meta.handoffTurnId === 'string' && Boolean(meta.handoffTurnId.trim());
+  }
+  return id.startsWith('cb_vbr_');
 }
 
 function findTerminalBackgroundReply(messages, turnId) {
@@ -252,21 +266,22 @@ export function createBackgroundTurnWatcher({
         }
         if (!Array.isArray(messages)) continue;
         for (const msg of messages) {
-          if (!msg || typeof msg !== 'object') continue;
-          if (String(msg.role || '').toLowerCase() !== 'assistant') continue;
-          const isBgResearch = String(msg.messageId || '').startsWith('cb_vbr_')
-            || msg.meta?.backgroundResearch === true
-            || String(msg.turnId || '').startsWith('vbr_');
-          if (!isBgResearch) continue;
+          if (!isAnnounceableCallback(msg)) continue;
           const status = String(msg.status || '').toLowerCase();
-          if (status === 'streaming' || status === 'pending' || status === 'running' || msg.streaming === true) continue;
+          if (['streaming', 'pending', 'pending_approval', 'running'].includes(status) || msg.streaming === true) continue;
           if (msg.createdAt != null) {
             const parsedTs = typeof msg.createdAt === 'number' ? msg.createdAt : Date.parse(String(msg.createdAt));
             if (Number.isFinite(parsedTs) && parsedTs < watch.sinceMs - 2000) continue;
           }
-          const key = String(msg.turnId || msg.messageId || '').trim();
+          const key = String(msg.meta?.handoffTurnId || msg.turnId || msg.messageId || '').trim();
+          // Inline readback can win after a card was queued while the device was busy.
+          if (msg.consumedInline === true) {
+            items.delete(key);
+            announced.add(key);
+            continue;
+          }
           if (!key || announced.has(key) || items.has(key)) continue;
-          const announcement = buildBackgroundAnnouncement(msg.content);
+          const announcement = buildBackgroundAnnouncement(msg.content, { callback: true });
           if (!announcement) {
             announced.add(key);
             continue;

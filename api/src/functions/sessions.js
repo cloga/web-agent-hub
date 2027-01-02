@@ -21,7 +21,7 @@ const { handleSubmitTurn, projectLocalEditForbidden } = require('./sessionTurnIn
 const { coordinatorContextSwitchReason } = require('../lib/coordinatorContext');
 const { normalizeNativeCompaction } = require('../lib/storeShared');
 const { queuedInputFields, hideCallbackFailure, isCallbackWakeTurn } = require('../lib/callbackReceipts');
-const { isRelayOnlyTarget, RELAY_ONLY_NO_CLOUD_STORAGE_ERROR, messageRichFields, sanitizeTurnOptions } = require('../lib/cloudAgentSanitizers');
+const { isRelayOnlyTarget, RELAY_ONLY_NO_CLOUD_STORAGE_ERROR, hostMessageIdentityError, messageRichFields, sanitizeTurnOptions } = require('../lib/cloudAgentSanitizers');
 const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
   resolveSessionModelPreference,
@@ -263,12 +263,9 @@ async function handleAppendMessage(request, {
   } catch {
     return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
   }
-  if (!isPlainObject(body)) {
-    return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
-  }
-  if (body.role && body.role !== 'assistant' && body.role !== 'system') {
-    return { status: 400, jsonBody: { error: 'Host adapters may only persist assistant or system messages.' } };
-  }
+  if (!isPlainObject(body)) return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
+  const identityError = hostMessageIdentityError(body);
+  if (identityError) return { status: 400, jsonBody: identityError };
   if (session.sessionRole === LEAD_TRIAGE_ROLE && body.turnId !== `t_${sessionId}`) {
     return { status: 409, jsonBody: { error: 'This lead triage turn is not bound to the session.', code: 'LEAD_TRIAGE_SCOPE_DENIED' } };
   }

@@ -338,6 +338,20 @@ test('buildBackgroundAnnouncement respects [SILENT], strips markdown/code blocks
   assert.ok(text.length <= 220);
 });
 
+test('callback speech drops only the internal card header before parsing directives and speech limits', () => {
+  for (const header of [
+    '**✅ Chief 交接已完成** · `turnId=private-id`\n- **事项**：节点排查',
+    '**✅ 后台深度研究已完成** · `model / high`\r\n- **主题**：网络延迟',
+    '**⚠️ Chief 交接执行失败** · `t_short`\n- **事项**：设备状态',
+    '**⚠️ 后台深度研究未完成**\n- **主题**：重连',
+  ]) {
+    assert.equal(buildBackgroundAnnouncement(`${header}\n\n路由器**断电**了。`), '路由器断电了。');
+    assert.equal(buildBackgroundAnnouncement(`${header}\n\n[SILENT] 勿播报`), '');
+    assert.equal(buildBackgroundAnnouncement(header), '');
+  }
+  assert.match(buildBackgroundAnnouncement('**✅ 检查完成**\n- 电视在线。\n\n网关在线。'), /电视在线/);
+});
+
 test('createBackgroundTurnWatcher defers announcement while device is busy and speaks once idle', async () => {
   let completed = false;
   const spoken = [];
@@ -676,8 +690,7 @@ test('watchBackgroundResearch polls cb_vbr_* callbacks, ignores stale/streaming,
   state = { mode: 'ambient' };
   await watcher.tick();
   assert.equal(spoken.length, 1);
-  assert.ok(spoken[0].text.startsWith(BACKGROUND_ANNOUNCE_PREFIX));
-  assert.ok(spoken[0].text.includes('连接池超时'));
+  assert.equal(spoken[0].text, '深度代码排查完成，根因在连接池超时。');
   assert.deepEqual(replied, ['sc-vbr-1']);
   assert.deepEqual(resumed, ['sc-vbr-1']);
   assert.equal(stageUpdates.length, 1);
@@ -694,9 +707,77 @@ test('watchBackgroundResearch polls cb_vbr_* callbacks, ignores stale/streaming,
   assert.equal(spoken.length, 1);
 });
 
-test('gatewayAsrTurn calls watchBackgroundResearch when start_background_research tool is observed', async () => {
+test('only fresh, explicitly non-private readonly Chief cards announce once alongside research when idle', async (t) => {
+  const device = { id: 'sc-chief', conn: { readyState: 'open' }, _speakingNow: true };
+  const spoken = [];
+  const now = Date.now();
+  const meta = { chiefCallback: true, scope: 'readonly', highPrivacy: false, handoffTurnId: 't_chief_result' };
+  const card = { role: 'assistant', messageId: 'm_chh_cb_ok', createdAt: now, meta,
+    content: `**✅ Chief 交接已完成** · \`t_chief_result\`\n- **事项**：${'诊断'.repeat(90)}\n\n两个节点均在线。` };
+  const messages = [
+    { meta: undefined },
+    { meta: { ...meta, scope: 'action' } },
+    { meta: { ...meta, highPrivacy: true, backgroundResearch: true } },
+    { meta: { ...meta, highPrivacy: undefined } },
+    { meta: { ...meta, chiefCallback: false } },
+    { meta: { ...meta, scope: undefined } },
+    { meta: { ...meta, handoffTurnId: undefined } },
+    { messageId: 'm_regular', turnId: 'vbr_unrelated', meta: undefined },
+    { messageId: 'm_regular_meta', meta: { backgroundResearch: true } },
+    { messageId: 'm_regular_chief' },
+    { createdAt: now - 5000 },
+    { status: 'pending' },
+    { status: 'streaming' },
+    { role: 'user' },
+  ].map((overrides, i) => ({ ...card, messageId: `m_chh_cb_skip_${i}`, content: 'Do not speak.', ...overrides }));
+  const watcher = createBackgroundTurnWatcher({
+    devices: new Map([[device.id, device]]), hubClient: { listMessages: async () => messages },
+    speak: async ({ text }) => { spoken.push(text); return { sentPackets: 1 }; },
+    nowImpl: () => now, logger: {},
+  });
+  t.after(watcher.stop);
+  watcher.watchBackgroundResearch({ deviceId: device.id, sessionId: 's_voice', sinceMs: now });
+  await watcher.tick();
+  assert.equal(watcher.getStatus().pendingCount, 0);
+  messages.push(card, { role: 'assistant', messageId: 'cb_vbr_done', createdAt: now, content: '本机查询完成。' });
+  await watcher.tick();
+  assert.equal(watcher.getStatus().pendingCount, 2);
+  assert.deepEqual(spoken, []);
+  device._speakingNow = false;
+  await watcher.tick();
+  await watcher.tick();
+  assert.deepEqual(spoken, ['两个节点均在线。', '本机查询完成。']);
+});
+
+test('inline Chief readback retires a callback queued during the foreground turn', async (t) => {
+  const device = { id: 'sc-inline', conn: { readyState: 'open' }, activeTurnAbort: {} };
+  const receipt = { handoffTurnId: 't_inline', scope: 'readonly' };
+  const card = { role: 'assistant', messageId: 'm_chh_cb_inline', content: 'Already answered.',
+    meta: { ...receipt, chiefCallback: true, highPrivacy: false } };
+  const hubClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    fetchImpl: async () => Response.json({ session: { chiefHandoffs: [receipt] }, messages: [card] }),
+  });
+  const spoken = [];
+  const watcher = createBackgroundTurnWatcher({
+    devices: new Map([[device.id, device]]), hubClient,
+    speak: async ({ text }) => { spoken.push(text); return { sentPackets: 1 }; },
+  });
+  t.after(watcher.stop);
+  watcher.watchBackgroundResearch({ deviceId: device.id, sessionId: 's_inline' });
+  await watcher.tick();
+  assert.equal(watcher.getStatus().pendingCount, 1);
+  receipt.consumedAt = new Date().toISOString();
+  device.activeTurnAbort = null;
+  await watcher.tick();
+  assert.equal(watcher.getStatus().pendingCount, 0);
+  assert.deepEqual(spoken, []);
+});
+
+test('gatewayAsrTurn arms one callback watch from live or final tool evidence, including pending approval', async () => {
   const watched = [];
   const spoken = [];
+  let liveTool, reportedTool;
   const device = {
     id: 'sc-vbr-turn',
     mode: 'auto',
@@ -711,12 +792,15 @@ test('gatewayAsrTurn calls watchBackgroundResearch when start_background_researc
   const hubClient = {
     async sendTurn(sid) { return { turnId: 't_vbr_dispatch', sessionId: sid }; },
     async subscribeTurnDeltas(_sid, _tid, handlers) {
-      handlers.onTool({ name: 'start_background_research', phase: 'start', ordinal: 1, revision: 1, activeCount: 1 });
-      handlers.onTool({ name: 'start_background_research', phase: 'finish', ordinal: 1, revision: 2, activeCount: 0 });
+      if (liveTool) {
+        handlers.onTool({ name: liveTool, phase: 'start', ordinal: 1, revision: 1, activeCount: 1 });
+        handlers.onTool({ name: liveTool, phase: 'finish', ordinal: 1, revision: 2, activeCount: 0 });
+      }
       return { close() {} };
     },
     async waitForTurnReply() {
-      return { status: 'completed', content: '已经启动后台深度研究了，查好后告诉你。', message: {} };
+      return { status: 'completed', content: '请到网页待你拍板确认。',
+        message: reportedTool ? { toolBreakdown: [{ name: reportedTool, calls: 1 }] } : {} };
     },
   };
   const handler = createGatewayAsrTurnHandler({
@@ -755,12 +839,22 @@ test('gatewayAsrTurn calls watchBackgroundResearch when start_background_researc
     logger: { info() {}, warn() {}, error() {} },
   });
 
-  await handler(device, { text: '帮我深度排查一下代码里的断线根因' });
-  assert.equal(watched.length, 1);
-  assert.equal(watched[0].deviceId, 'sc-vbr-turn');
-  assert.equal(watched[0].sessionId, 's_vbr_turn');
-  assert.equal(typeof watched[0].sinceMs, 'number');
-  assert.equal(spoken.length, 1);
+  for ([liveTool, reportedTool] of [
+    ['start_background_research', null], [null, 'handoff_to_chief'], ['handoff_to_chief', 'grep'],
+    ['start_background_research', 'view'], ['handoff_to_chief', 'handoff_to_chief'], ['view', 'grep'],
+  ]) {
+    await handler(device, { text: '帮我查一下节点状态' });
+    assert.equal(spoken.splice(0).length, 1);
+    if (liveTool === 'view') {
+      assert.equal(watched.length, 0);
+      continue;
+    }
+    assert.equal(watched.length, 1, `${liveTool} / ${reportedTool}`);
+    const watch = watched.pop();
+    assert.equal(watch.deviceId, 'sc-vbr-turn');
+    assert.equal(watch.sessionId, 's_vbr_turn');
+    assert.equal(typeof watch.sinceMs, 'number');
+  }
 });
 
 test('backgroundTurnWatcher.hasPending tracks active background turns and research watches and prunes expired entries (#1640)', (t) => {

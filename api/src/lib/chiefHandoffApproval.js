@@ -188,6 +188,7 @@ async function dispatchChiefHandoffToChief(store, {
   isVoice = null,
   asyncCallback = false,
   voiceprintAudit = null,
+  privacyGated = false,
   autoApproved = false,
   runId = null,
   clientItemId,
@@ -267,6 +268,7 @@ async function dispatchChiefHandoffToChief(store, {
         memberId: member.memberId,
         summary: receipt.summary,
         scope,
+        highPrivacy: Boolean(voiceprintAudit?.highPrivacy || privacyGated),
       }).catch((error) => console.warn('[chief.handoff] Callback registration failed:', error.message));
     }
   }
@@ -632,6 +634,7 @@ async function resolveChiefHandoffApproval({
       clientItemId: run.clientItemId,
       runId: run.runId,
       voiceprintAudit: run.voiceprintAudit,
+      privacyGated: run.privacyGated === true,
       submitInteractiveSessionTurnImpl,
     });
   } catch (err) {

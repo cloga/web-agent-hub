@@ -3,8 +3,9 @@ import { buildQuickSummaryTool } from './quick-summary.mjs';
 const MAX_SUMMARY_CHARS = 160;
 const MAX_QUESTION_CHARS = 4000;
 const VALID_EFFORTS = new Set(['medium', 'high', 'xhigh']);
+export const VOICE_BACKGROUND_MESSAGE = '只说“正在后台帮你查，查好后我会主动告诉你。”立即结束本轮，不念编号、不再调用工具。';
 
-export function buildBackgroundResearchTool(bridge, { sessionId, signal = null, onTool = null } = {}) {
+export function buildBackgroundResearchTool(bridge, { sessionId, isVoiceTurn = false, signal = null, onTool = null } = {}) {
   const sid = String(sessionId || '').trim();
   return {
     name: 'start_background_research',
@@ -101,7 +102,7 @@ export function buildBackgroundResearchTool(bridge, { sessionId, signal = null, 
         status: 'running',
         deadlineAt: res.data.deadlineAt || '',
         doNotRetry: true,
-        message: '后台深度研究已启动。请简短告知用户并立即结束本轮，不要继续检索或等待。',
+        message: isVoiceTurn ? VOICE_BACKGROUND_MESSAGE : '后台深度研究已启动。请简短告知用户并立即结束本轮，不要继续检索或等待。',
       };
     },
   };

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { buildOrdinaryDirectChatTools } from '../../shared/bridge/chief-handoff.mjs';
 import { buildBackgroundResearchTool } from '../../shared/bridge/voice-background-research.mjs';
 import {
   READONLY_CHIEF_TOOLS,
@@ -41,11 +42,11 @@ test('start_background_research validates input, posts payload, and handles 202 
   assert.equal(noSid.ok, false);
   assert.equal(noSid.code, 'SESSION_ID_REQUIRED');
 
-  const tool = buildBackgroundResearchTool(bridge, {
+  const tool = buildOrdinaryDirectChatTools(bridge, {
     sessionId: 's_voice_1',
+    isVoiceTurn: true,
     onTool: (label) => toolNotices.push(label),
-  });
-  assert.equal(tool.name, 'start_background_research');
+  }).find((item) => item.name === 'start_background_research');
 
   const emptySummary = await tool.execute({ summary: '   ', question: 'why did it fail?' });
   assert.equal(emptySummary.ok, false);
@@ -70,6 +71,8 @@ test('start_background_research validates input, posts payload, and handles 202 
   assert.equal(okRes.reasoningEffort, 'xhigh');
   assert.equal(okRes.status, 'running');
   assert.equal(okRes.doNotRetry, true);
+  assert.match(okRes.message, /查好后我会主动告诉你.*立即结束本轮/);
+  assert.doesNotMatch(okRes.message, /Chief|turnId|vbr_abc123|追问|稍后再问/);
   assert.equal(toolNotices.length, 1);
 
   assert.equal(calls.length, 1);
@@ -88,6 +91,9 @@ test('start_background_research validates input, posts payload, and handles 202 
   assert.equal(errRes.ok, false);
   assert.equal(errRes.httpStatus, 429);
   assert.equal(errRes.code, 'RATE_LIMITED');
+  assert.doesNotMatch(errRes.message || '', /主动告诉你/);
+  const web = await buildBackgroundResearchTool(bridge, { sessionId: 's_web' }).execute({ summary: 'Check', question: 'Status?' });
+  assert.doesNotMatch(web.message, /主动告诉你/);
 
   assert.equal(READONLY_CHIEF_TOOLS.has('start_background_research'), true);
   assert.equal(SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has('start_background_research'), true);
