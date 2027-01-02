@@ -131,15 +131,21 @@ const DIRECTIVE = new RegExp([
   /\b(?:flash|reflash|burn|unlock|lock|whitelist|allowlist|blacklist|blocklist|denylist|unblock|provision|reconfigure|promote|elevate|escalate|open|close|shut\s+down|roll\s+back|(?:raise|file)\s+(?:(?:a|an|the)\s+)?(?:pr|pull request|issue|work order))\b/,
 ].map(pattern => pattern.source).join('|'), 'i');
 
+const ACTION_SEQUENCE = /请你?|帮我?|麻烦|直接|顺便|顺手|同时|自行|自动|按需|后(?!端|台)|接着|并且?|再|立即|马上|立刻|现在(?!的)|先|去|重新|手工|手动|给|(?<!因)为(?!什么|何)|把|将|\b(?:then|and|also|now|please)\b/i;
+const CONFIG_CONTEXT = /(?:^|的|安全护栏|生产|权限|鉴权|认证|授权|审批|固件|设备|默认|当前|现有|系统|服务|网络|路由|日志|环境|里|中|查看|检查|查询|分析|说明|定位|核对|查一下|查下|看一下|看下)$/;
+// Consume the whole object: even a noun like 参数 can introduce an assignment (参数为 1).
+const CONFIG_DESCRIPTION = /^(?:(?:的|和|与|、)?(?:文件|项|路径|位置|来源|说明|结构|格式|参数|内容|字段|值|差异|对比|列表|读取|加载|校验|检查|报错|错误|出现错误|日志|状态|记录|历史|更新)){1,5}$/;
+const CONFIG_QUESTION = /^(?:文件|项|参数|值|路径|位置|来源)?(?:的(?:路径|位置|来源))?(?:在哪(?:里|儿|个文件|个目录|一行)?(?:读取|加载|定义)?|(?:为什么|为何|怎么|如何|是否|有没有)(?:报错|出错|读取|加载|生效|失败|变化)|吗)$/;
+
 function isReadonlyUsage(word, before, after) {
-  if (/(?:请你?|帮我?|麻烦|直接|顺便|然后|接着|并且?|再|立即|马上|立刻|现在(?!的)|先|去|重新|手工|手动|给|(?<!因)为(?!什么|何)|把|将|(?:之?后|随后)$)/.test(before)) return false;
+  if (ACTION_SEQUENCE.test(before)) return false;
   if (/^(?:一下|下|个|好|成|为(?!什么|何)|新|完|掉|起来|了(?!什么|哪些|吗|没))/.test(after)) return false;
   if (word === '实现') {
-    return /(?:怎么|如何|的)$/.test(before) || /^(?:位置|方式|原理|逻辑|流程|代码|源码|细节|机制|在哪|的(?:位置|方式|代码))/.test(after);
+    return (/(?:怎么|如何|的)$/.test(before) && /^(?:的|的呢)?$/.test(after))
+      || /^(?:的)?(?:位置|方式|原理|逻辑|流程|代码|源码|细节|机制|在哪)(?:$|和|与|、|在|的)/.test(after);
   }
   if (word === '配置' || word === '设置') {
-    return /(?:的|安全护栏|生产|权限|鉴权|认证|固件|设备|默认|当前|现有|系统|服务|网络|路由|日志|环境|里|中)$/.test(before)
-      || /^(?:在|来源|文件|项|路径|位置|说明|结构|格式|参数|内容|字段|值|差异|对比|列表|读取|加载|校验|检查|报错|错误|日志|状态|记录|历史|更新|和|与|、|的|为什么|为何|怎么|如何|哪个|是否|有没有|吗|$)/.test(after);
+    return CONFIG_CONTEXT.test(before) && (!after || CONFIG_DESCRIPTION.test(after) || CONFIG_QUESTION.test(after));
   }
   if (word === '审批' || word === '授权') {
     return /^(?:门禁|流程|规则|策略|边界|机制|逻辑|代码|源码|校验|检查|配置|设置|状态|记录|历史|日志|更新|列表|条件|来源|方式|原因|和|与|、|的|在|怎么|如何|哪个|是否|有没有|吗)/.test(after)
@@ -148,20 +154,30 @@ function isReadonlyUsage(word, before, after) {
   return /^(?:日志|记录|历史|时间|状态|进度|结果|失败|成功|原因|内容|说明|列表|了(?:什么|哪些|吗|没)|过(?:什么|哪些|吗)|的(?:日志|记录|历史|内容|原因|问题|变化|差异))/.test(after);
 }
 
-const QUESTION_PREDICATE = /^\s*(?:(?:which|what)\s+[\w`'"./-]{1,40}(?:\s+[\w`'"./-]{1,40}){0,3}?|(?:where|how|why)\s+(?:does|do|is|are|did)\s+[\w`'"./-]{1,40}(?:\s+[\w`'"./-]{1,40}){0,4}?)\s+(?:implement|configure)s?\b/i;
-const COMMAND_LEAD = /(?:^|[:&]|\s\/\s|\b(please|then|and|also|now|just|immediately|(?:can|could|will|would)\s+you|help\s+me|go|to|can|could|will|would|should|must)\b)[ \t]*$/i;
-const SECOND_ACTION = /\b(?:so\s+(?:you|we|it)\s+can|to\s+go|go\s+config|help\s+me|let(?:['’]s|\s+us))\b/i;
-const CONFIG_MODIFIER = /\b(?:the|this|that|our|its|my|current|default|existing|production|firmware|auth|security|guardrail|permissions?|authentication|authorization|device|system|service|network|router)\s+$/i;
+// Match the entire prefix of this predicate, not a question word followed by an arbitrary token gap.
+const QUESTION_SUBJECT = /^(?:(?:the|this|that|our|these|those)\s+)?(?:(?:auth|security|permissions?|firmware|production|authentication|authorization)\s+)?(?:files?|modules?|services?|routers?|handlers?|functions?|methods?|classes|class|components?|systems?|applications?|apps?|code|config)$/i;
+function isQuestionPredicate(before) {
+  const question = /^(?:(which|what)|(?:where|how|why)\s+(?:does|do|did))\s+(.+)$/i.exec(before.trim());
+  if (!question) return false;
+  const [, determinative, subject] = question;
+  return QUESTION_SUBJECT.test(subject) || (!determinative && /^(?:we|it|they)$/i.test(subject));
+}
+
+const SECOND_ACTION = /\b(?:so\s+(?:you|we|it)\s+can|to\s+go|go\s+(?:ahead|config|code)|help\s+me|let(?:['’]s|\s+us)|then|also|now|just|immediately|(?:can|could|will|would|should|must)\s+you)\b/i;
+const COMMAND_LEAD = /(?:^|[:&]|\s\/\s|\b(?:please|go|to|can|could|will|would|should|must)\b)[ \t]*$/i;
+const NOUN_MODIFIER = /\b(?:the|this|that|our|its|my|current|default|existing|production|firmware|auth|security|guardrails?|permissions?|authentication|authorization|device|system|service|network|router|source|custom|stock|power-off|sign-off|which|what)\s+$/i;
 const NOUN_SUFFIX = /^\s+(?:in|of|from|under|at|inside|within|is|are|was|were|returns?|handles?|lives?)\b/i;
+const NOUN_CONTINUATION = /^\s+(?:and|or|that|which|for|implements?|configures?|files?|paths?|locations?|checks?)\b/i;
 const ENGLISH_ACTION = /\b(?:implements?|configures?|config|code)\b/gi;
 const IMPLICIT_WRITE = new RegExp(`实现|配置|设置|授权|审批|${ENGLISH_ACTION.source}|${CONFIG_CHANGE.source}`, 'i');
 
-function isReadonlyConfig(before, after) {
+function isReadonlyNoun(word, before, after) {
   if (before.endsWith('.') || /^\.\w/.test(after)) return true;
-  if (SECOND_ACTION.test(before)) return false;
-  const lead = COMMAND_LEAD.exec(before);
-  if (lead && lead[1]?.toLowerCase() !== 'and') return false;
-  return CONFIG_MODIFIER.test(before) || NOUN_SUFFIX.test(after);
+  if (COMMAND_LEAD.test(before)) return false;
+  if (NOUN_MODIFIER.test(before)) return !after.trim() || NOUN_SUFFIX.test(after) || NOUN_CONTINUATION.test(after);
+  if (!NOUN_SUFFIX.test(after)) return false;
+  if (/^\s*(?:please\s+)?(?:show|check|inspect|review|find|locate|explain|audit|look up)\s+$/i.test(before)) return true;
+  return /^code$/i.test(word) ? /\bconfig\s+and\s+$/i.test(before) : /\bcode\s+and\s+$/i.test(before);
 }
 
 function hasWriteOrDirectiveIntent(statusMaskedText) {
@@ -171,18 +187,13 @@ function hasWriteOrDirectiveIntent(statusMaskedText) {
     for (const { 0: word, index } of clause.matchAll(/实现|配置|设置|授权|审批|更新|升级|修复|新增/g)) {
       if (!lookup || !isReadonlyUsage(word, clause.slice(0, index).trimEnd(), clause.slice(index + word.length).trimStart())) return true;
     }
-    // Only the predicate at this exact position belongs to the question, not a second instruction.
-    const predicateEnd = QUESTION_PREDICATE.exec(clause)?.[0].length;
     for (const { 0: word, index } of clause.matchAll(ENGLISH_ACTION)) {
       if (!lookup && !STATUS_OR_SOURCE.test(clause.trim())) return true;
       const before = clause.slice(0, index);
-      const end = index + word.length;
-      if (/^config$/i.test(word)) {
-        if (!isReadonlyConfig(before, clause.slice(end))) return true;
-      } else if (/^code$/i.test(word)) {
-        const lead = COMMAND_LEAD.exec(before);
-        if (lead && !(lead[1]?.toLowerCase() === 'and' && NOUN_SUFFIX.test(clause.slice(end)))) return true;
-      } else if (COMMAND_LEAD.test(before) || end !== predicateEnd) return true;
+      if (SECOND_ACTION.test(before)) return true;
+      if (/^(?:code|config)$/i.test(word)) {
+        if (!isReadonlyNoun(word, before, clause.slice(index + word.length))) return true;
+      } else if (!isQuestionPredicate(before)) return true;
     }
   }
   return false;

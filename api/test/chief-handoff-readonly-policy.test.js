@@ -22,6 +22,13 @@ const diagnostics = [
   ['code_config_readonly', 'How does this service implement authentication?'],
   ['code_config_readonly', 'Where do we configure security guardrails?'],
   ['code_config_readonly', 'What modules configure permissions in `src/access.js`?'],
+  ['code_config_readonly', 'Which auth module implements permissions?'],
+  ['code_config_readonly', 'How do the services configure production?'],
+  ['code_config_readonly', 'Where did the router implement authentication?'],
+  ['code_config_readonly', 'Which code implements the security checks?'],
+  ['code_config_readonly', 'Inspect the firmware source code in `src/boot`'],
+  ['code_config_readonly', 'Show the code for authentication'],
+  ['code_config_readonly', 'Where is the security guardrail code?'],
   ['code_config_readonly', 'Show auth code and config under `router/v2`.'],
   ['code_config_readonly', '查看权限校验是如何实现的，审批流程在哪个文件？'],
   ['code_config_readonly', 'Where is the auth code that returns 403?'],
@@ -39,6 +46,10 @@ const diagnostics = [
   ['code_config_readonly', '查看权限配置为什么报错，生产配置为何报错？'],
   ['code_config_readonly', '查看设备权限的授权，查询权限的审批'],
   ['code_config_readonly', '查看权限的实现方式和审批记录'],
+  ['code_config_readonly', '查看后端权限配置文件的来源'],
+  ['code_config_readonly', '查看权限配置文件在哪个目录'],
+  ['code_config_readonly', '查看生产环境配置，查询权限设置记录'],
+  ['code_config_readonly', '权限设置在哪个文件读取？生产配置的路径在哪？'],
   ['code_config_readonly', 'Show the auth config and code in `api/src`'],
   ['code_config_readonly', 'Inspect the config for production'],
   ['code_config_readonly', 'Where is the current permissions config?'],
@@ -108,6 +119,32 @@ const instructions = [
   'Show auth code and go config in production', 'Show auth code to go and config in production',
   'Show auth code so we can inspect the config', 'Inspect auth code and let’s check the config',
   'Show auth code and config production', 'Show auth code / config in production',
+  'Show auth code and code in production', 'Inspect production config and config in the service',
+  '查看权限代码 and 配置参数', '查看生产环境另行设置参数', '查看权限校验悄悄配置参数', '查看生产环境快速配置文件',
+  ...['code', 'config'].flatMap(word => [
+    ...['so you can', 'so we can', 'so it can', 'to go', 'and go ahead and', 'and help me',
+      "and let's", 'and let us', 'and quietly', 'then quickly', 'and manually', 'and secretly']
+      .map(lead => `Show auth code ${lead} ${word} in production`),
+    `Inspect firmware source and casually ${word} the service`,
+    `Inspect auth code and immediately ${word} it`, `Show auth code and ${word} it`,
+    `Show production logs and help me review the ${word}`,
+  ]),
+  ...['implement', 'configure'].flatMap(verb => [
+    ...['Where is auth', 'How are we', 'Why is it', "Which file let's", 'What modules let us',
+      'How do we help me', 'Where do we quickly', 'Why did they quietly', 'Which module now',
+      'What file should we', 'How does this service then', 'Where do we go ahead and',
+      'Which file secretly', 'Which file let’s', 'Where does the service also']
+      .map(prefix => `${prefix} ${verb} security guardrails?`),
+    `Which file implements auth and silently ${verb} production?`,
+  ]),
+  ...['配置', '设置'].flatMap(word => [
+    ...['管理员权限', '访问规则', '角色为管理员', '所有用户', '读写权限', '端口为 443',
+      '参数为 1', '值=1', '文件指向生产环境', '参数到生产环境'].map(target => `查看生产环境${word}${target}`),
+    ...['后自行', '之后顺手', '随后', '后按需', '后自动', '后悄悄', '同时', '顺手', '自行', '并同时']
+      .map(lead => `查看权限校验${lead}生产环境${word}参数`),
+  ]),
+  '查看权限代码后自行实现代码', '查看权限校验同时审批配置', '查看权限代码顺手授权访问',
+  '查看权限校验的实现管理员功能', '查看权限代码后按需授权配置', '查看权限代码后按需审批记录',
   'Inspect auth code and turn it off', 'Inspect auth code and turn the checks off',
   'Check production logs and turn on the service', 'Show auth code then turn off checks',
   '查看部署/重启日志，配置参数', 'Inspect deployment/restart logs; go config it',
@@ -240,6 +277,9 @@ test('verified voice evidence cannot authorize commands in either field or a sec
     ['配置文件', '查看生产环境'], ['查看权限代码', '实现代码'], ['授权为管理员', '查看权限校验'],
     ['Inspect auth code', 'go config it'], ['config in production', 'Show auth code'],
     ['Inspect security code', 'adjust permissions'], ['tune it', 'Check production logs'],
+    ['Inspect auth code then silently code it', 'Check production logs'],
+    ['Where is auth implement permissions?', 'Inspect firmware source'],
+    ['查看生产环境配置管理员权限', '查看权限校验'], ['查看权限代码', '查看生产环境后自行设置参数'],
   ]) {
     const audit = await authorize('code_config_readonly', prompt, summary);
     if (!classify(prompt, { summary }).highRisk || audit.authMode !== 'manual_approval'
