@@ -719,17 +719,14 @@ export function createGatewayAsrTurnHandler({
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry, agentTrace,
         onBeforeFirstSpeech: async () => { await stopActiveCue(); },
         onFirstReplyDelta: thinkingCue?.toolWaitCueMs ? () => cueHandle?.cancel() : undefined,
-        onToolEvent: (ev) => {
-          toolStarted = true;
-          cueHandle?.triggerToolCue?.(ev);
-          thinkingProgress?.onToolEvent?.(ev);
-        },
+        onToolEvent: (ev) => { toolStarted = true; cueHandle?.triggerToolCue?.(ev); thinkingProgress?.onToolEvent?.(ev); },
         ...backgroundTurnOptions({ backgroundTurnWatcher, voiceBgHandoffMs, transcript, device, disarmOwnWatch,
           onTracked: () => { pendingRecovery ??= recovery?.finishIncoming(device, pending, 'backgrounded'); } }),
         logger, agentDispatchAt,
       });
       abortController.signal.removeEventListener('abort', capturePending);
       if (abortController.signal.aborted) return;
+      if (turnMetrics?.toolBreakdown?.some?.((t) => (t?.tool || t?.name) === 'start_background_research')) backgroundTurnWatcher?.watchBackgroundResearch?.({ deviceId: device.id, sessionId: dispatched.sessionId || resolved.sessionId, sinceMs: turnStartedAt });
       const enterPassive = passiveTag && isUserRequestingPassive(userTranscript);
       const ignored = passiveTag && !enterPassive; turnBackgrounded = Boolean(turnMetrics?.backgrounded);
       if (enterPassive) listenMode?.enterPassive?.(device.id, 'agent_directive');

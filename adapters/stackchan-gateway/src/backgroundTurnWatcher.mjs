@@ -116,6 +116,7 @@ export function createBackgroundTurnWatcher({
   const perDeviceCap = Math.max(1, Math.min(10, Math.floor(Number(maxPendingPerDevice) || DEFAULT_BG_MAX_PENDING_PER_DEVICE)));
 
   const items = new Map();
+  const researchWatches = new Map();
   const announced = new Set(); // Only turn IDs, never device identifiers, transcripts or replies.
   const stopController = new AbortController();
   let timer = null;
@@ -123,17 +124,35 @@ export function createBackgroundTurnWatcher({
   let stopped = false;
 
   const stopTimerIfEmpty = () => {
-    if (items.size === 0 && timer) {
+    if (items.size === 0 && researchWatches.size === 0 && timer) {
       clearInterval(timer);
       timer = null;
     }
   };
 
   const ensureTimer = () => {
-    if (stopped || timer || items.size === 0) return;
+    if (stopped || timer || (items.size === 0 && researchWatches.size === 0)) return;
     timer = setInterval(() => { void tick(); }, interval);
     timer.unref?.();
   };
+
+  function watchBackgroundResearch({ deviceId = '', sessionId = '', sinceMs = nowImpl() } = {}) {
+    if (stopped) return false;
+    const did = String(deviceId || '').trim();
+    const sid = String(sessionId || '').trim();
+    if (!did || !sid || typeof hubClient?.listMessages !== 'function') return false;
+    const key = `vbrwatch:${did}:${sid}`;
+    const ts = Number.isFinite(Number(sinceMs)) ? Math.floor(Number(sinceMs)) : nowImpl();
+    const existing = researchWatches.get(key);
+    if (existing) {
+      existing.createdAt = nowImpl();
+      existing.sinceMs = Math.min(existing.sinceMs, ts);
+    } else {
+      researchWatches.set(key, { key, deviceId: did, sessionId: sid, sinceMs: ts, createdAt: nowImpl() });
+    }
+    ensureTimer();
+    return true;
+  }
 
   function track({ deviceId = '', sessionId = '', turnId = '' } = {}) {
     if (stopped) return false;
@@ -210,9 +229,63 @@ export function createBackgroundTurnWatcher({
   }
 
   async function tick() {
-    if (stopped || ticking || items.size === 0) return;
+    if (stopped || ticking || (items.size === 0 && researchWatches.size === 0)) return;
     ticking = true;
     try {
+      for (const watch of [...researchWatches.values()]) {
+        if (stopped) break;
+        if (nowImpl() - watch.createdAt >= waitCapMs) {
+          researchWatches.delete(watch.key);
+          continue;
+        }
+        let messages = null;
+        try {
+          messages = await hubClient.listMessages(watch.sessionId, { limit: 20, signal: stopController.signal });
+        } catch {
+          if (!stopped) logger?.debug?.('[stackchan-gateway] Background research poll failed');
+          continue;
+        }
+        if (stopped) break;
+        if (nowImpl() - watch.createdAt >= waitCapMs) {
+          researchWatches.delete(watch.key);
+          continue;
+        }
+        if (!Array.isArray(messages)) continue;
+        for (const msg of messages) {
+          if (!msg || typeof msg !== 'object') continue;
+          if (String(msg.role || '').toLowerCase() !== 'assistant') continue;
+          const isBgResearch = String(msg.messageId || '').startsWith('cb_vbr_')
+            || msg.meta?.backgroundResearch === true
+            || String(msg.turnId || '').startsWith('vbr_');
+          if (!isBgResearch) continue;
+          const status = String(msg.status || '').toLowerCase();
+          if (status === 'streaming' || status === 'pending' || status === 'running' || msg.streaming === true) continue;
+          if (msg.createdAt != null) {
+            const parsedTs = typeof msg.createdAt === 'number' ? msg.createdAt : Date.parse(String(msg.createdAt));
+            if (Number.isFinite(parsedTs) && parsedTs < watch.sinceMs - 2000) continue;
+          }
+          const key = String(msg.turnId || msg.messageId || '').trim();
+          if (!key || announced.has(key) || items.has(key)) continue;
+          const announcement = buildBackgroundAnnouncement(msg.content);
+          if (!announcement) {
+            announced.add(key);
+            continue;
+          }
+          const deviceItems = [...items.values()].filter((it) => it.deviceId === watch.deviceId);
+          while (deviceItems.length >= perDeviceCap) {
+            const oldest = deviceItems.shift();
+            if (oldest) items.delete(oldest.turnId);
+          }
+          items.set(key, {
+            deviceId: watch.deviceId,
+            sessionId: watch.sessionId,
+            turnId: key,
+            createdAt: nowImpl(),
+            state: 'ready',
+            announcement,
+          });
+        }
+      }
       for (const item of [...items.values()]) {
         if (stopped) break;
         if (!pending(item)) continue;
@@ -256,6 +329,7 @@ export function createBackgroundTurnWatcher({
       timer = null;
     }
     items.clear();
+    researchWatches.clear();
     announced.clear();
   }
 
@@ -268,5 +342,5 @@ export function createBackgroundTurnWatcher({
     };
   }
 
-  return { track, tick, stop, getStatus };
+  return { track, watchBackgroundResearch, tick, stop, getStatus };
 }

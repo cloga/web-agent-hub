@@ -191,26 +191,28 @@ function readonlyAdoPermission(req, lowerToolName, isAsk, mcpScopeName) {
     && isPermissionAllowedUnderLocalEditPolicy(req, 'readonly');
 }
 
-function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpScopeName = '' } = {}) {
+function isReadonlyHookPermissionAllowed(req, { isAsk, isBgResearch = false, hasUserInputHandler, mcpScopeName = '' } = {}) {
   const reqToolName = String((req && req.toolName) || '').trim();
   if (!reqToolName) return false;
   if (req && (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true)) {
     return false;
   }
   const lowerToolName = reqToolName.toLowerCase();
-  const adoPermission = readonlyAdoPermission(req, lowerToolName, isAsk, mcpScopeName);
+  const adoPermission = readonlyAdoPermission(req, lowerToolName, isAsk && !isBgResearch, mcpScopeName);
   if (adoPermission !== null) return adoPermission;
   if (lowerToolName === 'ask_user') return hasUserInputHandler === true && !String(req.serverName || '').trim();
   if (isTurnLifecycleToolName(lowerToolName)) return isPermissionAllowedUnderLocalEditPolicy(req, 'readonly');
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
   if (isAsk) {
-    if (isOtherHubOrchestrationTool(lowerToolName)) return false;
-    if (req && req.serverName && !isScopedMcpServerMatch(req.serverName, mcpScopeName)) {
-      return false;
-    }
-    const mcpPrefix = extractHookMcpServerPrefix(lowerToolName);
-    if (mcpPrefix && !isScopedMcpServerMatch(mcpPrefix, mcpScopeName)) {
-      return false;
+    if (isOtherHubOrchestrationTool(lowerToolName) && !(isBgResearch && lowerToolName === 'get_quick_summary')) return false;
+    if (!isBgResearch) {
+      if (req && req.serverName && !isScopedMcpServerMatch(req.serverName, mcpScopeName)) {
+        return false;
+      }
+      const mcpPrefix = extractHookMcpServerPrefix(lowerToolName);
+      if (mcpPrefix && !isScopedMcpServerMatch(mcpPrefix, mcpScopeName)) {
+        return false;
+      }
     }
   }
   const effectiveToolName = (req && req.serverName && !extractHookMcpServerPrefix(lowerToolName))
@@ -1193,7 +1195,7 @@ export function createCopilotRunner({
   const leaseBudgetsFor = (ctx) => {
     validateTurnBudgets({ maxTurnTimeoutMs: ctx.maxTurnTimeoutMs ?? 0 });
     const cap = Math.min(ctx.maxTurnTimeoutMs || Infinity, maxTurnTimeoutMs || Infinity,
-      ctx.isSuperMasterAsk ? MAX_BOUNDED_ASK_TIMEOUT_MS : Infinity);
+      ctx.isSuperMasterAsk ? (ctx.isBackgroundResearch === true ? 180_000 : MAX_BOUNDED_ASK_TIMEOUT_MS) : Infinity);
     const isWorkOrder = Boolean(ctx.isWorkOrder || ctx.automatedTurn || ctx.deliveryBinding?.workOrderId);
     const resolvedToolStallMs = toolStallTimeoutMs !== undefined
       ? toolStallTimeoutMs
@@ -1950,11 +1952,12 @@ export function createCopilotRunner({
 
   async function runViaSdk(ctx, retryDisconnected = true) {
     const isAsk = ctx.isSuperMasterAsk === true;
+    const isBgResearch = isAsk && ctx.isBackgroundResearch === true;
     const isHostAction = ctx.isHostAction === true;
     const isolatedReport = ctx.watchBatchReport === true && ctx.executionMode === 'no_tools';
-    const scoped = isAsk || ctx.disableMcp === true || Boolean(ctx.requiredMcp);
+    const scoped = (isAsk && !isBgResearch) || ctx.disableMcp === true || Boolean(ctx.requiredMcp);
     const persistentScope = scoped && !isAsk;
-    const askSignal = scoped ? ctx.signal : undefined;
+    const askSignal = (isAsk || scoped) ? ctx.signal : undefined;
     if (!isAsk && !isHostAction && !isolatedReport) await mcpController.disposeIdleSession(ctx.hubSessionId || ctx.sessionId).catch(() => {});
     let mod;
     try {
@@ -2033,7 +2036,7 @@ export function createCopilotRunner({
     const reasoningEffort = normalizeReasoningEffort(ctx.reasoningEffort) || (isAsk ? 'low' : '');
     const contextTier = normalizeContextTier(ctx.contextTier);
     const isNoTools = execMode === 'no_tools';
-    const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || ctx.isSuperMasterAsk === true)
+    const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || (ctx.isSuperMasterAsk === true && !isBgResearch))
       ? []
       : resolveSkillDirectories({
         skillDirectories,
@@ -2069,9 +2072,11 @@ export function createCopilotRunner({
         : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
     ])];
     const ownerChief = ctx.isSuperMasterMain === true && ctx.member?.role === 'owner';
-    const allowReadonlyDiagnostics = isAsk && ctx.allowReadonlyDiagnostics === true;
+    const allowReadonlyDiagnostics = isAsk && (ctx.allowReadonlyDiagnostics === true || isBgResearch);
     const allowedHubToolSpecs = (!isNoTools && !isHostAction && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
-      ? ctx.hubTools.filter(({ name }) => (isAsk
+      ? ctx.hubTools.filter(({ name }) => (isBgResearch
+        ? (isReadonlyDiagnosticTool(name) || name === 'get_quick_summary')
+        : isAsk
         ? ((allowReadonlyDiagnostics || name === 'read_tool_output_slice') && isReadonlyDiagnosticTool(name))
         : ((ownerChief || !SUPER_MASTER_PROJECT_TOOLS.has(name))
           && (!readonly || isToolAllowedUnderLocalEditPolicy(name, 'readonly', { kind: 'custom-tool' })))))
@@ -2097,7 +2102,7 @@ export function createCopilotRunner({
     const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
     const hasUserInputHandler = !isAsk && !isHostAction && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
-      copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
+      copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope ? mcpScope.key : (isBgResearch ? 'bg_research' : ''), ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
       ctx.githubConfigDir, ctx.azureConfigDir, accountCtx.account || '', envHash,
     ]) : '';
@@ -2383,7 +2388,7 @@ export function createCopilotRunner({
             });
             return { permissionDecision: 'deny', permissionDecisionReason: 'Read-only policy denied this lifecycle tool call.' };
           }
-          if (isAsk && isOtherHubOrchestrationTool(lowerToolName)) {
+          if (isAsk && isOtherHubOrchestrationTool(lowerToolName) && !(isBgResearch && lowerToolName === 'get_quick_summary')) {
             logAndRecordDenial({
               phase: 'pre_tool_use',
               kind: 'pre_tool_use',
@@ -2405,7 +2410,7 @@ export function createCopilotRunner({
               reasonCode: 'readonly_diagnostic_scope_denied' });
             return { permissionDecision: 'deny', permissionDecisionReason: 'This tool is limited to direct readonly host diagnostics.' };
           }
-          const adoPermission = readonlyAdoPermission({ ...req, kind: req.kind ?? 'hook' }, lowerToolName, isAsk, mcpScope?.name);
+          const adoPermission = readonlyAdoPermission({ ...req, kind: req.kind ?? 'hook' }, lowerToolName, isAsk && !isBgResearch, mcpScope?.name);
           if (adoPermission === false || isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
             if (adoPermission === false || isAsk || superMasterAutopilot || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
               logAndRecordDenial({
@@ -2464,6 +2469,7 @@ export function createCopilotRunner({
             if (reqKind === 'hook') {
               const hookAllowed = isReadonlyHookPermissionAllowed(req, {
                 isAsk,
+                isBgResearch,
                 hasUserInputHandler,
                 mcpScopeName: mcpScope?.name || '',
               });
@@ -2478,9 +2484,9 @@ export function createCopilotRunner({
                 ? 'Tool is outside the scoped Super Master ask.'
                 : 'Read-only policy denied this tool call. Continue with view/grep/glob/web_fetch or registered Hub orchestration tools; do not retry shell or file writes.');
             }
-            if (isAsk && (isOtherHubOrchestrationTool(lowerToolName)
-              || reqKind === 'custom-tool' || (reqKind === 'mcp'
-              && !isScopedMcpServerMatch(req.serverName, mcpScope?.name)))) {
+            if (isAsk && ((isOtherHubOrchestrationTool(lowerToolName) && !(isBgResearch && lowerToolName === 'get_quick_summary'))
+              || (!isBgResearch && (reqKind === 'custom-tool' || (reqKind === 'mcp'
+              && !isScopedMcpServerMatch(req.serverName, mcpScope?.name)))))) {
               logAndRecordDenial({
                 phase: 'permission_request',
                 kind: reqKind || 'unknown',

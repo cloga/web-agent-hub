@@ -21,6 +21,7 @@ const {
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { maybeSpillA2aReplyBody } = require('../lib/a2aPayload');
+const { publishVoiceBackgroundResearchCallback } = require('../lib/voiceBackgroundResearchCallback');
 const { extractHostModelIds, resolveTaskModelRouting, summarizeModelRouting } = require('../lib/modelPolicy');
 const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
 const { handleSuperMasterMemory } = require('./memory');
@@ -2184,8 +2185,8 @@ async function handleSuperMasterRunReply(request) {
   const receiptId = crypto.randomUUID();
   const replyBody = await maybeSpillA2aReplyBody(store, body, {
     scopeSessionId: run.sourceSessionId || run.superMasterSessionId,
-    inlineMaxChars: run.kind === 'host_readonly_ask' ? undefined : 1200,
-    kind: run.kind === 'host_readonly_ask' ? 'a2a_readonly_ask' : 'a2a_agent_ask',
+    inlineMaxChars: ['host_readonly_ask', 'voice_background_research'].includes(run.kind) ? undefined : 1200,
+    kind: ['host_readonly_ask', 'voice_background_research'].includes(run.kind) ? 'a2a_readonly_ask' : 'a2a_agent_ask',
     filename: `${runId}-${hostId}.txt`,
     createdBy: hostId,
   });
@@ -2268,14 +2269,12 @@ async function handleSuperMasterRunReply(request) {
   if (!updated?.results.some((r) => isTarget(r) && r.receiptId === receiptId)) return conflict(updated);
 
   notifyRunWaiters(runId);
-  const warnings = (run.async || run.completedAt) && run.superMasterSessionId
-    && (!run.askWaitMode || updated.status !== 'running')
-    ? await publishSuperMasterRun(store, updated, { createCard: updated.status !== 'running' })
-    : [];
-
+  const warnings = run.kind === 'voice_background_research'
+    ? (updated.status !== 'running' && await publishVoiceBackgroundResearchCallback(store, updated), [])
+    : ((run.async || run.completedAt) && run.superMasterSessionId && (!run.askWaitMode || updated.status !== 'running')
+      ? await publishSuperMasterRun(store, updated, { createCard: updated.status !== 'running' }) : []);
   return {
-    status: 200,
-    headers: { 'Cache-Control': 'no-store' },
+    status: 200, headers: { 'Cache-Control': 'no-store' },
     jsonBody: { ok: true, runId, hostId, status: receipt.status, ...(warnings.length ? { warnings } : {}) },
   };
 }

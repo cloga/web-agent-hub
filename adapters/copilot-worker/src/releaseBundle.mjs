@@ -61,6 +61,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/bridge/host-readonly-ask.mjs',
   'adapters/shared/bridge/host-telemetry.mjs',
   'adapters/shared/bridge/quick-summary.mjs',
+  'adapters/shared/bridge/voice-background-research.mjs',
   'adapters/shared/bridge/mcp.mjs',
   'adapters/shared/bridge/peer-and-master.mjs',
   'adapters/shared/bridge/relay.mjs',
