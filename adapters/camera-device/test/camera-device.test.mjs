@@ -761,7 +761,7 @@ describe('standalone camera-device process', () => {
 });
 
 describe('install-ubuntu-systemd.sh', () => {
-  const bash = process.platform === 'win32' ? path.join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe') : 'bash';
+  const bash = process.platform === 'win32' ? path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin', 'bash.exe') : 'bash';
   it('isolates instance configuration and preserves it on reinstall', {
     skip: process.platform === 'win32' && !fs.existsSync(bash),
   }, () => {
@@ -795,7 +795,11 @@ describe('install-ubuntu-systemd.sh', () => {
       grep -q 'EnvironmentFile=.*camera-device-phone.env' "$HOME/.config/systemd/user/camera-device-phone.service"
       if install --instance ../invalid || install --stream-port 65536 || install --stream-port 0; then exit 1; fi
     `;
-    const result = spawnSync(bash, ['-c', script], { cwd: ADAPTER_DIR, encoding: 'utf8', timeout: 30000 });
+    // Git Bash emulates each fork; several installs can exceed 30s during parallel Windows verification.
+    const result = spawnSync(bash, ['-c', script], {
+      cwd: ADAPTER_DIR, encoding: 'utf8', timeout: process.platform === 'win32' ? 120_000 : 30_000,
+    });
+    assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     assert.doesNotMatch(result.stdout + result.stderr, /private/);
   });
