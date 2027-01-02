@@ -76,18 +76,24 @@
     const command = (payload, message) => run(payload, message, vp.deviceId);
 
     function appendToggle(body, enabled, action, label, hint) {
-      const row = el('div', 'dvp-control-row');
-      const toggle = el('button', `dvp-seg-btn${enabled ? ' is-active' : ''}`, enabled ? '已开启' : '已关闭');
+      const card = el('div', 'dvp-toggle-card');
+      const row = el('div', 'dvp-toggle-row');
+      const toggle = el('button', `dvp-switch${enabled ? ' is-active' : ''}`);
       toggle.type = 'button';
       toggle.setAttribute('role', 'switch');
       toggle.setAttribute('aria-label', label);
       toggle.setAttribute('aria-checked', String(enabled));
       toggle.disabled = isBusy || (!enabled && !vp.ownerProfileId);
+      const track = el('span', 'dvp-switch-track');
+      track.setAttribute('aria-hidden', 'true');
+      track.appendChild(el('span', 'dvp-switch-thumb'));
+      toggle.appendChild(track);
       toggle.addEventListener('click', () => {
         void command({ action, enabled: !enabled }, '已提交声纹直转设置');
       });
-      row.append(el('span', 'dvp-profile-name', label), toggle);
-      body.append(row, el('div', 'dvp-inline-hint', hint));
+      row.append(el('span', 'dvp-toggle-label', label), toggle);
+      card.append(row, el('div', 'dvp-inline-hint', hint));
+      body.appendChild(card);
     }
 
     function appendSettings(body) {
