@@ -17,8 +17,10 @@ const {
   safeTokenEqual, normalizeMac, parseAllowedMacSet, extractRequestEgressIp, sanitizeDeviceLanIpv4,
   normalizeBoardId, normalizeOtaChannel, selectEdgeRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse,
 } = require('../lib/deviceOtaRouter');
-const { normalizeDeviceKind, GENERIC_DEVICE_ACTIONS, genericCapabilities, agentPayload } = require('../lib/deviceCapabilities');
-const { roverGuard, VOICEPRINT_REQUIRED } = require('../lib/deviceVoiceRoverGuard');
+const {
+  normalizeDeviceKind, GENERIC_DEVICE_ACTIONS, genericCapabilities, agentPayload, ROVER_WRITE_ACTIONS, ROVER_ACTIVE_TURN_REQUIRED,
+} = require('../lib/deviceCapabilities');
+const { roverGuard } = require('../lib/deviceVoiceRoverGuard');
 const { sessionHasImage } = require('../lib/deviceScreenImage');
 const { PHONE_COMMANDS } = require('../lib/devicePhoneSanitizer');
 const { phoneAccessError } = require('../lib/devicePhoneAccess');
@@ -189,7 +191,9 @@ async function handlePostDeviceCommand(request) {
     return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
   }
   const { member, viaHost } = caller;
-  if (viaHost && body.action !== 'get_diagnostics' && await deniesChiefMutation(store, caller.session, null, body.action)) {
+  const roverAction = ROVER_WRITE_ACTIONS.includes(body.action);
+  if (viaHost && !roverAction && !['get_diagnostics', 'stop', 'dock'].includes(body.action)
+    && await deniesChiefMutation(store, caller.session, null, body.action)) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: CHIEF_READONLY };
   }
   if (body.action === 'manage_voiceprints' && typeof body.payload?.action === 'string'
@@ -243,16 +247,22 @@ async function handlePostDeviceCommand(request) {
   const agentNode = typeof store.getAgentNode === 'function'
     ? await store.getAgentNode(device.hostId).catch(() => null)
     : null;
-  if (!canMemberAccessAgentNode(member, device.hostId, agentNode)) {
-    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden' } };
-  }
   const kind = normalizeDeviceKind(device.kind);
-  let rover;
-  if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led', 'set_oled'].includes(body.action)) {
-    rover = await roverGuard(store, caller, body.sourceTurnId);
-    if (!rover) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: VOICEPRINT_REQUIRED };
+  if (!canMemberAccessAgentNode(member, device.hostId, agentNode)) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: {
+      error: 'Forbidden', ...(kind === 'mobile_robot' && { doNotRetry: true }),
+    } };
   }
-  const ownerOnly = (kind === 'mobile_robot' && ['drive', 'patrol', 'set_led', 'set_oled'].includes(body.action))
+  let rover;
+  if (viaHost && roverAction) {
+    if (kind === 'mobile_robot') {
+      if (body.sessionId === caller.sessionId) rover = await roverGuard(store, caller, body.sourceTurnId, body.action);
+      if (!rover) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: ROVER_ACTIVE_TURN_REQUIRED };
+    } else if (await deniesChiefMutation(store, caller.session, null, body.action)) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: CHIEF_READONLY };
+    }
+  }
+  const ownerOnly = (kind === 'mobile_robot' && body.action === 'patrol')
     || (kind === 'camera' && ['privacy_mode', 'stream_control'].includes(body.action));
   if (ownerOnly && (member.role !== ROLES.OWNER || (viaHost && body.sessionId !== caller.sessionId))) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Device command requires the calling owner session.' } };
@@ -371,7 +381,7 @@ async function handlePostDeviceCommand(request) {
     ...(captureUploadGrant !== undefined ? { captureUploadGrant } : {}),
   });
   if (!result.ok) {
-    if (result.code === VOICEPRINT_REQUIRED.code) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: VOICEPRINT_REQUIRED };
+    if (result.code === ROVER_ACTIVE_TURN_REQUIRED.code) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: ROVER_ACTIVE_TURN_REQUIRED };
     const code = body.action === 'screen_push' && result.code;
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error, ...(code && { code }) } };
   }

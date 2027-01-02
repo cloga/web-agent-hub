@@ -66,7 +66,8 @@ export function deviceFixture(overrides = {}) {
 
 export async function checkDeviceRegistration(fixture, registered, invoke) {
   const { tools, context, posts, approvals } = fixture;
-  assert.deepEqual(registered.map(t => t.name).sort(), names);
+  const owner = context.member.role === 'owner';
+  assert.deepEqual(registered.map(t => t.name).sort(), owner ? names : ['device_command', 'list_devices']);
   for (const { name, parameters } of registered) assert.deepEqual(parameters, tools[name].parameters);
   const status = await invoke('list_devices', {});
   assert.equal(status.devices.find(d => d.deviceId === 'car').telemetry.batteryPct, 65);
@@ -78,6 +79,8 @@ export async function checkDeviceRegistration(fixture, registered, invoke) {
   const step = conservative ? { velocity: -0.25, angularVelocity: 1.2, durationMs: 1500 }
     : { velocity: -0.5, angularVelocity: 2, durationMs: 5000 };
   if (conservative) {
+    assert.match(tools.device_command.description, /Drive limits: ±0.25 m\/s, ±1.2 rad\/s, 1500 ms\./);
+    assert.doesNotMatch(tools.device_command.description, /owner match|voiceprint/i);
     for (const fields of [{ velocity: 0.251 }, { velocity: -0.251 }, { angularVelocity: -1.201 }, { durationMs: 1501 }]) {
       const result = await invoke('device_command', { action: 'drive', payload: { ...step, ...fields } });
       assert.equal(result.code, 'DEVICE_INVALID_PARAMS');
@@ -104,13 +107,13 @@ export async function checkDeviceRegistration(fixture, registered, invoke) {
   if (conservative) {
     const request = fixture.bridge._hubApiRequest;
     fixture.bridge._hubApiRequest = (method, path, body) => method === 'POST' && ['drive', 'set_led', 'set_oled'].includes(body.action)
-      ? { ok: false, httpStatus: 403, data: { code: 'ROVER_VOICEPRINT_REQUIRED', error: 'omit-me' } }
+      ? { ok: false, httpStatus: 403, data: { code: 'ROVER_ACTIVE_TURN_REQUIRED', error: 'omit-me' } }
       : request(method, path, body);
     for (const args of [led, { action: 'drive', payload: step }, { action: 'set_oled', deviceId: 'car', payload: { text: '' } }]) {
       const blocked = await invoke('device_command', args);
-      assert.equal(blocked.code, 'ROVER_VOICEPRINT_REQUIRED');
+      assert.equal(blocked.code, 'ROVER_ACTIVE_TURN_REQUIRED');
       assert.equal(blocked.doNotRetry, true);
-      assert.match(blocked.error, /声纹/);
+      assert.match(blocked.error, /活跃轮次/);
       assert.doesNotMatch(JSON.stringify(blocked), /omit-me/);
     }
   }
@@ -118,6 +121,7 @@ export async function checkDeviceRegistration(fixture, registered, invoke) {
   assert.equal((await invoke('device_command', { action: 'get_diagnostics', deviceId: 'car' })).ok, true);
   assert.equal(approvals.length, 0);
   assert.deepEqual(posts.map(p => p.action), ['drive', 'set_led', 'set_oled', 'stop', 'get_diagnostics']);
+  if (!owner) return;
   const escalation = await invoke('request_model_escalation', { reason: '需要排查竞态' });
   assert.equal(escalation.continuationTurnId, 't_next');
   assert.equal(escalation.doNotRetry, true);

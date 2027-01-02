@@ -169,8 +169,8 @@ export function buildDeviceCommand(bridge, {
   async function send(deviceId, action, payload, guard) {
     const sourceTurnId = ['drive', 'set_led', 'set_oled'].includes(action) ? turnId : undefined;
     const sent = await dispatch(bridge, { sessionId, sourceTurnId, deviceId, action, payload, signal: guard });
-    if (sent.code === 'ROVER_VOICEPRINT_REQUIRED') {
-      return failure(sent.code, '本轮未通过 Owner 单人声纹核验，请核对声纹绑定，切勿自动重试。急停无需声纹。');
+    if (sent.code === 'ROVER_ACTIVE_TURN_REQUIRED') {
+      return failure(sent.code, '小车操作需要当前会话中唯一且允许操作的活跃轮次。请勿自动重试；仍可急停。');
     }
     if (!sent.ok || !sent.deviceOnline || !sent.commandId) {
       return failure('DEVICE_UNCONFIRMED', sent.httpStatus === 403 ? 'Device command forbidden.'
@@ -193,7 +193,7 @@ export function buildDeviceCommand(bridge, {
     description: 'Use list_devices first. Omit ID only for a unique online match. Payload: drive requires velocity; '
       + 'set_led RGB or rover brightness alone; set_oled lineNum 0..3 and text <=24; move_head yaw or pitch; set_volume volume; stream_control action; '
       + 'privacy_mode enabled; otherwise {}. Dock on a rover only stops it. Never repeat unconfirmed motion.'
-      + (conservative ? ' Drive limits: ±0.25 m/s, ±1.2 rad/s, 1500 ms. Voice rover writes require a current owner match.' : ''),
+      + (conservative ? ' Drive limits: ±0.25 m/s, ±1.2 rad/s, 1500 ms.' : ''),
     async execute(args) {
       const input = parse(args, parameters, driveRules);
       if (!input) return failure('DEVICE_INVALID_PARAMS', 'Invalid device action or payload.');
@@ -217,8 +217,7 @@ export function buildDeviceCommand(bridge, {
       };
       const [target] = matches;
       const { deviceId } = target;
-      if (!owner && (drive || (['set_led', 'set_oled'].includes(action) && target.kind === 'mobile_robot')
-        || action === 'stream_control' || action === 'privacy_mode')) {
+      if (!owner && (action === 'stream_control' || action === 'privacy_mode')) {
         return failure('DEVICE_FORBIDDEN', 'Owner role required.');
       }
       if (payload.brightness !== undefined && target.kind !== 'mobile_robot') {

@@ -8,8 +8,9 @@ import { checkDeviceBundle, checkDeviceRegistration, deviceFixture } from '../..
 test('DSH release ships the shared device modules', () => checkDeviceBundle(repoRoot => buildDshPluginBundle({ repoRoot })));
 
 for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' }, { executionMode: 'hitl' },
+  { phaseProfile: 'stackchan', member: { memberId: 'account', role: 'family' } },
   { executionMode: 'readonly', chief: true }]) {
-  test(`DSH registers shared device and escalation tools in ${options.chief ? 'Chief' : options.executionMode}`, async t => {
+  test(`DSH registers scoped device tools in ${options.chief ? 'Chief' : options.executionMode ?? 'member voice'}`, async t => {
     const fixture = deviceFixture(options);
     const active = { ...fixture.context, agent: {}, hubTools: fixture.hubTools,
       ownsTool: spec => fixture.hubTools.includes(spec) };
