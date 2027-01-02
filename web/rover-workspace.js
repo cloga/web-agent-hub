@@ -14,7 +14,8 @@
   const KEY_TO_DIRECTION = { w: 'forward', arrowup: 'forward', s: 'backward', arrowdown: 'backward', a: 'left', arrowleft: 'left', d: 'right', arrowright: 'right' };
   const DEFAULT_WATCHDOG_MS = 500;
   const DEFAULT_MIN_BATTERY_PCT = 15;
-  const HOLD_DRIVE_DURATION_MS = 1200;
+  // A lost browser must not leave the adapter renewing a hold on its own.
+  const HOLD_DRIVE_DURATION_MS = DEFAULT_WATCHDOG_MS;
   const HOLD_RENEW_INTERVAL_MS = 250;
   const LIVE_TELEMETRY_POLL_MS = 3000;
   const RECEIPT_POLL_INTERVAL_MS = 150;

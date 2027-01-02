@@ -22,7 +22,7 @@ for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' },
     const registered = new Map();
     registry.register({ register(spec) { registered.set(spec.name, spec); return () => registered.delete(spec.name); } },
       'current', fixture.hubTools, true);
-    await checkDeviceRegistration(fixture, [...registered.values()],
+    await checkDeviceRegistration(t, fixture, [...registered.values()],
       async (name, args) => JSON.parse(await registered.get(name).execute(args)));
   });
 }

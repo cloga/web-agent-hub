@@ -64,7 +64,76 @@ export function deviceFixture(overrides = {}) {
   return { context, hubTools, tools, bridge, devices, health, posts, approvals };
 }
 
-export async function checkDeviceRegistration(fixture, registered, invoke) {
+async function checkDrivePlan(t, { posts, devices, health, bridge }, invoke, schema) {
+  const drive = (payload, deviceId) => invoke('device_command', { action: 'drive', payload, deviceId });
+  const forward = { direction: 'forward' };
+  const steps = [forward, { direction: 'backward' }, { direction: 'left' }, { direction: 'right' }];
+  assert.equal(schema.durationMs.default, 1000);
+  assert.deepEqual(schema.steps.items.properties.direction.enum, steps.map(s => s.direction));
+  assert.deepEqual(schema.steps.items.properties.velocity, schema.velocity);
+  for (const payload of [{ direction: 'reverse' }, { angularVelocity: 1 }, { steps: [] }, { steps: [...steps, forward] },
+    { steps, ...forward }, { steps, velocity: 0 }, { steps, angularVelocity: 0 }, { steps, durationMs: 1501 },
+    ...[{}, null, { steps }, { velocity: schema.velocity.maximum + 0.01 }, { direction: 'up' },
+      { ...forward, minBatteryPct: 14 }, { ...forward, watchdogTimeoutMs: 501 }, { ...forward, extra: 1 }]
+      .map(invalid => ({ steps: [forward, invalid] }))]) {
+    assert.equal((await drive(payload)).code, 'DEVICE_INVALID_PARAMS');
+  }
+  assert.equal(posts.length, 0, 'validate the entire plan before dispatch');
+  assert.equal((await drive({ direction: 'left', velocity: 0.1, angularVelocity: 0.7, durationMs: 75,
+    watchdogTimeoutMs: 50, minBatteryPct: 20 })).ok, true);
+  assert.deepEqual(posts.pop().payload, { velocity: 0.1, angularVelocity: 0.7, durationMs: 75,
+    watchdogTimeoutMs: 50, minBatteryPct: 20 });
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tick = async ms => { t.mock.timers.tick(ms); await new Promise(setImmediate); };
+  const pending = drive({ steps });
+  await tick(0);
+  for (let i = 1; i < steps.length; i++) {
+    await tick(299); // Fixture reports 200 ms of effective motion, plus 100 ms settle.
+    assert.equal(posts.length, i);
+    await tick(1);
+  }
+  const result = await pending;
+  assert.equal(result.ok, true);
+  assert.equal(result.steps.length, 4);
+  assert.doesNotMatch(JSON.stringify(result), /omit-me/);
+  assert.deepEqual(posts.splice(0), [[0.22, 0], [-0.22, 0], [0, 1], [0, -1]].map(([velocity, angularVelocity]) => ({
+    path: '/api/devices/car/command', action: 'drive', sourceTurnId: 'turn', sessionId: 'current',
+    payload: { velocity, angularVelocity, durationMs: 1000, watchdogTimeoutMs: 500, minBatteryPct: 15 },
+  })));
+
+  const request = bridge._hubApiRequest;
+  for (const mode of ['stop', 'battery', 'denied']) {
+    devices.push({ ...devices[3], deviceId: mode });
+    const run = drive({ steps: [forward, { velocity: -0.1 }, forward] }, mode);
+    await tick(0);
+    assert.equal(posts.length, 1);
+    if (mode === 'stop') {
+      assert.equal((await invoke('device_command', { action: 'stop', deviceId: mode })).ok, true);
+    } else if (mode === 'battery') {
+      health.battery.level = 14;
+    } else {
+      bridge._hubApiRequest = (method, path, body) => method === 'POST'
+        ? { ok: false, httpStatus: 403, data: { code: 'ROVER_ACTIVE_TURN_REQUIRED', error: 'omit-me' } }
+        : request(method, path, body);
+    }
+    if (mode !== 'stop') await tick(300);
+    const failed = await run;
+    assert.equal(failed.code, { stop: 'DEVICE_CANCELLED', battery: 'DEVICE_BATTERY', denied: 'ROVER_ACTIVE_TURN_REQUIRED' }[mode]);
+    assert.equal(failed.doNotRetry, true);
+    assert.equal(failed.steps.length, 1);
+    assert.doesNotMatch(JSON.stringify(failed), /omit-me/);
+    bridge._hubApiRequest = request;
+    health.battery.level = 65;
+    await tick(5000);
+    assert.equal((await drive(forward, mode)).code, 'DEVICE_LOCKED');
+    assert.deepEqual(posts.splice(0).map(p => p.action), mode === 'stop' ? ['drive', 'stop'] : ['drive']);
+    devices.pop();
+  }
+  t.mock.timers.reset();
+}
+
+export async function checkDeviceRegistration(t, fixture, registered, invoke) {
   const { tools, context, posts, approvals } = fixture;
   const owner = context.member.role === 'owner';
   assert.deepEqual(registered.map(t => t.name).sort(), owner ? names : ['device_command', 'list_devices']);
@@ -76,6 +145,7 @@ export async function checkDeviceRegistration(fixture, registered, invoke) {
   const schema = registered.find(t => t.name === 'device_command').parameters.properties.payload.properties;
   assert.deepEqual([schema.velocity.maximum, schema.angularVelocity.maximum, schema.durationMs.maximum],
     conservative ? [0.25, 1.2, 1500] : [0.5, 2, 5000]);
+  await checkDrivePlan(t, fixture, invoke, schema);
   const step = conservative ? { velocity: -0.25, angularVelocity: 1.2, durationMs: 1500 }
     : { velocity: -0.5, angularVelocity: 2, durationMs: 5000 };
   if (conservative) {

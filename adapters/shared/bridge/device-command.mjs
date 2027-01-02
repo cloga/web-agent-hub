@@ -1,5 +1,15 @@
+import timers from 'node:timers/promises';
 import { withAbortSignal } from '../abortable.mjs';
 
+const MAX_STEPS = 4;
+const MAX_PLAN_MS = 6000;
+const SETTLE_MS = 100;
+const directions = {
+  forward: { velocity: 0.22, angularVelocity: 0 },
+  backward: { velocity: -0.22, angularVelocity: 0 },
+  left: { velocity: 0, angularVelocity: 1 },
+  right: { velocity: 0, angularVelocity: -1 },
+};
 const kinds = {
   mobile_robot: ['drive', 'stop', 'dock', 'set_led', 'set_oled', 'get_diagnostics'],
   camera: ['stream_control', 'privacy_mode', 'get_diagnostics'],
@@ -9,10 +19,11 @@ const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 const channel = integer(0, 168);
 const fields = {
   drive: {
-    velocity: { type: 'number', minimum: -0.5, maximum: 0.5, description: 'Required m/s. Prefer <=0.25 m/s.' },
-    angularVelocity: { type: 'number', minimum: -2, maximum: 2, default: 0, description: 'rad/s' },
-    durationMs: { ...integer(50, 5000), default: 500 },
-    watchdogTimeoutMs: { ...integer(50, 500), default: 500 },
+    direction: { type: 'string', enum: Object.keys(directions), description: 'Preset; explicit speeds override it.' },
+    velocity: { type: 'number', minimum: -0.5, maximum: 0.5, description: 'm/s. Required without direction or steps. Prefer <=0.25.' },
+    angularVelocity: { type: 'number', minimum: -2, maximum: 2, default: 0, description: 'rad/s: positive = left, negative = right.' },
+    durationMs: { ...integer(50, 5000), default: 1000 },
+    watchdogTimeoutMs: { ...integer(50, 500), default: 500, description: 'Per-slice watchdog; omit even for 1000–1500 ms drives.' },
     minBatteryPct: { ...integer(15, 100), default: 15 },
   },
   stop: {}, dock: {},
@@ -39,7 +50,13 @@ const commandParameters = drive => ({
     action: { type: 'string', enum: Object.keys(fields) },
     deviceId: { type: 'string', minLength: 1, description: 'Exact accessible ID from list_devices.' },
     kind: { type: 'string', enum: Object.keys(kinds) },
-    payload: { type: 'object', additionalProperties: false, properties: Object.assign({}, ...Object.values(fields), drive) },
+    payload: { type: 'object', additionalProperties: false, properties: Object.assign({}, ...Object.values(fields), drive, {
+      steps: {
+        type: 'array', minItems: 1, maxItems: MAX_STEPS,
+        description: `Sequential drive, ${MAX_PLAN_MS} ms total maximum. No top-level direction or speeds.`,
+        items: { type: 'object', additionalProperties: false, properties: drive },
+      },
+    }) },
   },
 });
 
@@ -54,6 +71,15 @@ function valid(value, rule) {
 }
 
 const record = obj => obj && typeof obj === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(obj));
+const validFields = (obj, rules) => Object.entries(obj).every(([k, v]) => Object.hasOwn(rules, k) && valid(v, rules[k]));
+
+function normalizeDrive(step, rules, defaults = {}) {
+  if (!record(step) || !validFields(step, rules) || (!Object.hasOwn(step, 'velocity') && !Object.hasOwn(step, 'direction'))) return null;
+  const { direction, ...numeric } = step;
+  const out = { ...defaults, ...directions[direction], ...numeric };
+  for (const key of ['angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct']) out[key] ??= rules[key].default;
+  return out;
+}
 
 function parse(args, parameters, driveRules) {
   if (!record(args) || Object.keys(args).some(k => !Object.hasOwn(parameters.properties, k))) return null;
@@ -61,13 +87,22 @@ function parse(args, parameters, driveRules) {
   if (!parameters.properties.action.enum.includes(action) || !record(payload)
     || (kind !== undefined && !parameters.properties.kind.enum.includes(kind))
     || (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim()))) return null;
-  const rules = action === 'drive' ? driveRules : fields[action];
-  if (Object.entries(payload).some(([k, v]) => !Object.hasOwn(rules, k) || !valid(v, rules[k]))) return null;
-  const out = { ...payload };
+  const input = { action, kind, deviceId: deviceId?.trim() };
   if (action === 'drive') {
-    if (!Object.hasOwn(out, 'velocity')) return null;
-    for (const [key, rule] of Object.entries(rules)) out[key] ??= rule.default;
+    if (!Object.hasOwn(payload, 'steps')) {
+      const drive = normalizeDrive(payload, driveRules);
+      return drive && { ...input, payload: drive };
+    }
+    const { steps, ...defaults } = payload;
+    if (!Array.isArray(steps) || !steps.length || steps.length > MAX_STEPS
+      || ['direction', 'velocity', 'angularVelocity'].some(k => Object.hasOwn(defaults, k))
+      || !validFields(defaults, driveRules)) return null;
+    const plan = Array.from(steps, step => normalizeDrive(step, driveRules, defaults));
+    if (plan.includes(null) || plan.reduce((ms, step) => ms + step.durationMs, 0) > MAX_PLAN_MS) return null;
+    return { ...input, steps: plan };
   }
+  if (!validFields(payload, fields[action])) return null;
+  const out = { ...payload };
   if (action === 'set_oled') {
     if (typeof out.text !== 'string') return null;
     out.lineNum ??= 0;
@@ -77,7 +112,7 @@ function parse(args, parameters, driveRules) {
     || (action === 'set_led' && Object.keys(out).length !== (out.brightness === undefined ? 3 : 1))
     || (action === 'privacy_mode' && out.enabled === undefined)
     || (action === 'stream_control' && !out.action)) return null;
-  return { action, kind, deviceId: deviceId?.trim(), payload: out };
+  return { ...input, payload: out };
 }
 
 function capabilities(device) {
@@ -188,56 +223,85 @@ export function buildDeviceCommand(bridge, {
     return { ...outcome, deviceId, commandId, action, data, ...(action === 'drive' ? { effectiveDurationMs } : {}) };
   }
 
+  function lockMotion(deviceId, result) {
+    uncertain.add(deviceId);
+    return { ...result, hint: 'Do not repeat motion this turn. Verify with stop and get_diagnostics.' };
+  }
+
+  async function executeOne({ action, payload, kind, deviceId: requestedId }, guard) {
+    lookup.invalidate();
+    if (guard?.aborted) return failure('DEVICE_CANCELLED', 'Command cancelled.');
+    const listed = await withAbortSignal(() => lookup.list(), guard).catch(() => null);
+    if (!listed?.ok) return failure('DEVICE_UNCONFIRMED', guard?.aborted ? 'Command cancelled.' : 'Device lookup failed.');
+    const matches = listed.devices.filter(d => d?.online === true && d.deviceId
+      && (!requestedId || d.deviceId === requestedId) && (!kind || d.kind === kind) && capabilities(d).includes(action));
+    if (!matches.length) return failure('DEVICE_NOT_FOUND', 'No accessible online device supports this action.');
+    if (matches.length !== 1) return {
+      ok: false, code: 'DEVICE_AMBIGUOUS', error: 'Choose a deviceId.',
+      candidates: matches.map(({ deviceId, displayName, kind }) => ({ deviceId, displayName: displayName || deviceId, kind })),
+    };
+    const [target] = matches;
+    const { deviceId } = target;
+    if (!owner && (action === 'stream_control' || action === 'privacy_mode')) {
+      return failure('DEVICE_FORBIDDEN', 'Owner role required.');
+    }
+    if (payload.brightness !== undefined && target.kind !== 'mobile_robot') {
+      return failure('DEVICE_INVALID_PARAMS', 'Brightness is rover-only.');
+    }
+    if (action === 'drive') {
+      if (uncertain.has(deviceId)) return failure('DEVICE_LOCKED', 'Motion locked for this turn. Verify with stop/get_diagnostics.');
+      const { batteryPct } = telemetry(target);
+      if (batteryPct === null || batteryPct < payload.minBatteryPct) {
+        return failure('DEVICE_BATTERY', 'Battery unknown or below minimum.');
+      }
+    }
+    if (guard?.aborted) return failure('DEVICE_CANCELLED', 'Command cancelled.');
+    const result = await withAbortSignal(() => send(deviceId, action, payload, guard), guard)
+      .catch(() => failure('DEVICE_UNCONFIRMED', guard?.aborted ? 'Command cancelled.' : 'Device communication failed.'));
+    return action === 'drive' && !result.ok ? lockMotion(deviceId, result) : result;
+  }
+
   return {
     name: 'device_command', parameters, turnBound: true,
-    description: 'Use list_devices first. Omit ID only for a unique online match. Payload: drive requires velocity; '
+    description: 'Use list_devices first. Omit ID only for a unique online match. Drive: direction (forward/backward/left/right), '
+      + 'velocity (+angularVelocity left, − right), or 1..4 sequential steps. Default 1000 ms; omit watchdogTimeoutMs '
+      + '(per-slice 50..500 ms, default 500) even for 1000–1500 ms. '
       + 'set_led RGB or rover brightness alone; set_oled lineNum 0..3 and text <=24; move_head yaw or pitch; set_volume volume; stream_control action; '
       + 'privacy_mode enabled; otherwise {}. Dock on a rover only stops it. Never repeat unconfirmed motion.'
       + (conservative ? ' Drive limits: ±0.25 m/s, ±1.2 rad/s, 1500 ms.' : ''),
     async execute(args) {
       const input = parse(args, parameters, driveRules);
       if (!input) return failure('DEVICE_INVALID_PARAMS', 'Invalid device action or payload.');
-      const { action, payload, kind } = input;
-      if (action === 'stop') {
+      const { action, steps } = input;
+      if (action === 'stop' || action === 'dock') {
         motion.abort();
         motion = new AbortController();
       }
-      const drive = action === 'drive';
-      const guard = drive ? (signal ? AbortSignal.any([signal, motion.signal]) : motion.signal) : signal;
-      lookup.invalidate();
-      if (guard?.aborted) return failure('DEVICE_CANCELLED', 'Command cancelled.');
-      const listed = await withAbortSignal(() => lookup.list(), guard).catch(() => null);
-      if (!listed?.ok) return failure('DEVICE_UNCONFIRMED', guard?.aborted ? 'Command cancelled.' : 'Device lookup failed.');
-      const matches = listed.devices.filter(d => d?.online === true && d.deviceId
-        && (!input.deviceId || d.deviceId === input.deviceId) && (!kind || d.kind === kind) && capabilities(d).includes(action));
-      if (!matches.length) return failure('DEVICE_NOT_FOUND', 'No accessible online device supports this action.');
-      if (matches.length !== 1) return {
-        ok: false, code: 'DEVICE_AMBIGUOUS', error: 'Choose a deviceId.',
-        candidates: matches.map(({ deviceId, displayName, kind }) => ({ deviceId, displayName: displayName || deviceId, kind })),
-      };
-      const [target] = matches;
-      const { deviceId } = target;
-      if (!owner && (action === 'stream_control' || action === 'privacy_mode')) {
-        return failure('DEVICE_FORBIDDEN', 'Owner role required.');
-      }
-      if (payload.brightness !== undefined && target.kind !== 'mobile_robot') {
-        return failure('DEVICE_INVALID_PARAMS', 'Brightness is rover-only.');
-      }
-      if (drive) {
-        if (uncertain.has(deviceId)) return failure('DEVICE_LOCKED', 'Motion locked for this turn. Verify with stop/get_diagnostics.');
-        const { batteryPct } = telemetry(target);
-        if (batteryPct === null || batteryPct < payload.minBatteryPct) {
-          return failure('DEVICE_BATTERY', 'Battery unknown or below minimum.');
+      if (action !== 'drive') return executeOne(input, signal);
+      const guard = signal ? AbortSignal.any([signal, motion.signal]) : motion.signal;
+      if (!steps) return executeOne(input, guard);
+
+      const receipts = [];
+      let deviceId = input.deviceId;
+      for (const [i, payload] of steps.entries()) {
+        const result = await executeOne({ ...input, deviceId, payload }, guard);
+        if (!result.ok) {
+          const failed = i ? lockMotion(deviceId, result) : result;
+          return { ...failed, failedStep: i + 1, steps: receipts };
+        }
+        deviceId = result.deviceId;
+        receipts.push(result);
+        if (i === steps.length - 1) break;
+        // A chassis ACK confirms dispatch, not the end of movement.
+        const ms = valid(result.effectiveDurationMs, driveRules.durationMs) ? result.effectiveDurationMs : payload.durationMs;
+        try {
+          await timers.setTimeout(ms + SETTLE_MS, undefined, { signal: guard });
+        } catch (err) {
+          if (!guard.aborted) throw err;
+          return lockMotion(deviceId, { ...failure('DEVICE_CANCELLED', 'Command cancelled.'), steps: receipts });
         }
       }
-      if (guard?.aborted) return failure('DEVICE_CANCELLED', 'Command cancelled.');
-      const result = await withAbortSignal(() => send(deviceId, action, payload, guard), guard)
-        .catch(() => failure('DEVICE_UNCONFIRMED', guard?.aborted ? 'Command cancelled.' : 'Device communication failed.'));
-      if (drive && !result.ok) {
-        uncertain.add(deviceId);
-        result.hint = 'Do not repeat motion this turn. Verify with stop and get_diagnostics.';
-      }
-      return result;
+      return { ok: true, action, deviceId, steps: receipts };
     },
   };
 }

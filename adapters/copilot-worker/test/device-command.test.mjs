@@ -21,7 +21,7 @@ for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' },
           on(fn) { emit = fn; return () => {}; },
           async disconnect() {},
           async sendAndWait() {
-            await checkDeviceRegistration(fixture, tools ?? [],
+            await checkDeviceRegistration(t, fixture, tools ?? [],
               async (name, args) => JSON.parse(await tools.find(t => t.name === name).handler(args)));
             emit({ type: 'assistant.message', data: { content: 'done' } });
             emit({ type: 'session.idle', data: {} });
@@ -76,7 +76,7 @@ test('global Chief tools resolve the active session owner, no_tools does not reg
   assert.equal(command(), undefined);
   context.member.deviceCommandMode = 'readonly';
   assert.equal((await command().execute(drive)).ok, true);
-  assert.deepEqual(posts[0].payload, { velocity: 0.2, angularVelocity: 0, durationMs: 500, watchdogTimeoutMs: 500, minBatteryPct: 15 });
+  assert.deepEqual(posts[0].payload, { velocity: 0.2, angularVelocity: 0, durationMs: 1000, watchdogTimeoutMs: 500, minBatteryPct: 15 });
   assert.equal((await command().execute({ action: 'drive', payload: { velocity: 0.5 } })).code, 'DEVICE_INVALID_PARAMS');
   assert.equal(posts.length, 1);
   context.sessionId = 'other';
