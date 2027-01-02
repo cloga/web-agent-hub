@@ -96,6 +96,7 @@ test('static CSP guardrails, CSS tokens, and visible button contrast styles hold
 test('extractSpeechText preserves short inline English/UI terms while stripping fenced code, code expressions, paths, hashes, images, and URLs (#1609 #1620)', () => {
   for (const withMarkdownRender of [true, false]) {
     const HubPwaTts = loadPwaTtsModule({ withMarkdownRender });
+    const fakeWinPath = ['D:', 'example', 'repo', 'app.js'].join('\\');
     const markdown = [
       '第一段 **加粗** 和 [查看 `showApp()` 文档](HTTPS://EXAMPLE.TEST/secret?token=1) 及 [维基](https://en.wikipedia.org/wiki/Foo_(bar))。',
       '`StackChan` / `Camera` 两个固定分组显示 `0`，而按实际设备动态生成的 `Mobile Robot`（小车）分组直接不显示。',
@@ -104,7 +105,7 @@ test('extractSpeechText preserves short inline English/UI terms while stripping 
       '当 x < 10 且 y > 5 时，返回 true。',
       '第一条：latency < 200ms。',
       '第二条：请确认 timeout > 1000ms。',
-      '双反引号调用 ``privateCode(`nested`)``、表达式 `const x = a && b;`、带参调用 `secretFn(arg1, arg2)`、路径 `C:\\Users\\lochen\\repo\\app.js`、POSIX `/home/lochen/app/index.mjs`、哈希 `a86550f2db66f109f37916cf0249629125ac3154` 和工单 `wo_1798836884204_7d517d12` 都不朗读。',
+      `双反引号调用 \`\`privateCode(\`nested\`)\`\`、表达式 \`const x = a && b;\`、带参调用 \`secretFn(arg1, arg2)\`、路径 \`${fakeWinPath}\`、POSIX \`/home/example/app/index.mjs\`、哈希 \`a86550f2db66f109f37916cf0249629125ac3154\` 和工单 \`wo_1798836884204_7d517d12\` 都不朗读。`,
       '图片 ![架构图](https://img.example.test/a.png) 和裸链接 HTTPS://API.EXAMPLE.TEST/v1?x=1 以及 www.example.org/foo。',
       '> ~~~sh',
       '> echo quotedSecretToken',
@@ -136,7 +137,7 @@ test('extractSpeechText preserves short inline English/UI terms while stripping 
     assert.match(prose, /引用内正文保留/);
     assert.match(prose, /中间正文保留/);
     assert.match(prose, /尾段正文保留/);
-    assert.doesNotMatch(prose, /privateCode|secretFn|const x|Users|lochen|a86550f2|1798836884204|nestedPrivateCode|tildeSecret|quotedSecretToken|unterminatedSecret|must not leak|HTTPS?:\/\/|example\.test|example\.org|example\.com|wikipedia\.org/i);
+    assert.doesNotMatch(prose, /privateCode|secretFn|const x|example\/app|repo\\app|a86550f2|1798836884204|nestedPrivateCode|tildeSecret|quotedSecretToken|unterminatedSecret|must not leak|HTTPS?:\/\/|example\.test|example\.org|example\.com|wikipedia\.org/i);
 
     assert.equal(HubPwaTts.extractSpeechText('```js\nonlyCode()\n```'), '');
   }
