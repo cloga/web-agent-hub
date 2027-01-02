@@ -256,6 +256,45 @@ test('createListenModeController manages ambient, active window, passive skip, a
   assert.equal(ctrl.getState('dev-1').quietUntilWake, false);
 });
 
+test('listen-mode history counts actual transitions including standby edges, expires once, and stays bounded', () => {
+  let now = 1000;
+  const ctrl = createListenModeController({ nowImpl: () => now, activeWindowMs: 100 });
+  ctrl.enterActive('a');
+  ctrl.markReplied('a');
+  now += 100;
+  assert.equal(ctrl.getSummary().ambientExpiries, 1);
+  assert.equal(ctrl.getState('a').mode, 'ambient');
+  ctrl.enterPassive('a');
+  ctrl.enterStandby('a');
+  const event = { at: now, deviceId: 'a', from: 'passive', to: 'passive', standby: true, reason: 'voice_standby' };
+  now++;
+  ctrl.enterStandby('a');
+  assert.deepEqual(ctrl.getState('a'), {
+    mode: 'passive', remainingActiveMs: 0, passiveReason: 'voice_standby', quietUntilWake: true, standby: true,
+    updatedAt: now, lastTransition: event,
+  });
+  assert.equal(ctrl.shouldSkipAgentInPassive('a', '怎么退出待机模式'), true);
+  assert.equal(ctrl.shouldSkipAgentInPassive('a', '退出待机吧！'), false);
+  assert.equal(ctrl.getState('a').standby, false);
+  const { recentTransitions, ...summary } = ctrl.getSummary();
+  assert.deepEqual(summary, {
+    transitionsTotal: 5, standbyEntries: 1, activeEntries: 2, ambientExpiries: 1,
+    byMode: { active: 2, ambient: 1, passive: 2 }, devices: 1,
+  });
+  assert.deepEqual(recentTransitions.at(-2), event);
+  assert.equal(recentTransitions.at(-1).reason, 'wake_word');
+  for (let i = 0; i < 13; i++) {
+    ctrl.enterStandby('b');
+    ctrl.enterActive('b');
+  }
+  ctrl.clearDevice('b');
+  const bounded = ctrl.getSummary();
+  assert.equal(bounded.devices, 1);
+  assert.equal(bounded.transitionsTotal, 31);
+  assert.equal(bounded.recentTransitions.length, 20);
+  assert.ok(bounded.recentTransitions.every(({ deviceId }) => deviceId === 'b'));
+});
+
 test('createTurnTraceStore persists local 0600 JSONL with unlimited retention by default and summarizes by decision', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-turn-trace-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
@@ -660,8 +699,11 @@ test('createListenModeController fires onActiveExpire timer when active window e
   // Entering passive before expiry cancels pending timer
   ctrl.enterActive('dev-cancel');
   ctrl.enterPassive('dev-cancel', 'quiet_lock');
+  ctrl.enterActive('dev-standby-cancel');
+  ctrl.enterStandby('dev-standby-cancel');
   t.mock.timers.tick(120);
   assert.deepEqual(expired, ['dev-exp']);
+  assert.equal(ctrl.getState('dev-standby-cancel').standby, true);
 
   // Clearing device before expiry cancels pending timer
   ctrl.enterActive('dev-clear');

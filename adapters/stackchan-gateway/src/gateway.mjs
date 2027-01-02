@@ -322,6 +322,7 @@ export function createStackChanGateway(options = {}) {
     if (/^\/stage\/(?:camera-feed|media)\/[a-f0-9]{48}\./.test(stageStatus.url)) stageStatus.url = '';
     const localDevices = Array.from(devices.values()).map((d) => ({
       deviceId: d.id, mode: d.mode, pipelineMode: getDevicePipelineMode(d), pipelineModeOverride: d.pipelineModeOverride || null,
+      listenState: listenMode.getState(d.id),
       listening: d.listening, protocolVersion: d.protocolVersion ?? null, usesStackChanFrames: d.usesStackChanFrames ?? null,
       firmwareVersion: d.firmwareVersion || '', supportedEmotions: d.supportedEmotions ? Array.from(d.supportedEmotions) : [],
       audioFormat: d.audioFormat || '', audioSampleRate: d.audioSampleRate || 16000, audioFrameDurationMs: d.audioFrameDurationMs || 60,
@@ -349,7 +350,7 @@ export function createStackChanGateway(options = {}) {
       telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
       asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(), hardwareHealth: getHardwareHealthSnapshot(),
       cloudConnectivity: networkAlert.getState(),
-      turnTrace: turnTrace.getSummary?.(), ambientGate: ambientGate.getSummary?.(),
+      turnTrace: turnTrace.getSummary?.(), ambientGate: ambientGate.getSummary?.(), listenMode: listenMode.getSummary?.(),
       werewolf: werewolf.getState(), homework: homework.getState(), music: musicOutput.getStatus(), stage: stageStatus, cameraStream: cameraStream.getState(),
       doa: doaTelemetry.getHealthSnapshot({ devices, speakerGaze }),
       visionWatch: visionWatch.getState(),
@@ -552,13 +553,13 @@ export function createStackChanGateway(options = {}) {
     getLocalAudioSettings: () => ({ ...speakerProfiles.getPersistedSettings(), volume: sessionRouter.getVolume?.() != null }),
     getActivityState,
     getDiagnostics({ sections = 'all', logLimit = 15, asrLimit = 8 } = {}) {
-      const want = (key) => sections === 'all' || (Array.isArray(sections) && (sections.includes('all') || sections.includes(key)));
+      const want = (key) => sections === 'all' || sections === key || (Array.isArray(sections) && (sections.includes('all') || sections.includes(key)));
       const limit = diagnosticLimit(asrLimit, 8, 30);
       const result = { ok: true };
       if (want('summary')) Object.assign(result, {
         volume: getVolume(), lastDiagnostics: snapshotLastDiagnostics(),
         telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
-        turnTrace: turnTrace.getSummary(), ambientGate: ambientGate.getSummary(), cloudConnectivity: networkAlert.getState(),
+        turnTrace: turnTrace.getSummary(), ambientGate: ambientGate.getSummary(), listenMode: listenMode.getSummary?.(), cloudConnectivity: networkAlert.getState(),
       });
       if (want('audio')) Object.assign(result, { audioFrontend: audioFrontend.getStatus(), audioDiag: audioDiagSampler.getStatus() });
       if (want('asr')) Object.assign(result, {

@@ -4,7 +4,7 @@ import { classifyAmbientUtterance, isDirectedInterruption } from './ambientGate.
 import { hasEnrolledSpeakerProfiles } from './asrTurnDiagnostics.mjs';
 import { isExplicitWakeOrDirectCall } from './turnTrace.mjs';
 import { isPendingRecallAlias } from './pendingTurnRecovery.mjs';
-import { evaluatePreemptingCommandGate, isPreemptingCommand } from './preemptingCommandGate.mjs';
+import { evaluatePreemptingCommandGate, isEnteringPassiveListenMode, isPreemptingCommand, requiresFinalShortCommandEvidence } from './preemptingCommandGate.mjs';
 import { isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { markBargeInCapture } from './playbackBargeIn.mjs';
 import { parseLayer1VoiceCommand } from './voiceCommands.mjs';
@@ -39,8 +39,7 @@ export function classifyInterruption({ transcript, speakerMatch, sttResult, audi
     transcript, audio: audioMetrics, speakerProfiles, speakerMatch, speakerCount: sttResult?.speakerCount,
   })) return 'command_gate';
   // Short commands require final acoustic evidence, not an unstable ASR prefix.
-  if (partial && /^\p{Script=Han}{1,2}$/u.test(transcript.replace(/[\s\p{P}\p{S}]/gu, ''))
-      && (cmd.command === 'stop_speaking' || cmd.action === 'quiet_lock')) return 'short_command';
+  if (partial && requiresFinalShortCommandEvidence(cmd, transcript)) return 'short_command';
   if (isPreemptingCommand(cmd) || isPendingRecallAlias(transcript, cmd, musicActive())) return 'accept';
   if (isExplicitWakeOrDirectCall(transcript)) return 'accept';
   if (partial || !isDirectedInterruption(transcript)) return 'ambient';
@@ -101,7 +100,9 @@ export function createBargeInGate({
       grant?.partial(partial);
       if (classifyInterruption({ transcript: partial }, { ...context, partial: true }) === 'accept') {
         preempt();
-        if (interrupted && isExplicitWakeOrDirectCall(partial)) listenMode.enterActive(device.id);
+        if (interrupted && isExplicitWakeOrDirectCall(partial) && !isEnteringPassiveListenMode(context.parseCommand(device, partial))) {
+          listenMode.enterActive(device.id, 'wake_word');
+        }
       }
     }
     async function finish(reason = 'silence', meta) {

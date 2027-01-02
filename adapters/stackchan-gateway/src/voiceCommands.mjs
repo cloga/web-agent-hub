@@ -1,6 +1,6 @@
 import { normalizeSpeedPreset } from './speedPresets.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
-import { normalizeWakePrefix } from './turnTrace.mjs';
+import { normalizeWakePrefix, STANDBY_BUBBLE, STANDBY_EXIT_RE } from './turnTrace.mjs';
 import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
 import { stopVoiceContent } from './musicOutputControl.mjs';
 import { parseSmartHomeVoiceCommand, executeSmartHomeVoiceCommand } from './homeAssistant.mjs';
@@ -47,7 +47,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'new_phase', title: '开启新阶段', examples: Object.freeze(['新开对话', '换个话题', '开启新阶段']) }),
     Object.freeze({ id: 'switch_session', title: '切换会话', examples: Object.freeze(['切到总管', '切回默认', '切换到会话…']) }),
     Object.freeze({ id: 'stop_speaking', title: '立即打断', examples: Object.freeze(['闭嘴', '停一下', '别说了']) }),
-    Object.freeze({ id: 'listen_mode', title: '旁听/对话切换', examples: Object.freeze(['先别插嘴', '旁听模式', '继续聊']) }),
+    Object.freeze({ id: 'listen_mode', title: '待机/旁听/对话切换', examples: Object.freeze(['进入待机', '保持安静', '你好小智', '退出待机', '先别插嘴', '旁听模式', '继续聊']) }),
     Object.freeze({ id: 'media', title: '播放与点歌', examples: Object.freeze(['放首歌', '放一首周杰伦的晴天', '播放稻香', '暂停', '继续播放', '下一首', '停止播放']) }),
     Object.freeze({ id: 'smart_home', title: '智能家居控制', examples: Object.freeze(['关电视', '打开客厅的电视', '打开风扇', '关闭空气净化器', '打开客厅灯', '关闭卧室空调', '拉开客厅窗帘']) }),
     Object.freeze({ id: 'switch_speech_provider', title: '切换语音引擎', examples: Object.freeze(['切换语音到火山', '切换语音到Azure', '切换语音到自动']) }),
@@ -154,7 +154,7 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:先?别插嘴|不要插嘴|别搭话|别接话|旁听模式|进入旁听|开启旁听|只听不说|我们先吃饭|你先别插嘴)[呀啊吧哦啦。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'passive' };
     }
-    if (/^(?:退出旁听|关闭旁听|继续聊|可以说话了|正常模式|恢复对话)[呀啊吧哦啦。！？!?.]*$/u.test(cleaned)) {
+    if (STANDBY_EXIT_RE.test(cleaned) || /^(?:退出旁听|关闭旁听|继续聊|可以说话了|正常模式|恢复对话)[呀啊吧哦啦。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'active' };
     }
     if (/^(?:继续|继续播放|继续播报|接着播|接着说|恢复播放)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
@@ -212,6 +212,9 @@ export function parseLayer1VoiceCommand(transcript, {
     }
     if (homeworkActive && /^(?:休息一下|我要休息|休息一会儿|暂停写作业)[呀啊吧]*$/u.test(cleaned)) {
       return { matched: true, command: 'homework', type: 'homework', action: 'break' };
+    }
+    if (/^(?:进入待机|回到待机|待机模式|切到待机|待机|先休息|你先休息|去休息|休息吧|先?保持安静|(?:go\s+to\s+)?standby)[吧啦呀啊哦\p{P}\s]*$/iu.test(cleaned)) {
+      return { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'standby' };
     }
     if (homeworkActive && /^(?:继续写作业|回来写作业|开始下一轮)[呀啊吧]*$/u.test(cleaned)) {
       return { matched: true, command: 'homework', type: 'homework', action: 'resume' };
@@ -507,13 +510,31 @@ export async function executeLayer1VoiceCommand(cmd, {
         stage?.updateSubtitle?.({ author: 'StackChan (旁听)', text: quietBubble, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
         return true;
       }
-      if (cmd.action === 'passive') {
-        listenMode?.enterPassive?.(device?.id, 'voice_command');
-        await speakToDevice(device, '好，我先旁听不插嘴，叫我再聊。', { emotion: 'happy', signal });
+      if (cmd.action === 'standby' || cmd.action === 'passive') {
+        const standby = cmd.action === 'standby';
+        if (standby) {
+          if (typeof listenMode?.enterStandby === 'function') listenMode.enterStandby(device?.id, 'voice_standby');
+          else listenMode?.enterPassive?.(device?.id, 'voice_standby', { quietUntilWake: true });
+        } else {
+          listenMode?.enterPassive?.(device?.id, 'voice_command');
+        }
+        await speakToDevice(device, standby ? '好的，我先进入待机，有事叫你好小智就行。' : '好，我先旁听不插嘴，叫我再聊。', {
+          emotion: 'happy', signal, postState: 'passive',
+        });
+        if (signal?.aborted) return true;
+        if (isContinuousListen(device?.mode) && device?.conn?.readyState === 'open' && typeof resumeAutoListening === 'function') {
+          resumeAutoListening(device, { feedbackState: 'passive' });
+        } else {
+          hardwareCtrl?.setFeedbackState?.(device, 'passive');
+        }
+        if (standby) {
+          hardwareCtrl?.showScreenBubble?.(device, STANDBY_BUBBLE);
+          stage?.updateSubtitle?.({ author: 'StackChan (待机)', text: STANDBY_BUBBLE, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
+        }
         return true;
       }
       if (cmd.action === 'active') {
-        listenMode?.enterActive?.(device?.id);
+        listenMode?.enterActive?.(device?.id, 'voice_command');
         await speakToDevice(device, '好嘞，我回来了，你说吧。', { emotion: 'happy', signal });
         return true;
       }
@@ -614,7 +635,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     case 'voice_help': {
       const text = cmd.topic === 'voiceprint'
         ? '对我说「记住我的声音，我是你的名字」就能录入声纹；还可以说「开启声纹过滤」只听熟人，「关闭声纹过滤」或「清空声纹」。'
-        : '本地快口令：休息说「退下、休眠、晚安息屏、彻底关机」；重启设备说「重启机器人」，再说「确认重启」或「取消」，需登记家人声纹。生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；点歌说「放一首周杰伦的晴天、暂停、下一首」；控家电说「关电视、打开风扇、打开客厅灯、关闭空调」；声纹说「记住我的声音」；需要多想想直接说「认真想想…」；控制说「大声点、换个音色、看我、回正、新开对话、玩狼人杀」；摆拍说「一起拍照、茄子」；小游戏说「吃点东西」后说食物名或点屏幕，也可说「吃面包、喝点水、打个盹、变个魔术」。说「开启生日模式」或「今天是妹妹的生日」，许愿后说「吹」或点屏幕吹蜡烛。';
+        : '本地快口令：说「进入待机」保持收音，说「你好小智」或「退出待机」恢复对话；设备休眠说「退下、休眠、晚安、息屏」，关机说「彻底关机」；重启设备说「重启机器人」，再说「确认重启」或「取消」，需登记家人声纹。生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；点歌说「放一首周杰伦的晴天、暂停、下一首」；控家电说「关电视、打开风扇、打开客厅灯、关闭空调」；声纹说「记住我的声音」；需要多想想直接说「认真想想…」；控制说「大声点、换个音色、看我、回正、新开对话、玩狼人杀」；摆拍说「一起拍照、茄子」；小游戏说「吃点东西」后说食物名或点屏幕，也可说「吃面包、喝点水、打个盹、变个魔术」。说「开启生日模式」或「今天是妹妹的生日」，许愿后说「吹」或点屏幕吹蜡烛。';
       await speakToDevice(device, text, { emotion: 'happy', signal });
       return true;
     }

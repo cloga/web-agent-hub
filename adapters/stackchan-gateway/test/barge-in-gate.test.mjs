@@ -137,6 +137,7 @@ test('speaker and ambient vetoes precede preemption and provisional fragments ca
   const speakerProfiles = { identify() {}, getInfo: () => ({ profileCount: 1, gatePolicy: 'tag' }) };
   const stop = { transcript: 'STOP' };
   assert.notEqual(classifyInterruption(stop, { ...context, partial: true, speakerProfiles }), 'accept');
+  assert.equal(classifyInterruption({ transcript: '待机' }, { ...context, partial: true }), 'short_command');
   assert.notEqual(classifyInterruption({ ...stop, speakerMatch: { sticky: true } }, { ...context, speakerProfiles }), 'accept');
   assert.notEqual(classifyInterruption({ transcript: 'StackChan', speakerMatch: { shouldDrop: true } }, context), 'accept');
   const request = { transcript: 'NEW REQUEST' };

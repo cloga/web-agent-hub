@@ -76,9 +76,9 @@ Switch the robot's target Hub session at any time without restarting the service
 
 ## Voice Standby
 
-Say `你休息`, `去休息吧`, `先休息`, `休眠`, or `退下` as a standalone command. `晚安` and `息屏` also turn off the screen. Longer conversation and the homework break command `休息一下` do not put the robot into standby.
+Say `进入待机`, `先休息`, `保持安静`, or `standby`, with or without a wake-word prefix. The gateway briefly confirms, keeps the microphone and WebSocket open in continuous-listening modes, and skips background conversation. Say `你好小智` or `退出待机` to resume conversation. The homework break command `休息一下` remains separate.
 
-The gateway finishes the farewell, turns off the status LED, resets the head, and closes the audio connection without requesting another listen cycle. Say the device's wake word to start a new conversation and restore the screen brightness if it was turned off.
+Hardware sleep (`休眠`, `退下`, `晚安`, `息屏`) still closes the audio connection. `晚安` and `息屏` also turn off the screen. Gateway summary diagnostics report entries into active conversation, ambient listening, and passive listening, including a standby flag and the last 20 transitions.
 
 ## Feeding and playful voice interactions
 

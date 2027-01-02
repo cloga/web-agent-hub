@@ -83,6 +83,7 @@ test('tag mode blocks unverified preemption before effects or dispatch, includin
     ['安静', rejected, 'unclean_voiceprint:below_threshold'], ['旁听模式', mixed, 'unclean_voiceprint:mixed_speakers'],
     ['停止', { ...clean, sticky: true }, 'sticky_speaker'], ['休眠', { ...clean, multiSpeaker: true }, 'multi_speaker'],
     ['power off', { ...clean, profileId: 'p2' }, 'owner_mismatch'], ['清空声纹', { ...clean, profileId: '' }, 'owner_mismatch'],
+    ['小智，进入待机', { ...clean, profileId: 'p2' }, 'owner_mismatch'],
     ['关闭声纹过滤', null, 'unclean_voiceprint:missing_match'],
   ]) {
     const trace = await capture(text, { speaker, bargeIn: { kind: 'tts' } });
@@ -105,7 +106,7 @@ test('residual energy guard is independent of enrollment and excludes longer com
   for (const options of [{ profileCount: 0 }, { gatePolicy: 'off' }, {}]) {
     const { capture, device, listenMode, effects, prompts } = fixture(options);
     for (const metrics of [{ rawRmsDb: -34 }, { denoisedRmsDb: -36 }, { denoiseAttenuationDb: 8, denoisedRmsDb: -33 }]) {
-      for (const text of ['安静。', '停止']) {
+      for (const text of ['安静。', '停止', '待机']) {
         assert.equal((await capture(text, { metrics })).decisionReason, 'short_command_residual_noise');
       }
     }
