@@ -445,6 +445,6 @@ module.exports = {
   sanitizeCaptureUploadGrant,
   sanitizeCommandResultsInput,
   mergeCommandResults,
-  isCommandFresh, enqueueCommandState, heartbeatCommandState, recentRoverTraces,
+  isCommandFresh, enqueueCommandState, heartbeatCommandState, recentRoverTraces, liveTraces,
   findCommandResultInRecords,
 };

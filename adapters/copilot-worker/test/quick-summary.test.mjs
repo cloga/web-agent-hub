@@ -35,3 +35,21 @@ test('voice, direct and Chief use one fixed GET bound to the trusted session', a
     assert.equal(isToolAllowedUnderLocalEditPolicy(name, policy, { serverName: 'external' }), false);
   }
 });
+
+test('one tool avoids the gateway heavy-tools branch at the 45s deadline', async () => {
+  const { waitForVoiceTurnReply } = await import('../../stackchan-gateway/src/streamingTurnWait.mjs');
+  async function replay(names) {
+    const { reply } = await waitForVoiceTurnReply({
+      voiceBgHandoffMs: 45000, agentDispatchAt: Date.now() - 45001, speaker: { notifyTool() {} },
+      hubClient: {
+        async subscribeTurnDeltas(_, __, { onTool }) {
+          names.forEach((name, i) => onTool({ name, phase: 'finish', totalCount: i + 1, activeCount: 0 }));
+        },
+        async waitForTurnReply() { return { status: 'completed' }; },
+      },
+    });
+    return reply.status;
+  }
+  assert.equal(await replay(['list_devices', 'device_get_diagnostics', 'get_host_telemetry']), 'background_handoff');
+  assert.equal(await replay(['get_quick_summary']), 'completed');
+});

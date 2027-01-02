@@ -88,7 +88,7 @@ export const READONLY_DIAGNOSTIC_TOOLS = new Set(['inspect_host_readonly', 'read
 export const READONLY_CHIEF_TOOLS = new Set([
   'get_global_directory', 'list_repo_pull_requests', 'get_github_auth_status', 'list_projects',
   'ask_agents', 'get_task_status', 'read_session_reference', 'get_host_telemetry', 'read_memory_entries',
-  'read_a2a_payload', 'read_tool_output_slice',
+  'read_a2a_payload', 'read_tool_output_slice', 'get_quick_summary',
 ]);
 
 export function isReadonlyDiagnosticTool(name) {
@@ -111,6 +111,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'read_a2a_payload',
   'read_memory_entries',
   'get_host_telemetry',
+  'get_quick_summary',
   'request_model_escalation',
   'cloud_cost_get',
   'list_devices',

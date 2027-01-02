@@ -260,6 +260,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         ...(session.phaseProfile ? { phaseProfile: session.phaseProfile } : {}),
         workspacePath: session.workspacePath || undefined,
         member: { ...memberPayload, ...(phoneToolsEnabled && { phoneToolsEnabled }),
+          ...(isInteractiveSuperMasterSession(session) && effectiveExecutionMode !== 'no_tools' && { quickSummaryEnabled: true }),
           ...(interactiveChiefDevices && { screenPushEnabled: true, deviceCommandMode: effectiveExecutionMode }) },
         ...(isInteractiveSuperMasterSession(session) || isProjectCoordinator(session) ? { hubMemoryContext: true } : {}),
         ...(!isSuperMasterTurn && session.kind !== 'room' && !session.workOrderId && !session.targetWorkOrderId

@@ -146,7 +146,134 @@ test('six bounded sections: authorized aggregates only, partial PR outage, no ra
   assert.equal(s.work_orders_prs.pullRequests[0].status, 'unavailable');
   await request({ preset: 'all' });
   assert.equal(fetch.mock.callCount(), 2);
-  assert.equal(read.mock.callCount(), 2);
+  assert.equal(read.mock.callCount(), 1, 'healthy sibling sections stay warm during a PR outage');
   assert.equal((await request({ preset: 'device_health' }, 'm1')).jsonBody.sections.device_health.devices
     .find(d => d.deviceId === 'd1').voiceprints.profileCount, 1);
+});
+
+test('LRU, expiry, role isolation and races with committed mutations', async () => {
+  const { summaryCache } = require('../src/lib/quickSummaryCache');
+  const store = new MemoryStore();
+  const cache = summaryCache(store);
+  const read = (id, now = 0, role = 'family') => cache.read([id, role], 'device_health', now, () => ({ sectionStatus: 'ok' }));
+  for (let n = 0; n < 128; n++) await read(n);
+  assert.equal((await read(0, 1)).hit, true);
+  assert.equal((await read(0, 1, 'owner')).hit, false);
+  assert.equal((await read(1, 2)).hit, false);
+  assert.equal((await read(0, 9999)).hit, true);
+  assert.equal((await read(0, 10000)).hit, false);
+  const pending = Promise.withResolvers();
+  const stale = cache.read([0, 'family'], 'device_health', 20000, () => pending.promise);
+  await store.saveDeviceRegistry(undefined, { devices: {} });
+  pending.resolve({ sectionStatus: 'ok' });
+  await stale;
+  assert.equal((await read(0, 20001)).hit, false);
+});
+
+test('store writes invalidate their section, upstream failures retry, scope changes reject a formerly visible device', async t => {
+  const { store, request } = fixture(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]));
+  const section = async (preset, filters = {}) => (await request({ preset, ...filters })).jsonBody;
+  for (const [name, write] of [
+    ['session_stats', () => store.appendTelemetryTurn({ sessionId: 's1', finishReason: 'completed' })],
+    ['device_health', () => store.saveDeviceRegistry(undefined, { devices: {} })],
+    ['disconnect_trace', () => store.upsertHost({ hostId: 'h1', lastSeenAt: stamp() })],
+    ['work_orders_prs', () => store.createWorkOrder('s1', { workOrderId: 'w2', status: 'running' })],
+    ['work_orders_prs', () => store.mutateWorkOrder('s1', 'w2', () => ({ patch: { status: 'blocked' } }))],
+  ]) {
+    await section(name);
+    assert.equal((await section(name)).cache.hit, true, name);
+    await write();
+    assert.equal((await section(name)).cache.hit, false, name);
+  }
+  t.mock.method(store, 'getDeviceRegistry', async () => { throw Error(marker); }, { times: 1 });
+  const mixed = { sections: 'device_health,session_stats', deviceId: 'd1' };
+  const failed = (await request(mixed)).jsonBody;
+  assert.equal(failed.sections.device_health.sectionStatus, 'unavailable');
+  assert.equal(failed.sections.session_stats.turns, 1);
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_FIXTURE/);
+  assert.equal((await request(mixed)).jsonBody.sections.device_health.sectionStatus, 'ok');
+  store.listAgentNodes = async () => [{ agentId: 'h1', allowedMembers: [] }];
+  assert.equal((await request(mixed)).jsonBody.sections.device_health.sectionStatus, 'forbidden');
+});
+
+test('hidden repositories are never fetched; CI bound to exact head, not inferred from missing checks', async t => {
+  const { request } = fixture(t);
+  const sha = 'a'.repeat(40);
+  const calls = [];
+  const repo = 'fixture/visible';
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    if (url.includes('/check-runs')) return Response.json({ total_count: 0, check_runs: [] });
+    return Response.json([{ number: 4, state: 'open', draft: false, title: marker, updated_at: stamp(),
+      html_url: `https://github.com/${repo}/pull/4`, base: { ref: 'main', repo: { full_name: repo } },
+      head: { ref: marker, sha } }]);
+  });
+  const read = async repo => (await request({ preset: 'work_orders_prs', repo })).jsonBody.sections.work_orders_prs;
+  assert.equal((await read('fixture/hidden')).sectionStatus, 'forbidden');
+  assert.equal(calls.length, 0);
+  const result = await read(repo);
+  assert.equal(result.sectionStatus, 'ok');
+  assert.equal(result.pullRequests[0].items[0].ciStatus, 'unknown');
+  assert.equal(result.pullRequests[0].items[0].headSha, sha);
+  assert.ok(calls[1].includes(`/commits/${sha}/check-runs`));
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_FIXTURE/);
+});
+
+test('strict byte limit preserves parseable status for every selected section on cold and warm reads', async t => {
+  const { store, request } = fixture(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]));
+  const { value: { devices: { d1 } } } = await store.getDeviceRegistry();
+  store.getDeviceRegistry = async () => ({ value: { devices: Object.fromEntries(Array.from({ length: 10 }, (_, i) =>
+    [i, { ...d1, deviceId: `${i}${'x'.repeat(74)}` }])) } });
+  const [host] = await store.listHosts();
+  store.listHosts = async () => Array.from({ length: 10 }, (_, i) => ({ ...host, hostId: `h${i}` }));
+  for (const hit of [false, true]) {
+    const { jsonBody } = await request({ preset: 'all' }, 'm1');
+    assert.equal(jsonBody.truncated, true);
+    assert.equal(jsonBody.cache.hit, hit);
+    assert.ok(Buffer.byteLength(JSON.stringify(jsonBody)) <= 5800);
+    assert.equal(Object.keys(jsonBody.sections).length, 6);
+    assert.ok(Object.values(jsonBody.sections).every(s => s.sectionStatus === 'ok'));
+  }
+});
+
+test('synthetic three sequential reads vs cold/warm one-call bridge: timings, bytes and store reads', async t => {
+  const { buildQuickSummaryTool } = await import('../../adapters/shared/bridge/quick-summary.mjs');
+  const { request, store } = fixture(t);
+  const read = t.mock.method(store, 'getDeviceRegistry');
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let calls = 0;
+  const tool = buildQuickSummaryTool({
+    async _hubApiRequest(method, path) {
+      calls++;
+      await delay(5);
+      const params = new URLSearchParams(path.split('?')[1]);
+      const { jsonBody } = await request(Object.fromEntries(params), 'h1');
+      return { ok: true, data: jsonBody };
+    },
+  }, { sessionId: 's1' });
+  const sections = ['device_health', 'disconnect_trace', 'voice_e2e'];
+  const measure = async (label, inputs) => {
+    const start = performance.now();
+    const before = read.mock.callCount();
+    calls = 0;
+    let bytes = 0;
+    for (const input of inputs) {
+      const data = await tool.execute(input);
+      assert.ok(Object.values(data.sections).every(s => s.sectionStatus === 'ok'));
+      assert.equal(data.cache.hit, label === 'warm');
+      bytes += Buffer.byteLength(JSON.stringify(data));
+    }
+    const ms = performance.now() - start;
+    const reads = read.mock.callCount() - before;
+    t.diagnostic(`${label}: ${calls} calls, ${reads} registry reads, ${ms.toFixed(2)} ms, ${bytes} bytes`);
+    return { calls, bytes, reads };
+  };
+  const baseline = await measure('sequential', sections.map(preset => ({ preset })));
+  const cold = await measure('cold', [{ sections }]);
+  const warm = await measure('warm', [{ sections }]);
+  assert.deepEqual([baseline.calls, cold.calls, warm.calls], [3, 1, 1]);
+  assert.deepEqual([baseline.reads, cold.reads, warm.reads], [3, 1, 0]);
+  assert.ok(cold.bytes < baseline.bytes);
 });

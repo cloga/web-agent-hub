@@ -2,6 +2,7 @@ const MAX_SUMMARY_CHARS = 200;
 const MAX_PROMPT_CHARS = 8000;
 const APPROVAL_PREVIEW_CHARS = 360;
 import { buildDeviceSensoryTools } from './device-tools.mjs';
+import { buildQuickSummaryTool } from './quick-summary.mjs';
 import { buildHumanDecisionTools } from './decision-tools.mjs';
 import { buildAskHostReadonlyTool } from './host-readonly-ask.mjs';
 import { buildReadHostActionResultTool, buildRunHostActionTool } from './host-action.mjs';
@@ -489,6 +490,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
     tools.push(...buildHumanDecisionTools(bridge, { sessionId, turnId, onTool }));
   }
   tools.push(buildReadSessionReferenceTool(bridge, { sessionId, onTool }));
+  tools.push(buildQuickSummaryTool(bridge, { sessionId, signal, onTool }));
   tools.push(buildReadA2aPayloadTool(bridge, { sessionId, signal, onTool }));
   if (typeof buildGetHostTelemetryTool === 'function') {
     tools.push(buildGetHostTelemetryTool(bridge, { sessionId, onTool }));
