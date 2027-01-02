@@ -21,6 +21,7 @@ import { isAdoMcpTool, isBuiltinReadTool, isReadonlyDiagnosticTool, isRestricted
 import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
 import { buildDshAttachmentBlocks, deliverDshSteer } from './promptBlocks.mjs';
 import { createHubToolRegistry, resolveAgentToolsService } from './hubToolRegistry.mjs';
+import { disposeAgentHandles, getLegacyHandleOwner, trackPersistentOpen } from './agentHandles.mjs';
 import { createDshSubagentCatalogCache, createDshSubagentObserver } from './subagentProgress.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
@@ -491,8 +492,8 @@ function parseModelSelection(requestedModel, fallbackSelection, requestedReasoni
   });
 }
 
-export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
-  const handles = new Map(); // dshSessionId -> AgentHandle
+export function createCordisRunner(ctx, { modelContextLimits = null, sharedHandles } = {}) {
+  const handles = sharedHandles instanceof Map ? sharedHandles : new Map(); // dshSessionId -> AgentHandle
   const activeByDshSession = new Map(); // dshSessionId -> { sessionId, turnId, member }
   const activeByQueueKey = new Map(); // queueKey -> { agent, signal, isSuperMasterAsk }
   const hubToolRegistry = createHubToolRegistry({
@@ -507,15 +508,15 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
   const subagentCatalogCache = createDshSubagentCatalogCache();
   const asksLifetime = new AbortController();
   const activeAsks = new Set();
+  const openingAgents = new Set();
   const releaseCopilotSchemaHook = installCopilotToolSchemaSanitizer(ctx);
 
   const unsubDisposed = ctx.on('agent/disposed', ({ agent } = {}) => {
     const id = resolveAgentSessionId(agent);
     if (!id) return;
     const handle = handles.get(id);
-    if (handle && handle.agent === agent) {
-      handles.delete(id);
-    }
+    if (handle && handle.agent !== agent) return; // Late event for a replaced agent.
+    if (handle) handles.delete(id);
     hubToolRegistry.disposeSession(id, { agent, disposeTracked: false });
     appliedPermissions.delete(id);
   });
@@ -733,20 +734,16 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
       return activeByDshSession.get(dshSessionId) || null;
     },
 
-    async dispose() {
-      asksLifetime.abort(new Error('DSH ask runner stopped.'));
-      const askTurns = [...activeAsks];
+    async dispose({ preserveSharedHandles = false } = {}) {
+      asksLifetime.abort(new Error('DSH runner stopped.'));
       if (typeof unsubDisposed === 'function') unsubDisposed();
       releaseCopilotSchemaHook?.();
-      const pending = Array.from(handles.values());
-      handles.clear();
       activeByDshSession.clear();
       activeByQueueKey.clear();
+      await Promise.allSettled([...activeAsks, ...openingAgents]);
       appliedPermissions.clear();
       hubToolRegistry.disposeAll();
-      await Promise.allSettled(
-        [...pending.map((h) => (typeof h.dispose === 'function' ? h.dispose() : Promise.resolve())), ...askTurns],
-      );
+      if (!preserveSharedHandles) await disposeAgentHandles(handles);
     },
 
     async listMcpServers() {
@@ -872,7 +869,8 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
         return cleanup;
       };
       const open = async () => {
-        const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isEphemeralTurn,
+        asksLifetime.signal.throwIfAborted();
+        const opening = openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isEphemeralTurn,
           trackPrompt ? signal : undefined, {
             reasoningEffort: normalizedReasoningEffort,
             useHostDefaultModel,
@@ -880,8 +878,8 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
             isExternalSession,
             onSettingsApplied: (settings) => { appliedSettings = settings; },
           });
-        if (!isEphemeralTurn) return opened;
-        askHandle = opened;
+        if (!isEphemeralTurn) return trackPersistentOpen(opening, openingAgents, asksLifetime.signal);
+        askHandle = await opening;
         if (typeof askHandle.dispose !== 'function') throw new Error('DSH ephemeral turn requires a disposable AgentHandle.');
         if (signal?.aborted) {
           await disposeAsk();
@@ -1371,7 +1369,8 @@ export function startRuntime(ctx, opts = {}) {
     specificKey: 'DSH_HUB_RELAY_ONLY',
   });
   const modelContextLimits = new Map();
-  const runner = createCordisRunner(ctx, { modelContextLimits });
+  const legacyOwner = getLegacyHandleOwner(opts);
+  const runner = createCordisRunner(ctx, { modelContextLimits, sharedHandles: legacyOwner?.handles ?? opts.sharedHandles });
   // Cordis has no verified per-turn child-env seam; shared prompts scope Azure/GitHub commands without mutating process.env.
   const bridge = new WebAgentHubBridge({
     hubUrl,
@@ -1567,7 +1566,8 @@ export function startRuntime(ctx, opts = {}) {
   };
 
   let stopped = false;
-  const stop = async () => {
+  if (legacyOwner) legacyOwner.users++;
+  const stop = async ({ preserveSharedHandles = false } = {}) => {
     if (stopped) return;
     stopped = true;
     try { sleepInhibitor.stop(); } catch {}
@@ -1576,7 +1576,8 @@ export function startRuntime(ctx, opts = {}) {
     if (typeof offQuestions === 'function') try { offQuestions(); } catch {}
     if (!sharedSessionMap) dshToHubSession.clear();
     try { bridge.stop(); } catch {}
-    await runner.dispose().catch(() => {});
+    await runner.dispose({ preserveSharedHandles: preserveSharedHandles || Boolean(legacyOwner) }).catch(() => {});
+    if (legacyOwner && --legacyOwner.users === 0 && !preserveSharedHandles) await disposeAgentHandles(legacyOwner.handles);
   };
 
   const drain = (onDrained) => {

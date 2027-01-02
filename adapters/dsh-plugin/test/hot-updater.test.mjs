@@ -7,6 +7,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { buildDshPluginRelease } from '../scripts/build-release.mjs';
+import { startRuntime, toDshSessionId, WebAgentHubBridge } from '../src/runtime.mjs';
 import {
   DSH_PLUGIN_BUNDLE_FORMAT,
   DSH_PLUGIN_MANIFEST_FORMAT,
@@ -433,6 +434,206 @@ test('DshHotUpdater: respects minShellVersion gate, DSH_HUB_AUTO_UPDATE=0, DSH_H
     await updater.stop().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+function createDrainFixture(t, { legacyShell = false } = {}) {
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-drain-handles-'));
+  const ctx = createTrackingCtx();
+  const emit = (name, ...args) => {
+    for (const fn of ctx.listeners.get(name) || []) fn(...args);
+  };
+  const live = new Map();
+  const submitted = new Map();
+  ctx.agents = {
+    get: (id) => live.get(id)?.agent,
+    async create({ sessionId: id, setup }) {
+      let idle;
+      const tools = new Map();
+      const agent = {
+        id, session: { id },
+        ctx: { tools: {
+          get: (name) => tools.get(name),
+          register(spec) { tools.set(spec.name, spec); return () => tools.delete(spec.name); },
+        } },
+        followup() {
+          idle = Promise.withResolvers();
+          submitted.get(id).resolve(handle);
+        },
+        whenIdle: () => idle.promise,
+      };
+      const handle = {
+        agent, disposals: 0,
+        finish(text) {
+          if (!idle) return;
+          if (text) emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text } } });
+          const reason = text ? { kind: 'completed' } : { kind: 'aborted', reason: { kind: 'disposed' } };
+          emit('session/event', agent.session, { type: 'turn/end', data: { reason } });
+          idle.resolve();
+          idle = null;
+        },
+        async dispose() {
+          this.disposals++;
+          this.finish();
+          live.delete(id);
+          emit('agent/disposed', { agent });
+        },
+      };
+      await setup?.(agent.ctx, agent);
+      live.set(id, handle);
+      return handle;
+    },
+  };
+  // Exercise the real runtime, runner and bridge drain callback without a network connection.
+  t.mock.method(WebAgentHubBridge.prototype, 'start', async () => {});
+  const start = legacyShell ? (context, { sharedHandles, ...opts }) => {
+    const runtime = startRuntime(context, opts);
+    return { ...runtime, stop: () => runtime.stop() };
+  } : startRuntime;
+  const updater = new DshHotUpdater({
+    ctx, runtimeDir, logger: ctx.logger, shellVersion: '1.0.0', autoUpdate: false, byTurnDrain: true,
+    startBaselineRuntime: start, importModule: async () => ({ startRuntime: start }),
+    buildRuntimeOptions: () => ({ env: {}, preventSleep: false }),
+  });
+  updater.start();
+  t.after(async () => {
+    await updater.stop();
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
+  async function begin(sessionId, turnId) {
+    const { runner, bridge, version } = updater.currentRuntime;
+    const sent = Promise.withResolvers();
+    submitted.set(toDshSessionId(sessionId), sent);
+    bridge.activeSessionTurns.set(sessionId, { sessionId, turnId });
+    let reply = '';
+    const result = runner.runTurn({
+      sessionId, turnId, prompt: 'test', isVoiceTurn: sessionId === 'S_voice', signal: new AbortController().signal,
+      hubTools: [{ name: 'probe', execute: async () => version }],
+      onDelta: (text) => { reply += text; },
+    }).then(() => reply).finally(() => {
+      bridge.activeSessionTurns.delete(sessionId);
+      bridge._checkDrainComplete();
+    });
+    return { handle: await Promise.race([sent.promise, result]), result };
+  }
+  async function swap() {
+    updater.pendingUpdate = {
+      version: '2.0.0', sha256: 'b'.repeat(64), releaseDir: runtimeDir,
+      entryRel: 'runtime.mjs', entryPath: path.join(runtimeDir, 'runtime.mjs'),
+    };
+    return updater.applyPendingUpdate();
+  }
+  return { ctx, updater, begin, swap, emit, live };
+}
+
+test('DshHotUpdater: draining a work order cannot dispose the in-flight voice agent on the successor', async (t) => {
+  const { ctx, updater, begin, swap, emit, live } = createDrainFixture(t);
+  const v1 = updater.currentRuntime;
+  const warm = await begin('S_voice', 'warm');
+  warm.handle.finish('ready');
+  assert.equal(await warm.result, 'ready');
+  const work = await begin('S_wo', 'slow');
+  assert.equal((await swap()).drained, true);
+  assert.deepEqual([...updater.drainingSessions], ['S_wo']);
+  const voice = await begin('S_voice', 'reply');
+  assert.equal(voice.handle, warm.handle);
+  const { agent } = voice.handle;
+  emit('agent/disposed', { agent: { id: agent.id } }); // Late event for a different agent with the same id.
+  work.handle.finish('done');
+  await work.result;
+  assert.equal(v1.bridge.stopped, true);
+  assert.equal(ctx.listeners.get('agent/disposed').size, 1);
+  assert.equal(await agent.ctx.tools.get('probe').execute({}), '2.0.0');
+  voice.handle.finish('v2 reply');
+  assert.equal(await voice.result, 'v2 reply');
+  assert.equal(voice.handle.disposals, 0);
+  assert.equal(updater.sharedHandles.get(agent.id), voice.handle);
+  await updater.stop();
+  assert.equal(voice.handle.disposals, 1);
+  assert.equal(work.handle.disposals, 1);
+  assert.equal(agent.ctx.tools.get('probe'), undefined);
+  assert.equal(ctx.totalListeners(), 0);
+  assert.equal(updater.sharedHandles.size, 0);
+  assert.equal(live.size, 0);
+});
+
+test('DshHotUpdater: rollback hands off handles and shutdown reclaims both current and draining agents once', async (t) => {
+  const { ctx, updater, begin, swap, live } = createDrainFixture(t);
+  const work = await begin('S_wo', 'slow');
+  assert.equal((await swap()).drained, true);
+  const warm = await begin('S_voice', 'before-rollback');
+  warm.handle.finish('ready');
+  await warm.result;
+  await updater._rollbackBrokenRelease({ sha256: updater.activeSha256, version: '2.0.0', reason: 'fixture' });
+  assert.equal(updater.activeSource, 'baseline');
+  assert.equal(warm.handle.disposals, 0);
+  const next = await begin('S_voice', 'after-rollback');
+  assert.equal(next.handle, warm.handle);
+  next.handle.finish('restored');
+  assert.equal(await next.result, 'restored');
+  const aborted = assert.rejects(work.result, /DSH turn aborted: disposed/);
+  await updater.stop();
+  await aborted;
+  assert.equal(work.handle.disposals, 1);
+  assert.equal(warm.handle.disposals, 1);
+  assert.equal(live.size, 0);
+  assert.equal(ctx.totalListeners(), 0);
+});
+
+test('DshHotUpdater: downloaded runtimes also share handles on a shell with only the session map', async (t) => {
+  const { updater, begin, swap, live } = createDrainFixture(t, { legacyShell: true });
+  const work = await begin('S_wo', 'slow');
+  assert.equal((await swap()).drained, true);
+  work.handle.finish('done');
+  await work.result;
+  assert.equal(work.handle.disposals, 0);
+  const next = await begin('S_wo', 'again');
+  assert.equal(next.handle, work.handle);
+  next.handle.finish('reused');
+  await next.result;
+  await updater.stop();
+  assert.equal(work.handle.disposals, 1);
+  assert.equal(live.size, 0);
+});
+
+test('DshHotUpdater: shutdown joins a timed-out drainer still waiting for a pending create', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { ctx, updater, begin, swap, live } = createDrainFixture(t);
+  const created = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const create = ctx.agents.create;
+  ctx.agents.create = async (opts) => {
+    const handle = await create(opts);
+    created.resolve(handle);
+    await release.promise;
+    return handle;
+  };
+  const turn = begin('S_pending', 'opening');
+  const handle = await created.promise;
+  updater.drainTimeoutMs = 50;
+  assert.equal((await swap()).drained, true);
+  t.mock.timers.tick(50);
+  assert.equal(updater.drainingRuntimes.size, 0);
+  const stopped = updater.stop();
+  release.resolve();
+  await stopped;
+  assert.equal(handle.disposals, 1);
+  assert.equal(live.size, 0);
+  await assert.rejects(turn, /stopped/);
+  assert.equal(ctx.totalListeners(), 0);
+});
+
+test('DshHotUpdater: a failed rollback with no successor releases idle agents', async (t) => {
+  const { updater, begin, swap, live } = createDrainFixture(t);
+  const warm = await begin('S_voice', 'warm');
+  warm.handle.finish('ready');
+  await warm.result;
+  assert.equal((await swap()).updated, true);
+  assert.equal(warm.handle.disposals, 0);
+  updater.startBaselineRuntime = () => { throw new Error('no baseline'); };
+  await assert.rejects(updater._rollbackBrokenRelease({ sha256: updater.activeSha256, version: '2.0.0', reason: 'fixture' }), /no baseline/);
+  assert.equal(warm.handle.disposals, 1);
+  assert.equal(live.size, 0);
+  assert.equal(updater.sharedHandles.size, 0);
 });
 
 test('DshHotUpdater: by-turn drain starts new runtime immediately while old runtime finishes in-flight turns and releases draining session', async () => {
