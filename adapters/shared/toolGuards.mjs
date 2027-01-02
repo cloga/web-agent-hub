@@ -2,6 +2,7 @@
 // - PostToolUse: secret redaction + head/tail truncation for oversized tool output.
 // - PreToolUse: conservative anti-pager rewrite for shell `git` read commands.
 // Shared host adapters import this module; see each runner for runtime-specific hook seams.
+import { configureToolMeter, observeToolOutput } from './contextFootprint.mjs';
 
 export const DEFAULT_TOOL_OUTPUT_MAX_CHARS = 64_000;
 export const VOICE_TOOL_OUTPUT_MAX_CHARS = 12_000;
@@ -90,10 +91,15 @@ export function resolveToolGuardConfig(env = process.env, { isVoiceTurn = false,
   const spill = toolContext?.spill && parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_SPILL, true) ? toolContext.spill : null;
   const maxChars = parseMaxCharsEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_MAX_CHARS, spill ? 16_000 : DEFAULT_TOOL_OUTPUT_MAX_CHARS);
   const voiceMax = parseMaxCharsEnv(env?.WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS, spill ? 6000 : VOICE_TOOL_OUTPUT_MAX_CHARS);
+  const maxOutputChars = isVoiceTurn && voiceMax ? Math.min(voiceMax, maxChars || Infinity) : maxChars;
+  configureToolMeter(toolContext?.metrics, {
+    isVoiceTurn, spill, maxOutputChars, optIn: env?.WEB_AGENT_HUB_VOICE_SLIM_TOOL_OUTPUT === '1',
+  });
   return {
-    ...(spill ? { spill, metrics: toolContext.metrics } : {}),
+    ...(spill ? { spill } : {}),
+    ...(toolContext?.metrics ? { metrics: toolContext.metrics } : {}),
     redactOutput: Boolean(toolContext || isVoiceTurn) || parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_REDACT, false),
-    maxOutputChars: isVoiceTurn && voiceMax ? Math.min(voiceMax, maxChars || Infinity) : maxChars,
+    maxOutputChars,
     ...(isVoiceTurn ? { isVoiceTurn: true } : {}),
     inputGuard: parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_INPUT_GUARD, true),
   };
@@ -192,6 +198,7 @@ export function guardToolOutput(text, config = resolveToolGuardConfig()) {
   let truncated = false;
   let omittedChars = 0;
   const maxChars = config?.maxOutputChars ?? DEFAULT_TOOL_OUTPUT_MAX_CHARS;
+  const rawChars = current.length;
   let spill;
   if (maxChars > 0 && current.length > Math.max(maxChars, MIN_POSITIVE_OUTPUT_MAX_CHARS)) {
     spill = config?.spill?.saveRedacted(current);
@@ -204,6 +211,7 @@ export function guardToolOutput(text, config = resolveToolGuardConfig()) {
     truncated = t.truncated;
     omittedChars = t.omittedChars;
   }
+  observeToolOutput(config?.metrics, rawChars, current);
   return {
     text: current,
     changed: redactedCount > 0 || truncated,

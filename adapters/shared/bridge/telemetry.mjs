@@ -2,6 +2,7 @@
 // runtime metric tracking, and fire-and-forget beacon delivery for both adapters.
 // Never includes prompt text, assistant replies, or tool arguments/outputs.
 import { safeToolIdentifier } from '../tool-telemetry.mjs';
+import { contextFootprint } from '../contextFootprint.mjs';
 
 const MAX_TOKEN_COUNT = 1e9;
 const DEFAULT_BEACON_TIMEOUT_MS = 5000;
@@ -302,6 +303,7 @@ export function buildTurnTelemetryPayload(ctx = {}) {
       totalMs,
     },
     tokenUsage: normalizeTokenUsage(ctx.tokenUsage || tel.tokenUsage),
+    contextFootprint: contextFootprint(tel.contextFootprint),
     toolSummary,
     compactionCount: safeInt(tel.compactionCount) ?? 0,
     compactionTokensRemoved: safeInt(tel.compactionTokensRemoved) ?? 0,

@@ -15,13 +15,11 @@ import {
   sanitizeRelayHttpUrl,
 } from './relayHistory.mjs';
 import { emitTurnTelemetryBeacon, extractSessionUsage, telemetryModelId } from './telemetry.mjs';
+import { observeTurnInput, preparedFootprint } from '../contextFootprint.mjs';
 
 export {
-  buildRelayReasoningMeta,
-  sanitizeBridgeCitations,
-  sanitizeBridgeExternalArtifacts,
-  sanitizeRelayAdapterLabel,
-  sanitizeRelayHttpUrl,
+  buildRelayReasoningMeta, sanitizeBridgeCitations, sanitizeBridgeExternalArtifacts,
+  sanitizeRelayAdapterLabel, sanitizeRelayHttpUrl,
 };
 
 const VALID_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
@@ -204,6 +202,7 @@ export const relayMethods = {
   },
 
   _recordRelayUserPrompt(sessionId, turnId, payload) {
+    observeTurnInput(this.activeTurns?.get(turnId), payload);
     if (!this._isRelayOnlyTurn(payload, sessionId)) return;
     const existing = this._relayHistory?.get(sessionId);
     if (turnId && Array.isArray(existing) && existing.some((m) => m && m.role === 'user' && m.turnId === turnId)) {
@@ -633,6 +632,7 @@ export const relayMethods = {
     mainWorkOrderReceiptFields,
     turnTrace,
   }) {
+    turnTelemetry.contextFootprint ??= preparedFootprint(activeState?.signal);
     const citations = sanitizeBridgeCitations(result?.citations);
     const externalArtifacts = sanitizeBridgeExternalArtifacts(result?.externalArtifacts);
     const enrichmentFields = {

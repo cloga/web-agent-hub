@@ -3,6 +3,7 @@ const MAX_PROMPT_CHARS = 8000;
 const APPROVAL_PREVIEW_CHARS = 360;
 import { buildDeviceSensoryTools } from './device-tools.mjs';
 import { buildQuickSummaryTool } from './quick-summary.mjs';
+import { observeDirectSchemas } from '../contextFootprint.mjs';
 import { buildHumanDecisionTools } from './decision-tools.mjs';
 import { buildAskHostReadonlyTool } from './host-readonly-ask.mjs';
 import { buildReadHostActionResultTool, buildRunHostActionTool } from './host-action.mjs';
@@ -495,7 +496,9 @@ export function buildOrdinaryDirectChatTools(bridge, {
   if (typeof buildGetHostTelemetryTool === 'function') {
     tools.push(buildGetHostTelemetryTool(bridge, { sessionId, onTool }));
   }
-  return member?.role === 'owner' ? tools : tools.filter((tool) => tool.name !== 'cloud_cost_get');
+  const visible = member?.role === 'owner' ? tools : tools.filter((tool) => tool.name !== 'cloud_cost_get');
+  observeDirectSchemas(signal, visible, executionMode);
+  return visible;
 }
 
 export function buildReadSessionReferenceTool(bridge, {

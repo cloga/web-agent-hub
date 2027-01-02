@@ -1,4 +1,6 @@
 import { withAbortSignal } from './abortable.mjs';
+import { bindTurnMeter } from './contextFootprint.mjs';
+import { presentVoiceResult } from './voiceToolOutput.mjs';
 
 // Scheduling only, never authorization. Unknown tools and side effects are barriers.
 const INDEPENDENT_READS = new Set([
@@ -33,6 +35,7 @@ function readKey(name, args) {
 }
 
 export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READONLY_TOOL_CONCURRENCY, signal, metrics } = {}) {
+  const meter = bindTurnMeter(metrics, signal);
   const n = typeof concurrency === 'string' && concurrency.trim() ? Number(concurrency) : concurrency;
   const cap = Number.isFinite(n) ? Math.max(1, Math.min(8, Math.floor(n))) : 4;
   const flights = new Map();
@@ -62,7 +65,15 @@ export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READO
     completed.clear();
   }
 
-  function execute({ name, args = {}, run, dependsOn = [] }) {
+  function execute(call) {
+    const result = schedule(call);
+    // Cache the original, not a pointer that can expire on LRU eviction.
+    return meter?.guard?.optIn
+      ? result.then(value => presentVoiceResult(meter, metrics, call.name, call.args, value))
+      : result;
+  }
+
+  function schedule({ name, args = {}, run, dependsOn = [] }) {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const read = INDEPENDENT_READS.has(name) && !dependsOn.length;
     if (!read) invalidate();
