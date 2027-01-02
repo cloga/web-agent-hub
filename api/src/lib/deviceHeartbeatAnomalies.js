@@ -28,8 +28,8 @@ function sanitizeBoundedNonNegInt(raw, max = 1_000_000_000) {
   return Math.min(max, Math.floor(num));
 }
 
-const ALLOWED_RETIREMENT_STATES = new Set(['draining', 'retained', 'retiring', 'restarting', 'retired', 'reclaimed']);
-const ALLOWED_RETIREMENT_POLICIES = new Set(['preserve', 'restart']);
+const ALLOWED_RETIREMENT_STATES = new Set(['draining', 'retained', 'retiring', 'migrating', 'restarting', 'retired', 'reclaimed']);
+const ALLOWED_RETIREMENT_POLICIES = new Set(['preserve', 'idle_migrate', 'restart']);
 const ALLOWED_ROLLING_DEVICE_STATUSES = new Set(['online', 'preserved', 'reconnecting']);
 const MAX_ROLLING_DURATION_MS = 365 * 86400 * 1000;
 

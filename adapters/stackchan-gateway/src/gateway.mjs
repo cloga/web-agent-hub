@@ -500,6 +500,7 @@ export function createStackChanGateway(options = {}) {
       devices, audioFocus, listenMode: draining ? null : listenMode, otaDownloads: getActiveOtaDownloads(),
       homeworkActive: homework.isActive(), werewolfActive: werewolf.isActive(), musicActive: musicPlayer.isActive(), visionWatchActive: visionWatch.isActive(),
       gameCompanionActive: gameCompanion.isActive(), screenActive: screens.isActive(),
+      backgroundTurnActive: draining ? false : backgroundTurnWatcher.hasPending(),
     });
     if (mobileVoice.hasActiveTurn()) {
       activity.busy = true;

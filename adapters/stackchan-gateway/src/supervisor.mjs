@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSupervisorEdgeProxy, probeGatewayHealthz, supportsRollingProxyRelease } from './supervisorProxy.mjs';
-import { activateStandbyChildIpc, buildRollingUpdatePayload, createGatewayRetirement, loadPersistedActiveRelease, normalizeRetirePolicy, persistActiveReleaseFile, queryGatewayActivity, readPackageVersion, unpackGatewayBundle } from './supervisorDrain.mjs';
+import { activateStandbyChildIpc, buildRollingUpdatePayload, createGatewayRetirement, loadPersistedActiveRelease, normalizeRetirePolicy, persistActiveReleaseFile, queryGatewayActivity, readPackageVersion, resolveRetireIdleMigrateMs, unpackGatewayBundle } from './supervisorDrain.mjs';
 import { createUpgradeHealthTracker } from './upgradeHealth.mjs';
 import { pollReleaseManifest, resolveTrustedPublicKeys, scheduleDelayedReleasePrune } from './releaseSignature.mjs';
 
@@ -24,7 +24,7 @@ export function createGatewaySupervisor({
   warmupTimeoutMs = 30_000, idleDrainTimeoutMs = 5 * 60_000,
   idleQuietWindowMs = 1500, idlePollIntervalMs = 500,
   activityQueryTimeoutMs = 600, activateTimeoutMs = 3000,
-  retireTimeoutMs = 30 * 60_000, retirePolicy = 'preserve', retireBusyGraceMs = 30_000,
+  retireTimeoutMs = 30 * 60_000, retirePolicy = 'idle_migrate', retireBusyGraceMs = 30_000, retireIdleMigrateMs = 30_000,
   healthProbeImpl = probeGatewayHealthz,
   maxRapidCrashes = 5, onFatalExit = null,
   stopTimeoutMs, drainStopTimeoutMs = stopTimeoutMs ?? 35_000, killWaitMs = 2000,
@@ -123,6 +123,8 @@ export function createGatewaySupervisor({
   const getPortHardwareCount = (port) => (edgeProxy?.getStats().hardwareTunnelPorts || []).filter((v) => v === port).length;
   retirement = createGatewayRetirement({
     timeoutMs: retireTimeoutMs, policy: resolvedRetirePolicy, pollIntervalMs: idlePollIntervalMs, busyGraceMs: retireBusyGraceMs,
+    idleMigrateMs: retireIdleMigrateMs,
+    canMigrate: () => !pendingUpgrade && Boolean(child) && activeChildPort > 0 && Boolean(edgeProxy?.getTarget?.()),
     queryActivity: queryChildActivity, stopProc: stopProcGracefully, onChange: () => publishRollingState(), logger, getConnectedCount: getPortHardwareCount,
   });
 
@@ -376,7 +378,7 @@ export function createGatewaySupervisor({
       if (stopping || isAborted()) return { idle: false, aborted: true, reasons: lastReasons };
       if (act.exited || !child) return { idle: true, reasons: [] };
       const busy = Boolean(act.busy || activeOtaDownloads > 0);
-      if (busy && resolvedRetirePolicy === 'preserve'
+      if (busy && (resolvedRetirePolicy === 'preserve' || resolvedRetirePolicy === 'idle_migrate')
           && activeOtaDownloads === 0 && act.connectedDevices > 0 && getPortHardwareCount(activeChildPort) > 0) {
         return { idle: false, canPreserve: true, reasons: act.reasons };
       }
@@ -775,8 +777,9 @@ if (isMain) {
     idleDrainTimeoutMs: Number(process.env.STACKCHAN_IDLE_DRAIN_TIMEOUT_MS || 5 * 60_000),
     idleQuietWindowMs: Number(process.env.STACKCHAN_IDLE_QUIET_MS || 1500),
     retireTimeoutMs: Number(process.env.STACKCHAN_RETIRE_TIMEOUT_MS || 30 * 60_000),
+    retireIdleMigrateMs: resolveRetireIdleMigrateMs(process.env.STACKCHAN_RETIRE_IDLE_MIGRATE_MS),
     drainStopTimeoutMs: Number(process.env.STACKCHAN_DRAIN_STOP_TIMEOUT_MS || 35_000),
-    retirePolicy: process.env.STACKCHAN_RETIRE_POLICY || 'preserve',
+    retirePolicy: process.env.STACKCHAN_RETIRE_POLICY || 'idle_migrate',
     onFatalExit: () => process.exit(1),
   });
   supervisor.start();

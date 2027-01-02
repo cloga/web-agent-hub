@@ -878,9 +878,11 @@ test('Critic R3 regression: Green first Hub heartbeat includes preserved Blue ha
 
 test('createGatewayRetirement, normalizeRetirePolicy, and forwardControlToDrainingChild enforce concurrency, boundary, and error handling guards', async () => {
   // Policy normalization & validation
+  assert.equal(normalizeRetirePolicy(), 'idle_migrate');
+  assert.equal(normalizeRetirePolicy(' IDLE_MIGRATE '), 'idle_migrate');
   assert.equal(normalizeRetirePolicy(' Preserve '), 'preserve');
   assert.equal(normalizeRetirePolicy('RESTART'), 'restart');
-  assert.throws(() => normalizeRetirePolicy('invalid'), /preserve or restart/);
+  assert.throws(() => normalizeRetirePolicy('invalid'), /preserve, idle_migrate, or restart/);
 
   // createRollingStatusController: ordered seq, duplicate/late rejection, relayLifecycle sync, legacy activate compatibility
   const ctrl = createRollingStatusController({ state: 'idle', currentSha: 'a'.repeat(64) }, { bootReason: 'cold_start', lastExit: null });
@@ -989,4 +991,170 @@ test('createGatewayRetirement, normalizeRetirePolicy, and forwardControlToDraini
   for (let i = 0; i < 40 && rBusy.hasChild(); i += 1) await delay(20);
   assert.ok(restartStoppedAt >= playbackFinishedAt, 'retires promptly once playback finishes');
   assert.equal(rBusy.getState().state, 'retired');
+});
+
+test('idle_migrate retirement gates on canMigrate + continuous idle, resets on busy, and never force-chops busy hardware (#1640)', async (t) => {
+  let busy = false;
+  let migrateAllowed = false;
+  let supported = true;
+  const statesSeen = [];
+  let stopCount = 0;
+  const proc = { send() {}, once() {}, off() {} };
+  const r = createGatewayRetirement({
+    timeoutMs: 180,
+    policy: 'idle_migrate',
+    pollIntervalMs: 20,
+    idleMigrateMs: 120,
+    canMigrate: () => migrateAllowed,
+    queryActivity: async () => ({ supported, busy, connectedDevices: 1, reasons: busy ? ['active_conversation'] : [] }),
+    getConnectedCount: () => 1,
+    stopProc: async () => { stopCount += 1; },
+    onChange: () => { const s = r.getState()?.state; if (s) statesSeen.push(s); },
+    logger: { log() {}, warn() {} },
+  });
+  t.after(() => r.stop());
+  r.start(proc, 34901);
+
+  // 1. Even while continuously idle past idleMigrateMs, migration MUST wait while canMigrate() is false (e.g. Green crashWindowMs)
+  await delay(210);
+  assert.equal(stopCount, 0, 'must not migrate while Green is still in crash window');
+  assert.equal(r.hasChild(), true);
+  assert.equal(r.getState().state, 'retained', 'expired child waits in retained state rather than force-stopping');
+
+  // 2. Busy activity resets continuous idle timer and blocks retireNow()
+  busy = true;
+  migrateAllowed = true;
+  await delay(60);
+  assert.equal(stopCount, 0, 'busy child must not migrate');
+  assert.equal(await r.retireNow(), false, 'idle_migrate retireNow must defer while child is busy');
+  assert.equal(stopCount, 0);
+
+  // 3. Unsupported IPC with connected hardware stays fail-closed (never migrates blindly)
+  busy = false;
+  supported = false;
+  await delay(160);
+  assert.equal(stopCount, 0, 'unobservable legacy child with hardware must not be migrated blindly');
+
+  // 4. Once supported and idle, brief busy pulse before idleMigrateMs resets the timer
+  supported = true;
+  await delay(60);
+  busy = true;
+  await delay(40);
+  busy = false;
+  const idleStartedAt = Date.now();
+  for (let i = 0; i < 40 && r.hasChild(); i += 1) await delay(20);
+  assert.equal(stopCount, 1);
+  assert.ok(Date.now() - idleStartedAt >= 100, 'must observe full continuous idle window after busy pulse');
+  assert.ok(statesSeen.includes('migrating'), `expected migrating state transition, saw ${JSON.stringify(statesSeen)}`);
+  assert.equal(r.getState().state, 'retired');
+});
+
+test('real gateways under default idle_migrate policy hold live Blue across crashWindowMs + active turn, then migrate cleanly onto Green (#1640)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-idle-migrate-'));
+  const bundleV2 = makeDistinctBundle('0.2.0');
+  const logs = [];
+  const sockets = [];
+  const supervisor = createGatewaySupervisor({
+    manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+    currentDir: gatewayDir,
+    stateDir: path.join(root, 'state'),
+    currentSha: '2'.repeat(64),
+    pollIntervalMs: 0,
+    crashWindowMs: 300,
+    rollingProxy: true,
+    proxyPort: 0,
+    idleQuietWindowMs: 20,
+    idlePollIntervalMs: 20,
+    idleDrainTimeoutMs: 2000,
+    retireTimeoutMs: 60_000,
+    retireIdleMigrateMs: 180,
+    env: {
+      HOME: root,
+      STACKCHAN_DEVICE_TOKEN: 'device-test',
+      STACKCHAN_CONTROL_TOKEN: 'control-test',
+      STACKCHAN_FIRMWARE_MANIFEST_URL: 'off',
+      STACKCHAN_SPEECH_PROVIDER: 'mock',
+      STACKCHAN_SESSION_STATE_FILE: path.join(root, 'session.json'),
+      STACKCHAN_DEVICE_HEALTH_FILE: path.join(root, 'health.jsonl'),
+      STACKCHAN_E2E_TELEMETRY_FILE: 'off',
+      STACKCHAN_VOICEPRINT_PATH: 'off',
+      STACKCHAN_ONNX_POSTURE: 'false',
+      STACKCHAN_ONNX_DENOISE: 'false',
+      STACKCHAN_SILERO_VAD: 'false',
+      STACKCHAN_LAN_PROBE: 'false',
+      STACKCHAN_VAD_NO_SPEECH_MS: '500',
+    },
+    spawnImpl: (exec, args, opts) => {
+      const proc = spawn(exec, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+      proc.stdout.on('data', (chunk) => logs.push(String(chunk)));
+      proc.stderr.on('data', (chunk) => logs.push(String(chunk)));
+      return proc;
+    },
+    fetchImpl: async (url) => (String(url).endsWith('manifest.json')
+      ? { ok: true, json: async () => ({ version: bundleV2.version, sha256: bundleV2.sha256, bundleUrl: 'bundle.bin' }) }
+      : { ok: true, arrayBuffer: async () => bundleV2.buffer }),
+    logger: { log: (msg) => logs.push(msg), warn: (msg) => logs.push(msg) },
+  });
+
+  const waitFor = async (predicate, label) => {
+    for (let i = 0; i < 250; i += 1) {
+      if (predicate()) return;
+      await delay(20);
+    }
+    assert.fail(`${label}\n${logs.join('')}`);
+  };
+  const connect = async (id) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${supervisor.getProxyAddress().port}/ws?token=device-test&deviceId=${id}`);
+    sockets.push(ws);
+    const client = { ws, messages: [], close: null };
+    ws.addEventListener('message', (event) => { if (typeof event.data === 'string') client.messages.push(JSON.parse(event.data)); });
+    ws.addEventListener('close', (event) => { client.close = { code: event.code, reason: event.reason }; });
+    await waitFor(() => ws.readyState === WebSocket.OPEN, 'ws open');
+    ws.send(JSON.stringify({ type: 'hello', version: 1, features: { mcp: false } }));
+    await waitFor(() => client.messages.some((msg) => msg.type === 'hello'), 'hello reply');
+    return client;
+  };
+  const proxyUrl = (p) => `http://127.0.0.1:${supervisor.getProxyAddress().port}${p}`;
+  const health = async () => (await fetch(proxyUrl('/health'), { headers: { Authorization: 'Bearer control-test' } })).json();
+
+  try {
+    supervisor.start();
+    assert.equal(await supervisor.waitForReady(15_000), true);
+    const blue = await connect('robot-migrate');
+    const oldPort = supervisor.getState().activeChildPort;
+
+    // Hold dialog focus with manual listening across cutover -> preserved, NOT cut off
+    blue.ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+    await waitFor(() => blue.messages.some((msg) => msg.type === 'llm' && msg.emotion === 'curious'), 'Blue holds active manual listen');
+
+    const cutover = await supervisor.checkForUpdate();
+    assert.equal(cutover.updated, true, JSON.stringify(cutover));
+    assert.equal(supervisor.getState().retirement?.policy, 'idle_migrate');
+    assert.notEqual(supervisor.getState().activeChildPort, oldPort);
+    assert.equal(blue.close, null, 'cutover must preserve active turn under idle_migrate');
+
+    // Wait past crashWindowMs + retireIdleMigrateMs while manual listening is still active -> must NOT migrate while busy
+    await delay(550);
+    assert.equal(supervisor.getState().pendingUpgrade, false, 'Green committed past crashWindowMs');
+    assert.equal(blue.close, null, 'must NOT migrate while manual listening is active');
+
+    // Finish manual turn via abort -> returns to idle -> Blue gracefully migrates after retireIdleMigrateMs
+    blue.ws.send(JSON.stringify({ type: 'abort', reason: 'user_done' }));
+    await waitFor(() => blue.close !== null, 'idle Blue migrates cleanly once robot is quiet');
+    assert.deepEqual(blue.close, { code: 1001, reason: 'Rolling update drain' });
+    await waitFor(() => supervisor.getState().retirement?.state === 'retired', 'Blue child retires cleanly after migration');
+
+    // Reconnect (simulating firmware wsReconnect ~1s) -> lands directly on Green with rolling_update attribution
+    const green = await connect('robot-migrate');
+    assert.equal(green.ws.readyState, WebSocket.OPEN);
+    const h = await health();
+    assert.equal(h.connectedDevices.length, 1);
+    assert.equal(Boolean(h.connectedDevices[0].preservedOnDrainingChild), false, 'reconnected robot is now served by Green');
+    assert.equal(h.hardwareHealth.lastDisconnect.bucket, 'rolling_update');
+    assert.equal(h.hardwareHealth.counts24h.relayShutdowns, 0);
+  } finally {
+    for (const ws of sockets) ws.close();
+    await supervisor.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
