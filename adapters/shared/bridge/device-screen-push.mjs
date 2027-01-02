@@ -12,8 +12,9 @@ const card = {
 function validContent(kind, content, target) {
   const keys = Object.keys(content);
   if (kind === 'camera') {
-    const { cameraDeviceId: id, refreshSec, streamFormat, ...extra } = content;
+    const { cameraDeviceId: id, refreshSec, streamFormat, renew, ...extra } = content;
     return !Object.keys(extra).length
+      && (renew === undefined || (target !== 'stackchan' && typeof renew === 'boolean'))
       && (id === undefined || (typeof id === 'string' && id.trim() === id && /^[\p{L}\p{N}_.: -]{1,80}$/u.test(id) && !sensitive(id)))
       && (refreshSec === undefined || (target === 'stackchan' && Number.isInteger(refreshSec) && refreshSec >= 3 && refreshSec <= 15))
       && (streamFormat === undefined || (target === 'tv' && ['hls', 'mpegts'].includes(streamFormat)));
@@ -69,6 +70,7 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
       target: { type: 'string', enum: [...routes.keys()] },
       kind: { type: 'string', enum: ['image', 'card', 'webpage', 'camera', 'clear'] },
       cameraDeviceId: { ...text(80), description: 'Registered camera or robot ID or unambiguous name, never a URL.' },
+      renew: { type: 'boolean', description: 'TV/Stage camera only. Extend a matching active cast in place before expiry; does not start a new cast.' },
       refreshSec: { type: 'integer', minimum: 3, maximum: 15, description: 'StackChan camera snapshots only.' },
       streamFormat: { type: 'string', enum: ['hls', 'mpegts'], description: 'TV camera only; defaults to hls.' },
       url: text(2048), ...card,
@@ -92,7 +94,9 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
           : durationSec < (kind === 'camera' && target === 'tv' ? 15 : 5) || durationSec > (kind === 'camera' ? 1800 : 600))) {
         return fail('SCREEN_INVALID_PARAMS');
       }
-      if (target === 'tv' && Object.values(content).flat().some(sensitive)) return fail('SCREEN_SHARED_PRIVACY_BLOCKED');
+      if (target === 'tv' && Object.values(content).flat().some(value => typeof value === 'string' && sensitive(value))) {
+        return fail('SCREEN_SHARED_PRIVACY_BLOCKED');
+      }
       if (kind === 'webpage' && sensitive(content.url)) return fail('SCREEN_INVALID_PARAMS');
       if (target === 'stackchan' && !clear) payload.durationSec = durationSec;
       const receipt = await dispatch('screen_push', deviceId, payload);
@@ -115,12 +119,15 @@ export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispat
         const { mode, cameraDeviceId, playerState } = receipt;
         const expected = target === 'stackchan' ? (content.refreshSec ? 'snapshot_refresh' : 'snapshot')
           : target === 'stage' ? 'live_mjpeg' : `live_${content.streamFormat || 'hls'}`;
-        if ((mode !== expected && !(mode === 'snapshot' && target !== 'stackchan'))
+        const retainedTransport = tvCamera && content.renew && !content.streamFormat && mode === 'live_mpegts';
+        if ((content.renew === true) !== (receipt.renewed === true)
+          || (mode !== expected && !retainedTransport && !(mode === 'snapshot' && target !== 'stackchan'))
           || typeof cameraDeviceId !== 'string' || !/^[\w.-]{1,80}$/.test(cameraDeviceId)) return fail('SCREEN_UNCONFIRMED');
         const verified = receipt.playbackVerified === true && ['playing', 'buffering'].includes(playerState);
         const form = { snapshot: '静态快照', snapshot_refresh: '周期刷新快照', live_mjpeg: 'MJPEG 直播', live_hls: 'HLS 直播', live_mpegts: 'MPEG-TS 直播' }[mode];
         const displayed = receipt.displayed && (!tvCamera || (verified && playerState === 'playing'));
         return { ok: true, target, route, displayed, cleared: false, durationSec, code: 'OK', mode, cameraDeviceId,
+          ...(receipt.renewed === true && { renewed: true }),
           ...(target === 'tv' && { playerState, playbackVerified: verified }),
           hint: `${form}：${target === 'tv' && verified ? `播放器状态 ${playerState}，不代表已看到画面。` : evidence}` };
       }

@@ -268,6 +268,22 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     }
   }
 
+  function armPreview(temporary, kind, url, durationSec) {
+    clearTimeout(temporary.timer);
+    temporary.timer = setTimeout(() => {
+      if (preview !== temporary) return;
+      if (state.kind === kind && state.url === url) control({ action: 'clear' });
+      else revokePreview();
+    }, durationSec * 1000);
+    temporary.timer.unref();
+  }
+
+  function extendPreview(url, durationSec) {
+    if (!preview || state.url !== url || !Number.isInteger(durationSec) || durationSec <= 0) return false;
+    armPreview(preview, state.kind, url, durationSec);
+    return true;
+  }
+
   function show({ kind, url = '', title = '', text = '', autoplay = true, muted = false } = {}, temporary) {
     if (!STAGE_KINDS.includes(kind)) return { ok: false, error: `Unsupported stage kind: ${String(kind)}` };
     if ((kind === 'video' || kind === 'image') && !isSafeStageMediaUrl(url)) {
@@ -276,12 +292,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     revokePreview();
     if (temporary) {
       preview = temporary;
-      preview.timer = setTimeout(() => {
-        if (preview !== temporary) return;
-        if (state.kind === kind && state.url === url) control({ action: 'clear' });
-        else revokePreview();
-      }, temporary.durationSec * 1000);
-      preview.timer.unref();
+      armPreview(temporary, kind, url, temporary.durationSec);
     }
     Object.assign(state, {
       kind, url: String(url || '').trim(), title: String(title || ''), text: String(text || ''),
@@ -561,5 +572,5 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     return { ok: true, state: snapshot };
   }
 
-  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHomework, updateMusic, updateHardwareStatus, updateCameraStatus, updateVisionWatch, serveMediaFile, close };
+  return { attachClient, getState, show, extendPreview, control, updateSubtitle, updateWerewolf, updateHomework, updateMusic, updateHardwareStatus, updateCameraStatus, updateVisionWatch, serveMediaFile, close };
 }

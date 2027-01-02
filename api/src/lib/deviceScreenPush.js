@@ -6,7 +6,7 @@ const { STACKCHAN_SCREEN, validScreenDuration, screenPayload, isScreenImageFailu
 const routes = new Map([['stackchan', 'rgb565'], ['tv', 'dlna'], ['stage', 'stage']]);
 const failures = new Set([
   'SCREEN_INVALID_PARAMS', 'SCREEN_UNCONFIRMED', 'IMAGE_FONT_UNAVAILABLE', 'STAGE_OFFLINE', 'STAGE_FAILED',
-  'TV_OFFLINE', 'TV_DLNA_UNAVAILABLE', 'TV_CAST_FAILED', 'TV_STOP_FAILED',
+  'TV_OFFLINE', 'TV_DLNA_UNAVAILABLE', 'TV_CAST_FAILED', 'TV_STOP_FAILED', 'TV_CAST_PREEMPTED', 'CAMERA_CAST_NOT_ACTIVE',
   'CAMERA_NOT_FOUND', 'CAMERA_AMBIGUOUS', 'CAMERA_OFFLINE', 'CAMERA_PRIVACY_BLOCKED', 'CAMERA_STREAM_UNAVAILABLE', 'TV_STREAM_FAILED',
   'SCREEN_SHARED_PRIVACY_BLOCKED', 'WEBPAGE_BLOCKED_ADDRESS', 'WEBPAGE_INVALID_URL', 'WEBPAGE_TOO_LARGE',
   'WEBPAGE_INVALID_TYPE', 'WEBPAGE_INVALID_DATA', 'WEBPAGE_TIMEOUT', 'WEBPAGE_FETCH_FAILED', 'WEBPAGE_TOO_MANY_REDIRECTS',
@@ -101,9 +101,10 @@ function screenPushPayload(input) {
   }
   payload.durationSec = durationSec ?? (target === 'stackchan' ? STACKCHAN_SCREEN.defaultSec : kind === 'camera' ? 300 : 60);
   if (kind === 'camera') {
-    const { cameraDeviceId: id, refreshSec, streamFormat, ...extra } = content;
+    const { cameraDeviceId: id, refreshSec, streamFormat, renew, ...extra } = content;
     if (Object.keys(extra).length || (id !== undefined && (typeof id !== 'string' || !/^[\p{L}\p{N}_.: -]{1,80}$/u.test(id)
       || id !== id.trim() || isIP(id) || sensitive(id)))
+      || (renew !== undefined && (target === 'stackchan' || typeof renew !== 'boolean'))
       || (refreshSec !== undefined && (target !== 'stackchan' || !Number.isInteger(refreshSec) || refreshSec < 3 || refreshSec > 15))
       || (streamFormat !== undefined && (target !== 'tv' || !['hls', 'mpegts'].includes(streamFormat)))) return invalid;
     return { ok: true, payload: { ...payload, ...content } };
@@ -143,6 +144,7 @@ function screenPushResult(raw) {
   if (target && route === raw.route && raw.ok === true && raw.code === 'OK' && (submitted || cleared)) {
     const result = { ok: true, target, route, displayed: raw.displayed, cleared, durationSec: raw.durationSec, code: 'OK' };
     if (camera) Object.assign(result, { mode: raw.mode, cameraDeviceId: raw.cameraDeviceId });
+    if (camera && target !== 'stackchan' && raw.renewed === true) result.renewed = true;
     if (camera && target === 'tv') {
       result.playerState = ['on', 'off', 'idle', 'paused', 'unavailable', 'playing', 'buffering'].includes(raw.playerState) ? raw.playerState : 'unknown';
       result.playbackVerified = raw.playbackVerified === true && ['playing', 'buffering'].includes(result.playerState);

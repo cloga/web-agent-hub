@@ -75,6 +75,27 @@ test('readonly screen_push requires an advertised command, an explicit target an
   assert.match(cast.hint, /未验证/);
   assert.deepEqual(posts.at(-1).payload, camera);
   assert.equal((await tool.execute({ ...camera, streamFormat: 'mpegts' })).code, 'SCREEN_UNCONFIRMED');
+  const renew = { ...camera, renew: true };
+  assert.equal(tool.parameters.properties.renew.type, 'boolean');
+  const count = posts.length;
+  for (const patch of [{ renew: 1 }, { target: 'stackchan' }, { kind: 'clear', cameraDeviceId: undefined },
+    { target: 'stage', streamFormat: 'hls' }, { refreshSec: 3 }, { leaseId: 'private' }]) {
+    assert.equal((await tool.execute({ ...renew, ...patch })).code, 'SCREEN_INVALID_PARAMS');
+  }
+  assert.equal(posts.length, count);
+  assert.equal((await tool.execute(renew)).code, 'SCREEN_UNCONFIRMED');
+  Object.assign(receipt, { mode: 'live_mpegts', renewed: true, leaseId: 'private' });
+  const extended = await tool.execute(renew);
+  assert.equal(extended.renewed, true);
+  assert.equal(extended.leaseId, undefined);
+  assert.deepEqual(posts.at(-1).payload, renew);
+  assert.equal((await tool.execute({ ...renew, streamFormat: 'hls' })).code, 'SCREEN_UNCONFIRMED');
+  Object.assign(receipt, { target: 'stage', route: 'stage', mode: 'live_mjpeg' });
+  assert.equal((await tool.execute({ ...renew, target: 'stage' })).renewed, true);
+  for (const code of ['CAMERA_CAST_NOT_ACTIVE', 'TV_CAST_PREEMPTED']) {
+    receipt = { ok: false, code };
+    assert.equal((await tool.execute(renew)).code, code);
+  }
   receipt = { ok: false, code: 'CAMERA_AMBIGUOUS', candidates: ['lens', 'other'] };
   assert.deepEqual((await tool.execute(camera)).candidates, receipt.candidates);
 });

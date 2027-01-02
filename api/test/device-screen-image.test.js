@@ -171,6 +171,27 @@ test('camera pushes bind target-specific limits, permitted heartbeat metadata an
   assert.deepEqual(ambiguous.candidates, ['lens', 'other']);
 });
 
+test('screen_push only forwards boolean TV/Stage camera renewals and projects lease-free receipts', () => {
+  const { screenPushResult } = require('../src/lib/deviceScreenPush');
+  const check = (args) => sanitizeCommandPayload('screen_push', args);
+  const camera = { target: 'tv', kind: 'camera', renew: true };
+  assert.deepEqual(check(camera).payload, { ...camera, durationSec: 300 });
+  assert.equal(check({ ...camera, renew: false }).payload.renew, false);
+  assert.equal(check({ ...camera, target: 'stage', durationSec: 5 }).payload.renew, true);
+  for (const patch of [{ renew: 'true' }, { renew: null }, { target: 'stackchan' }, { kind: 'clear' },
+    { kind: 'card', title: 'test' }, { target: 'stage', streamFormat: 'hls' }, { refreshSec: 3 },
+    { leaseId: 'internal' }, { leaseOwner: 'task' }, { target: 'stage', durationSec: 4 }]) {
+    assert.equal(check({ ...camera, ...patch }).ok, false);
+  }
+  for (const code of ['CAMERA_CAST_NOT_ACTIVE', 'TV_CAST_PREEMPTED']) {
+    assert.equal(screenPushResult({ ok: false, target: 'tv', code }).code, code);
+  }
+  const receipt = { ok: true, target: 'stage', route: 'stage', displayed: true, cleared: false, durationSec: 5, code: 'OK',
+    cameraDeviceId: 'lens', mode: 'live_mjpeg', renewed: true };
+  assert.deepEqual(screenPushResult({ ...receipt, leaseId: 'internal', leaseOwner: 'task' }), receipt);
+  assert.equal(screenPushResult({ ...receipt, renewed: 'true' }).renewed, undefined);
+});
+
 test('webpage sanitizer allows only an explicit public preview and protects shared TV before dispatch', async (t) => {
   const page = { kind: 'webpage', url: 'https://public.example/report', title: 'Report' };
   const check = (payload) => sanitizeCommandPayload('screen_push', payload);
