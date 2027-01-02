@@ -12,7 +12,7 @@ function redact(value) {
   if (typeof value !== 'string') return '';
   return redactLedgerText(value.replace(/\p{Cf}/gu, '').replace(/\p{Cc}/gu, ' '))
     .replace(/\b[\w.-]*(?:password|secret|token|api[_-]?key)["']?\s*[:=]\s*\[redacted\]/gi, '[redacted]')
-    .replace(/(?:gh[pousr]_|github_pat_|sk-|eyJ)[\w.-]+/g, '[redacted]')
+    .replace(/\b(?:gh[pousr]_|github_pat_|sk-|eyJ)[\w.-]+/g, '[redacted]')
     .replace(/\b(?:(?:10|127)\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b|::1\b/g, '[redacted]')
     .replace(/[^\s@]+@[^\s@]+/g, '[redacted]')
     .replace(/\s+/g, ' ').trim();
@@ -25,7 +25,7 @@ function identity(order) {
   const project = order.configSnapshot?.projectRepo || order.projectRepo;
   const repo = normalizeGithubRepo(project?.repo || project || delivery?.repo || order.repo);
   const prNumber = delivery?.prNumber ?? order.mergeState?.prNumber ?? order.prNumber;
-  return { repo: redact(repo) === repo ? repo : '', prNumber: Number.isSafeInteger(prNumber) && prNumber > 0 ? prNumber : null };
+  return { repo, prNumber: Number.isSafeInteger(prNumber) && prNumber > 0 ? prNumber : null };
 }
 
 function orderItem({ order, id, status, repo, prNumber, updatedAt, title }, detail = false) {
@@ -83,7 +83,7 @@ async function orderSummary({ sessions, member, store, nodes, canMemberSeeWorkOr
         if (query.detailRequested && (typeof order.workOrderId !== 'string' || !/^[\w.-]{1,80}$/.test(order.workOrderId)
           || redact(order.workOrderId) !== order.workOrderId)) continue;
         const { repo, prNumber } = identity(order);
-        if (query.detailRequested && member.role !== 'owner' && repo && !repos.has(repo)) continue;
+        if (query.detailRequested && repo && (redact(repo) !== repo || (member.role !== 'owner' && !repos.has(repo)))) continue;
         const status = bucket(order);
         counts[status]++;
         const at = Date.parse(order.updatedAt || order.createdAt);
@@ -141,11 +141,11 @@ async function pullRequests(repos, activity, query) {
   const signal = AbortSignal.timeout(4000);
   const ranked = query.repo ? [query.repo] : [...repos].sort((a, b) =>
     (activity.get(b) ?? -1) - (activity.get(a) ?? -1) || a.localeCompare(b));
-  const snapshots = await Promise.all(ranked.slice(0, 2).map(async repo => {
+  const results = await Promise.all(ranked.slice(0, 2).map(async repo => {
     const snapshot = await createGitHubIssueReader(repo, { signal }).listPullRequests({
       state: query.prState, prNumber: query.prNumber, limit: 3, includeChecks: true,
     });
-    if (!snapshot.ok) return { repo, status: 'unavailable' };
+    if (!snapshot.ok) return { repo, status: snapshot.prNotFound ? 'not_found' : 'unavailable' };
     return {
       repo, status: 'ok', count: snapshot.prs.length, truncated: snapshot.truncated,
       items: snapshot.prs.map(({ number, headSha, ciStatus, ciSummary, title, state, isDraft, updatedAt }) => ({
@@ -154,6 +154,9 @@ async function pullRequests(repos, activity, query) {
       })),
     };
   }));
+  // PR numbers are repository-local. Only a confirmed hit makes a sibling PR 404 immaterial.
+  const snapshots = query.prNumber && !query.repo && results.some(s => s.count > 0)
+    ? results.filter(s => s.status !== 'not_found') : results;
   return { pullRequests: snapshots, repoCount: ranked.length,
     ...(snapshots.some(s => s.status !== 'ok') && { sectionStatus: 'unavailable' }) };
 }

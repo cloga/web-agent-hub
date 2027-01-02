@@ -497,6 +497,69 @@ test('activity ranks only accessible repositories; exact PR outside the first pa
   assert.equal((await read({ repo: 'fixture/z', includeDetails: 1 })).pullRequests[0].items[0].state, 'open');
 });
 
+test('token boundaries preserve ordinary IDs, repo names, searchable text and PR titles without exposing tokens', async t => {
+  const { store, request } = fixture(t);
+  const repo = 'fixture/task-board';
+  const text = 'task-1 disk-usage risk-level keyJson';
+  const title = `${text} (sk-fake) ghp_fake eyJfake.test.value`;
+  const [host] = await store.listHosts();
+  host.workspaceTree[0].git.repo = repo;
+  store.listHosts = async () => [host];
+  store.workOrders.set('s1', new Map(text.split(' ').map(workOrderId => [workOrderId,
+    { workOrderId, title, status: 'blocked', error: title, projectRepo: repo, summary: title }])));
+  store.listWorkOrders = MemoryStore.prototype.listWorkOrders.bind(store);
+  t.mock.method(globalThis, 'fetch', async url => url.includes('/check-runs')
+    ? Response.json({ total_count: 0, check_runs: [] })
+    : Response.json([{ number: 9, title, state: 'open', draft: false, updated_at: stamp(),
+      html_url: `https://github.com/${repo}/pull/9`, base: { ref: 'main', repo: { full_name: repo } },
+      head: { ref: 'feature', sha: 'd'.repeat(40) } }]));
+  const read = async filters => (await request({ preset, ...filters })).jsonBody.sections[preset];
+  const section = await read({ query: 'keyJson', repo });
+  assert.equal(section.sectionStatus, 'ok');
+  assert.deepEqual(section.workOrders.items.map(i => i.id).sort(), text.split(' ').sort());
+  assert.ok(section.workOrders.items.every(i => i.repo === repo && i.title.startsWith(text) && i.blocker.startsWith(text)));
+  assert.ok(section.pullRequests[0].items[0].title.startsWith(text));
+  assert.doesNotMatch(JSON.stringify(section), /sk-fake|ghp_fake|eyJfake/);
+  const { detail } = (await read({ workOrderId: 'task-1' })).workOrders;
+  assert.ok(detail.summary.startsWith(text));
+  assert.doesNotMatch(JSON.stringify(detail), /sk-fake|ghp_fake|eyJfake/);
+});
+
+test('an exact PR hit is cacheable across a sibling PR miss, but not across CI, auth or transport failures', async t => {
+  const { store, request } = fixture(t);
+  const [host] = await store.listHosts();
+  host.workspaceTree.push({ workspaceId: 'other', path: marker, git: { remoteHost: 'github.com', repo: 'fixture/other' } });
+  store.listHosts = async () => [host];
+  store.listWorkOrders = async () => [];
+  const sha = 'd'.repeat(40);
+  const fetch = t.mock.method(globalThis, 'fetch', async url => {
+    const repo = url.split('/repos/')[1].split(/\/(?:pulls|commits)\//)[0];
+    if (url.includes('/check-runs')) {
+      if (repo === 'fixture/other') return new Response(null, { status: 404 });
+      return Response.json({ total_count: 1, check_runs: [{ head_sha: sha, status: 'completed', conclusion: 'success' }] });
+    }
+    const number = Number(url.split('/').at(-1));
+    if (number === 4 || (repo === 'fixture/other' && number !== 3)) {
+      return new Response(null, { status: number === 2 ? 503 : number === 5 ? 403 : 404 });
+    }
+    return Response.json({ number, title: 'Example', state: 'open', draft: false, updated_at: stamp(),
+      html_url: `https://github.com/${repo}/pull/${number}`, base: { ref: 'main', repo: { full_name: repo } },
+      head: { ref: 'feature', sha } });
+  });
+  const read = async (prNumber, filters) => (await request({ preset, prNumber, ...filters })).jsonBody;
+  const result = (await read(1)).sections[preset];
+  assert.equal(result.sectionStatus, 'ok');
+  assert.equal(result.repoCount, 2);
+  assert.deepEqual(result.pullRequests.flatMap(r => r.items.map(p => [r.repo, p.number, p.ciStatus])),
+    [['fixture/visible', 1, 'passed']]);
+  assert.equal((await read(1)).cache.hit, true);
+  assert.equal(fetch.mock.callCount(), 3);
+  for (const [prNumber, filters] of [[2], [3], [4], [5], [1, { repo: 'fixture/other' }]]) {
+    assert.equal((await read(prNumber, filters)).sections[preset].sectionStatus, 'unavailable');
+    assert.equal((await read(prNumber, filters)).cache.hit, false);
+  }
+});
+
 test('detail query validation rejects malformed or out-of-range filters before loading data', async t => {
   const { request } = fixture(t);
   const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json([]));
@@ -509,7 +572,7 @@ test('detail query validation rejects malformed or out-of-range filters before l
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test('voice checks the current owner turn before any cache access, independent of handoff consent and floor', async t => {
+function voiceFixture(t) {
   const { store, request } = fixture(t);
   const { summaryCache } = require('../src/lib/quickSummaryCache');
   const read = t.mock.method(summaryCache(store), 'read');
@@ -523,6 +586,7 @@ test('voice checks the current owner turn before any cache access, independent o
   const activate = turnId => {
     const e = { sourceSessionId: 'voice', sourceTurnId: turnId, deviceId: 'd1', profileId: 'p1',
       boundMemberId: 'owner', matched: true, reason: 'matched', multiSpeaker: false, stickyUsed: false,
+      complete: true, hasEarlierAudio: false, segmentCount: 1,
       score: 0.65, effectiveMinScore: 0.6, secondBestScore: 0.4, margin: 0.25, minMargin: 0.1,
       rejectionReason: 'disabled', verifiedAt: stamp(5000) };
     session.turnVoiceprintAttestations = { [turnId]: e };
@@ -539,6 +603,62 @@ test('voice checks the current owner turn before any cache access, independent o
     assert.equal(read.mock.callCount(), n);
     assert.doesNotMatch(JSON.stringify(body), /PRIVATE_FIXTURE/);
   };
+  return { store, request, params, device, session, activate, get, denied };
+}
+
+test('voice session hints never replace the matching live device grant, even after a cached read', async t => {
+  const { device, session, activate, get, denied } = voiceFixture(t);
+  activate('t1');
+  assert.equal((await get()).sections[preset].sectionStatus, 'ok');
+  device.authorizedGrant = { memberId: 'm1', createdSessionId: 'voice', allowedHostId: 'h1' };
+  assert.equal((await get()).cache.hit, true);
+  const grant = device.authorizedGrant;
+  for (const kind of ['camera', undefined, '']) {
+    device.kind = kind;
+    await denied();
+  }
+  device.kind = 'stackchan';
+  delete device.authorizedGrant;
+  for (const hint of ['activeSession', 'computeBinding']) {
+    for (const source of [device.desiredConfig, device]) {
+      source[hint] = { sessionId: 'voice' };
+      await denied();
+      delete source[hint];
+    }
+  }
+  await denied();
+  session.queueActiveTurns = {};
+  await denied({ sourceTurnId: 't1' });
+  activate('t1');
+  device.desiredConfig.activeSession = { sessionId: 'voice' };
+  for (const change of [{ memberId: 'm2' }, { allowedHostId: 'h2' }, { createdSessionId: 'other' },
+    { revoked: true }, { revokedAt: stamp() }]) {
+    device.authorizedGrant = { ...grant, ...change };
+    await denied();
+  }
+  session.phaseProfile = 'stackchan';
+  device.authorizedGrant = null;
+  await denied();
+});
+
+test('voice details reject incomplete, stitched, missing and malformed audio coverage before a warm read', async t => {
+  const { session, activate, get, denied } = voiceFixture(t);
+  const e = activate('t1');
+  assert.equal((await get()).sections[preset].sectionStatus, 'ok');
+  for (const change of [{ complete: false }, { complete: undefined }, { hasEarlierAudio: true }, { hasEarlierAudio: undefined },
+    ...[0, -1, 1.5, '1', 9, null, undefined].map(segmentCount => ({ segmentCount })),
+    { rejectionReason: 'unsafe_audio' }]) {
+    session.turnVoiceprintAttestations.t1 = { ...e, ...change };
+    await denied({ sourceTurnId: 't1' });
+  }
+  session.turnVoiceprintAttestations.t1 = { ...e, segmentCount: 8 };
+  assert.equal((await get()).cache.hit, true);
+  session.queueActiveTurns.t1.completedAt = stamp();
+  await denied();
+});
+
+test('voice checks the current owner turn before any cache access, independent of handoff consent and floor', async t => {
+  const { store, request, params, device, session, activate, get, denied } = voiceFixture(t);
   assert.equal((await request(params, 'm1')).jsonBody.sections[preset].workOrders.items[0].title, marker);
   await denied();
   for (const filters of [{ query: 'status' }, { prNumber: 1 }, { prState: 'closed' }, { workOrderId: 'w1' },

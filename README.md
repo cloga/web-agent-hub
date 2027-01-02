@@ -137,8 +137,8 @@ one preset, or comma-separated `sections`: `device_health`, `disconnect_trace`,
 `voice_e2e`, `work_orders_prs` (compact by default). For order details use `workOrderId`,
 `workOrderStatus=all|active|pending|blocked|closed`, `query` (ID/title/repo/PR), or
 `includeDetails=1` (tool: `true`); `limit=1..20` defaults to 10. Filter PRs by `repo`,
-`prNumber` or `prState=open|closed|all`. Voice details require a current Owner match;
-stop on `VOICEPRINT_REQUIRED`. Check `sectionStatus`, `truncated` and `cache` (10–60 s).
+`prNumber` or `prState=open|closed|all`. Voice details require a live device grant and
+a complete Owner match. Stop on `VOICEPRINT_REQUIRED`; check `sectionStatus`, `truncated` and `cache` (10–60 s).
 
 Heartbeat queue recovery treats an explicit `activeSessionIds` list (including
 older draining workers' sessions) as authoritative over the new worker's idle

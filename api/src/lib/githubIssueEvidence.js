@@ -410,6 +410,9 @@ function createGitHubIssueReader(rawRepo, {
     const page = prNumber === null
       ? await read(`/pulls?state=${state}&sort=updated&direction=desc&per_page=${perPage}`, token)
       : await getPullRequest(prNumber, token);
+    if (prNumber !== null && page.httpStatus === 404) {
+      return { ...snapshotFailure(page, 'pull requests'), prNotFound: true };
+    }
     if (prNumber !== null && page.value) {
       const pr = page.value;
       page.value = state !== 'all' && state !== pr.state && ['open', 'closed'].includes(pr.state) ? [] : [pr];
