@@ -96,17 +96,24 @@ const AGENT_FIELDS = Object.freeze({
   get_diagnostics: ['sections', 'logLimit', 'asrLimit', 'relayId'],
 });
 const GENERIC_DEVICE_ACTIONS = Object.freeze(Object.keys(AGENT_FIELDS));
+const OPT_IN_DEVICE_COMMANDS = Object.freeze(['ptz_control']);
 const ROVER_WRITE_ACTIONS = Object.freeze(['drive', 'set_led', 'set_oled']);
 const ROVER_ACTIVE_TURN_REQUIRED = Object.freeze({
   ok: false, code: 'ROVER_ACTIVE_TURN_REQUIRED', doNotRetry: true,
   error: '小车操作需要当前会话中唯一且允许操作的活跃轮次。请勿自动重试；仍可急停。',
 });
 
+function isActionAdvertised(action, supported) {
+  return OPT_IN_DEVICE_COMMANDS.includes(action)
+    ? Array.isArray(supported) && supported.includes(action)
+    : (!Array.isArray(supported) || supported.includes(action));
+}
+
 function genericCapabilities(kind, supported) {
   const normalized = normalizeDeviceKind(kind);
   if (!Object.hasOwn(DEVICE_KIND_CAPABILITIES, normalized)) return [];
   return GENERIC_DEVICE_ACTIONS.filter(action => isCommandAllowedForKind(normalized, action)
-    && (!Array.isArray(supported) || supported.includes(action)));
+    && isActionAdvertised(action, supported));
 }
 
 function cameraTelemetry(raw) {
@@ -276,7 +283,7 @@ function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
 }
 
 module.exports = {
-  GENERIC_DEVICE_ACTIONS, genericCapabilities, agentPayload, cameraTelemetry,
+  GENERIC_DEVICE_ACTIONS, OPT_IN_DEVICE_COMMANDS, isActionAdvertised, genericCapabilities, agentPayload, cameraTelemetry,
   ROVER_WRITE_ACTIONS, ROVER_ACTIVE_TURN_REQUIRED,
   CORE_DEVICE_COMMANDS,
   CONNECTOR_DEVICE_COMMANDS,

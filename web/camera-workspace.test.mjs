@@ -266,3 +266,73 @@ test('camera workspace renders PTZ D-pad only for PTZ-capable cameras, verifies 
   assert.equal(badRes.ok, false);
   assert.match(badRes.error, /不匹配/);
 });
+
+test('PTZ stop preemption keeps ptzMoving true until stop settles and discards stale move completion', async () => {
+  const { ui } = loadCameraWorkspaceUi();
+  const ptzCam = {
+    deviceId: 'camera-rover-eye', displayName: '小车眼睛摄像头', kind: 'camera', online: true,
+    capabilities: ['stream_control', 'privacy_mode', 'ptz_control'],
+    activeSession: { sessionId: 's_rover_1' },
+  };
+  let resolveLeftJson;
+  let resolveStopPoll;
+  let captureCount = 0;
+
+  const fetchImpl = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (init.method === 'POST' && body.action === 'capture_photo') {
+      captureCount += 1;
+      return { ok: true, status: 202, json: async () => ({ ok: true, deviceOnline: true, command: { commandId: 'cmd_cap' } }) };
+    }
+    if (init.method === 'POST' && body.payload?.move === 'left') {
+      return {
+        ok: true, status: 202,
+        json: () => new Promise((resolve) => { resolveLeftJson = resolve; }),
+      };
+    }
+    if (init.method === 'POST' && body.payload?.move === 'stop') {
+      return { ok: true, status: 202, json: async () => ({ ok: true, deviceOnline: true, command: { commandId: 'cmd_stop_1' } }) };
+    }
+    if (init.method === 'GET' && url.endsWith('/commands/cmd_stop_1')) {
+      return {
+        ok: true, status: 200,
+        json: () => new Promise((resolve) => { resolveStopPoll = resolve; }),
+      };
+    }
+    throw new Error(`Unexpected fetch: ${init.method} ${url}`);
+  };
+
+  const ctx = {
+    fetchImpl, pollIntervalMs: 5, ptzTimeoutMs: 2000,
+    getBoundSessionId: () => 's_rover_1',
+  };
+  const leftPromise = ui.sendPtzMove(ptzCam, 'left', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ui.isPtzMoving('camera-rover-eye'), true);
+
+  // Stop preempts left while stop itself is still pending
+  const stopPromise = ui.sendPtzMove(ptzCam, 'stop', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  // Let the preempted left request settle late — it must NOT clear ptzMoving or overwrite stop status
+  resolveLeftJson({ ok: false, error: 'stale-left-error' });
+  const leftResult = await leftPromise;
+  assert.equal(leftResult.aborted, true);
+  assert.equal(ui.isPtzMoving('camera-rover-eye'), true, 'ptzMoving must remain true while stop is pending');
+  assert.equal(ui.getState('camera-rover-eye').ptzStatusText, '正在停止云台…');
+  assert.equal(ui.getState('camera-rover-eye').ptzError, '');
+
+  // Concurrent directional move while stop is in flight must be skipped
+  const skippedRight = await ui.sendPtzMove(ptzCam, 'right', ctx);
+  assert.equal(skippedRight.skipped, true);
+
+  // Now complete stop receipt
+  resolveStopPoll({
+    ok: true, deviceId: 'camera-rover-eye', status: 'completed',
+    result: { commandId: 'cmd_stop_1', action: 'ptz_control', ok: true, data: { move: 'stop', stopped: true } },
+  });
+  const stopResult = await stopPromise;
+  assert.equal(stopResult.ok, true);
+  assert.equal(ui.isPtzMoving('camera-rover-eye'), false);
+  assert.equal(ui.getState('camera-rover-eye').ptzStatusText, '云台已停止');
+  assert.equal(captureCount, 0);
+});

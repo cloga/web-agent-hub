@@ -119,6 +119,11 @@ test('discovery intersects advertisements, projects only compact telemetry and r
   }
   devices[3].supportedCommands = [];
   assert.equal((await run(drive)).code, 'DEVICE_NOT_FOUND');
+  delete devices[1].supportedCommands;
+  delete devices[1].capabilities;
+  const listedNoPtz = await tools.list_devices.execute();
+  assert.equal(listedNoPtz.devices[1].capabilities.includes('ptz_control'), false, 'omitted supportedCommands must not expose ptz_control');
+  assert.equal((await run({ action: 'ptz_control', deviceId: 'cam', payload: { move: 'left' } })).code, 'DEVICE_NOT_FOUND');
 });
 
 test('non-owner members can operate an accessible rover but cannot control camera privacy or streaming', async () => {

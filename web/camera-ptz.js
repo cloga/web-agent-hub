@@ -59,8 +59,8 @@
   }
 
   function supportsPtz(device) {
-    if (Array.isArray(device?.capabilities) && device.capabilities.includes('ptz_control')) return true;
-    return Array.isArray(device?.supportedCommands) && device.supportedCommands.includes('ptz_control');
+    const lists = [device?.capabilities, device?.supportedCommands].filter(Array.isArray);
+    return lists.length > 0 && lists.every((list) => list.includes('ptz_control'));
   }
 
   async function sendPtzMove(device, move, st, ctx = {}, helpers = {}) {
@@ -73,6 +73,7 @@
     }
     const fetchImpl = ctx?.fetchImpl || globalThis.fetch;
     const controller = new AbortController();
+    const isStale = () => controller.signal.aborted || st.ptzAbort !== controller;
     const payload = move === 'stop'
       ? { move: 'stop' }
       : { move, ptzSpeed: st.ptzSpeed, durationMs: st.ptzStepMs };
@@ -89,7 +90,9 @@
         body: JSON.stringify({ action: 'ptz_control', payload }),
         signal: controller.signal,
       });
+      if (isStale()) return { ok: false, aborted: true };
       const dispatchData = await dispatchRes.json().catch(() => null);
+      if (isStale()) return { ok: false, aborted: true };
       if (!dispatchRes.ok || dispatchData?.ok === false) {
         const msg = dispatchData?.error || `云台指令失败 (${dispatchRes.status})`;
         st.ptzError = msg;
@@ -110,12 +113,14 @@
       const deadline = Date.now() + (Number(ctx?.ptzTimeoutMs) || PTZ_TIMEOUT_MS);
       const pollMs = Number(ctx?.pollIntervalMs) || PTZ_POLL_MS;
       while (Date.now() < deadline) {
-        if (controller.signal.aborted) return { ok: false, aborted: true };
+        if (isStale()) return { ok: false, aborted: true };
         const pollRes = await fetchImpl(
           `/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`,
           { method: 'GET', credentials: 'same-origin', signal: controller.signal },
         );
+        if (isStale()) return { ok: false, aborted: true };
         const pollData = await pollRes.json().catch(() => null);
+        if (isStale()) return { ok: false, aborted: true };
         if (pollRes.ok && pollData?.ok === true && pollData.deviceId === deviceId && pollData.status === 'completed') {
           const result = pollData.result || {};
           if (result.commandId !== commandId || (result.action && result.action !== 'ptz_control')) {
@@ -144,18 +149,21 @@
         }
         await sleep(pollMs, controller.signal);
       }
+      if (isStale()) return { ok: false, aborted: true };
       st.ptzError = '等待云台执行回执超时，请勿盲目重复点击';
       st.ptzStatusText = '回执超时';
       return { ok: false, error: st.ptzError };
     } catch (err) {
-      if (err?.name === 'AbortError' || controller.signal.aborted) return { ok: false, aborted: true };
+      if (err?.name === 'AbortError' || isStale()) return { ok: false, aborted: true };
       st.ptzError = err?.message ? `云台控制异常：${err.message}` : '云台控制网络错误';
       st.ptzStatusText = '网络异常';
       return { ok: false, error: st.ptzError };
     } finally {
-      if (st.ptzAbort === controller) st.ptzAbort = null;
-      st.ptzMoving = false;
-      notifyChange(st);
+      if (st.ptzAbort === controller) {
+        st.ptzAbort = null;
+        st.ptzMoving = false;
+        notifyChange(st);
+      }
     }
   }
 

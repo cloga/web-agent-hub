@@ -6,6 +6,7 @@ const { MemoryStore } = require('../src/lib/store');
 const {
   enqueueDeviceCommand, getDeviceCommandResult, recordDeviceHeartbeat, sanitizeCommandPayload,
 } = require('../src/lib/deviceRegistry');
+const { genericCapabilities } = require('../src/lib/deviceCapabilities');
 
 test('camera controls reject invalid values and extra fields before generic payload filtering', () => {
   for (const payload of [
@@ -34,6 +35,12 @@ test('camera controls round-trip through the device queue and return only safe s
   const beat = (commandResults = [], supportedCommands = undefined) => recordDeviceHeartbeat(store, {
     hostId: 'test-host', body: { deviceId, kind: 'camera', ...(supportedCommands ? { supportedCommands } : {}), commandResults },
   });
+  await beat();
+  assert.equal(genericCapabilities('camera', undefined).includes('ptz_control'), false,
+    'omitted supportedCommands must fail closed for ptz_control');
+  assert.equal((await enqueueDeviceCommand(store, { deviceId, action: 'ptz_control', payload: { move: 'left' } })).ok, false,
+    'camera with omitted supportedCommands must reject ptz_control');
+
   await beat([], ['bind_session', 'get_diagnostics', 'stream_control', 'privacy_mode', 'capture_photo']);
   assert.equal((await enqueueDeviceCommand(store, { deviceId, action: 'ptz_control', payload: { move: 'left' } })).ok, false,
     'non-PTZ camera must reject ptz_control');

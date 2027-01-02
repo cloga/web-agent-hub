@@ -129,10 +129,14 @@ function parse(args, parameters, driveRules) {
   return { ...input, payload: out };
 }
 
+const optInActions = new Set(['ptz_control']);
+
 function capabilities(device) {
   if (!Object.hasOwn(kinds, device.kind)) return [];
-  return kinds[device.kind].filter(action => [device.supportedCommands, device.capabilities]
-    .every(list => !Array.isArray(list) || list.includes(action)));
+  const lists = [device.supportedCommands, device.capabilities].filter(Array.isArray);
+  return kinds[device.kind].filter(action => (optInActions.has(action)
+    ? lists.length > 0 && lists.every(list => list.includes(action))
+    : lists.every(list => list.includes(action))));
 }
 
 const number = value => Number.isFinite(value) ? value : null;

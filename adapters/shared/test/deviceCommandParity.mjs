@@ -28,7 +28,9 @@ export function deviceFixture(overrides = {}) {
   };
   const devices = [
     { deviceId: 'desk', kind: 'stackchan', online: true, activeSession: { sessionId: 'current' } },
-    { deviceId: 'cam', kind: 'camera', online: true, telemetry: { streaming: false, privacyMode: true } },
+    { deviceId: 'cam', kind: 'camera', online: true,
+      supportedCommands: ['capture_photo', 'stream_control', 'privacy_mode', 'ptz_control', 'get_diagnostics'],
+      telemetry: { streaming: false, privacyMode: true } },
     { deviceId: 'off', kind: 'mobile_robot', online: false },
     { deviceId: 'car', kind: 'mobile_robot', online: true, diagnostics: { hardwareHealth: health } },
   ];

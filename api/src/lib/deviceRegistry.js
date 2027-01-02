@@ -24,7 +24,7 @@ const {
   CORE_DEVICE_COMMANDS, DEVICE_KIND_CAPABILITIES, ALLOWED_DEVICE_COMMANDS,
   ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_REASONING_EFFORTS,
   ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_SPEED_PRESETS,
-  normalizeDeviceKind, isCommandAllowedForKind, checkAgentRoverCommand, GENERIC_DEVICE_ACTIONS, cameraTelemetry,
+  normalizeDeviceKind, isCommandAllowedForKind, checkAgentRoverCommand, GENERIC_DEVICE_ACTIONS, OPT_IN_DEVICE_COMMANDS, isActionAdvertised, cameraTelemetry,
   ROVER_WRITE_ACTIONS, ROVER_ACTIVE_TURN_REQUIRED,
 } = require('./deviceCapabilities');
 
@@ -586,8 +586,8 @@ async function dispatchDeviceCommand(store, {
       existing, siblingRelays, action, payload: checked.payload,
       isOnline, sanitizeDeviceId, sanitizeSafeId,
     });
-    const targetIds = ((viaHost && GENERIC_DEVICE_ACTIONS.includes(action)) || action === 'ptz_control')
-      ? targets.filter(id => registry.devices[id].supportedCommands?.includes(action) !== false) : targets;
+    const targetIds = ((viaHost && GENERIC_DEVICE_ACTIONS.includes(action)) || OPT_IN_DEVICE_COMMANDS.includes(action))
+      ? targets.filter(id => isActionAdvertised(action, registry.devices[id].supportedCommands)) : targets;
     if (!targetIds.length) return { ok: false, status: 400, error: 'Device does not advertise this action.' };
     const { ownerTarget, serverOnly, error } = action === 'manage_voiceprints'
       ? resolveOwnerCommand(checked.payload, existing) : {};
