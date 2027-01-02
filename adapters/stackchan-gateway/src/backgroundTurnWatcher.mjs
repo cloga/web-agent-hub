@@ -190,8 +190,8 @@ export function createBackgroundTurnWatcher({
       // Commit audio delivery before the optional Stage update: a failed subtitle must never replay audio.
       announced.add(item.turnId);
       items.delete(item.turnId);
-      listenMode?.markReplied?.(device.id);
       if (idle()) {
+        listenMode?.markReplied?.(device.id);
         if ((device.mode === 'auto' || device.mode === 'realtime') && !device.listening) {
           resumeAutoListening?.(device);
         }

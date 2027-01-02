@@ -520,6 +520,36 @@ test('backgroundTurnWatcher refreshes listenMode and resumes continuous auto-lis
   watcher2.track({ deviceId: device.id, sessionId: 's_bg_1', turnId: turnId2 });
   await watcher2.tick();
   assert.deepEqual(resumed, ['sc-bg-resume']);
+
+  // Entering passive/quiet_lock during speak() must NOT call markReplied or resumeAutoListening
+  const quietDevice = { id: 'sc-bg-quiet', mode: 'auto', conn: { readyState: 'open' }, listening: false };
+  const quietReplied = [];
+  const quietResumed = [];
+  let quietState = { mode: 'active', quietUntilWake: false };
+  const turnId3 = crypto.randomUUID();
+  const watcher3 = createBackgroundTurnWatcher({
+    devices: new Map([[quietDevice.id, quietDevice]]),
+    listenMode: {
+      getState: () => quietState,
+      markReplied: (id) => {
+        quietReplied.push(id);
+        quietState = { mode: 'active', quietUntilWake: false };
+      },
+    },
+    resumeAutoListening: (dev) => quietResumed.push(dev.id),
+    hubClient: { listMessages: async () => [{ turnId: turnId3, role: 'assistant', status: 'completed', content: '安静模式测试结果。' }] },
+    speak: async () => {
+      quietState = { mode: 'passive', passiveReason: 'quiet_lock', quietUntilWake: true };
+      return { ok: true, sentPackets: 2 };
+    },
+    logger: {},
+  });
+  t.after(watcher3.stop);
+  watcher3.track({ deviceId: quietDevice.id, sessionId: 's_bg_1', turnId: turnId3 });
+  await watcher3.tick();
+  assert.deepEqual(quietReplied, []);
+  assert.deepEqual(quietResumed, []);
+  assert.equal(quietState.mode, 'passive');
 });
 
 test('gatewayAsrTurn refreshes listenMode and resumes auto-listening after slow turn moves to background (#1625)', async (t) => {
