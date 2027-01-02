@@ -164,8 +164,14 @@ export function parseXiaozhiJson(rawText) {
         raw: parsed,
       };
 
-    case 'device_event':
-      return DEVICE_EVENTS.has(parsed.event) ? { type: 'device_event', event: parsed.event } : null;
+    case 'device_event': {
+      const { event, emotion } = parsed;
+      if (!DEVICE_EVENTS.has(event)) return null;
+      if ((event === 'fall_tipped' || event === 'hard_shake') && (emotion === 'fall_cry' || emotion === 'fall_dizzy')) {
+        return { type: 'device_event', event, emotion };
+      }
+      return { type: 'device_event', event };
+    }
 
     case 'mcp':
       return {

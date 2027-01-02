@@ -2,9 +2,11 @@ import { buildTtsState } from './protocol.mjs';
 
 const FEEDBACK = new Map([
   ['screen_poke', { cooldown: 5000, emotion: 'poke_angry', text: '哼！轻一点嘛，别弹我！' }],
-  ['fall_tipped', { cooldown: 6000, emotion: 'fall_cry', text: '呜呜，我倒啦！帮我扶起来好吗？' }],
+  ['fall_tipped', { cooldown: 6000, emotion: 'fall_cry', text: '呜呜，我倒啦！帮我扶起来好吗？',
+    dizzyText: '哎呀，摔得我头晕眼花啦！快扶我起来吧！' }],
   ['fall_recovered', { cooldown: 3000, emotion: 'neutral', text: '谢谢你扶我起来，我好啦！' }],
-  ['hard_shake', { cooldown: 6000, emotion: 'fall_cry', text: '呜呜，晃得我头晕啦，轻一点哦！' }],
+  ['hard_shake', { cooldown: 6000, emotion: 'fall_cry', text: '呜呜，晃得我好难受，轻一点嘛！',
+    dizzyText: '哎呀呀，晃得我头好晕，轻一点哦！' }],
 ]);
 
 export function startPhysicalFeedback(device, epoch, signal) {
@@ -28,9 +30,11 @@ export function createPhysicalInteraction({ speakToDevice, isBusy, stage, now = 
   const devices = new Map();
   const idle = (device) => device.conn?.readyState === 'open' && !isBusy(device);
 
-  function handle(device, event) {
+  function handle(device, event, emotion) {
     const feedback = FEEDBACK.get(event);
     if (!feedback || !idle(device)) return false;
+    const line = emotion === 'fall_dizzy' && feedback.dizzyText
+      ? { text: feedback.dizzyText, emotion } : feedback;
     let state = devices.get(device.id);
     if (!state) {
       state = { device, last: new Map(), pending: null };
@@ -43,14 +47,14 @@ export function createPhysicalInteraction({ speakToDevice, isBusy, stage, now = 
     state.pending = controller;
     void (async () => {
       try {
-        await speakToDevice(device, feedback.text, {
+        await speakToDevice(device, line.text, {
           physicalFeedback: true,
           signal: controller.signal,
           shouldStart: () => {
             const startedAt = now();
             if (controller.signal.aborted || !idle(device) || startedAt - receivedAt >= feedback.cooldown) return false;
             state.last.set(event, startedAt);
-            stage?.updateSubtitle?.({ author: 'StackChan', text: feedback.text, emotion: feedback.emotion });
+            stage?.updateSubtitle?.({ author: 'StackChan', text: line.text, emotion: line.emotion });
             return true;
           },
         });

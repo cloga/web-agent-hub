@@ -601,7 +601,7 @@ export function createGatewayDeviceSession({
       }
       if (isDraining() ? isListeningForTurn(device) : (device.listening || !device.activeTurnAbort || msg.text)) void onListenStop(device, msg);
     } else if (msg.type === 'device_event') {
-      physicalInteraction.handle(device, msg.event);
+      physicalInteraction.handle(device, msg.event, msg.emotion);
     } else if (msg.type === 'mcp' && msg.payload) {
       const interaction = {
         speakToDevice: audioRuntime.speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger,

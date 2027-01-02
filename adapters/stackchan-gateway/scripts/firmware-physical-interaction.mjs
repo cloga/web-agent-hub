@@ -1,14 +1,23 @@
-export const PHYSICAL_EMOTIONS = ['poke_angry', 'fall_cry'];
+export const PHYSICAL_EMOTIONS = ['poke_angry', 'fall_cry', 'fall_dizzy'];
 
 // Kept independent of LVGL and the HAL so CI can execute the same C++ on the host.
 export const PHYSICAL_STATE = String.raw`
 enum class PhysicalEvent { None, ScreenPoke, FallTipped, FallRecovered, HardShake };
+enum class FallVisual { None, Cry, Dizzy };
 
 struct PhysicalInteractionState {
     bool tipped = false;
     PhysicalEvent reaction = PhysicalEvent::None;
+    FallVisual fall_visual = FallVisual::None;
+    uint32_t reaction_started = 0;
 
-    PhysicalEvent sample(uint32_t now, const ImuSample& value)
+    const char* fallEmotionName() const
+    {
+        if (fall_visual == FallVisual::None) return nullptr;
+        return fall_visual == FallVisual::Dizzy ? "fall_dizzy" : "fall_cry";
+    }
+
+    PhysicalEvent sample(uint32_t now, const ImuSample& value, bool pick_dizzy)
     {
         const uint32_t age = now - value.millis;
         const float norm2 = value.accel_x * value.accel_x + value.accel_y * value.accel_y
@@ -34,6 +43,8 @@ struct PhysicalInteractionState {
             qualifying_ = false;
             tipped = !tipped;
             reaction = PhysicalEvent::None;
+            if (tipped) chooseFallVisual(pick_dizzy);
+            else fall_visual = FallVisual::None;
             return tipped ? PhysicalEvent::FallTipped : PhysicalEvent::FallRecovered;
         }
         return PhysicalEvent::None;
@@ -43,27 +54,39 @@ struct PhysicalInteractionState {
     {
         if (tipped || reaction != PhysicalEvent::None || !poke_.accept(now, 5000)) return false;
         reaction = PhysicalEvent::ScreenPoke;
-        reaction_started_ = now;
+        reaction_started = now;
         return true;
     }
 
-    bool shake(uint32_t now)
+    bool shake(uint32_t now, bool pick_dizzy)
     {
         if (tipped || !shake_.accept(now, 6000)) return false;
         reaction = PhysicalEvent::HardShake;
-        reaction_started_ = now;
+        reaction_started = now;
+        chooseFallVisual(pick_dizzy);
         return true;
     }
 
     void expire(uint32_t now)
     {
-        if (reaction != PhysicalEvent::None && now - reaction_started_
+        if (reaction != PhysicalEvent::None && now - reaction_started
                 >= (reaction == PhysicalEvent::ScreenPoke ? 3500 : 4000)) {
             reaction = PhysicalEvent::None;
+            fall_visual = FallVisual::None;
         }
     }
 
 private:
+    void chooseFallVisual(bool pick_dizzy)
+    {
+        if (streak_ == 2) pick_dizzy = last_visual_ == FallVisual::Cry;
+        fall_visual = pick_dizzy ? FallVisual::Dizzy : FallVisual::Cry;
+        streak_ = fall_visual == last_visual_ ? streak_ + 1 : 1;
+        last_visual_ = fall_visual;
+    }
+
+    FallVisual last_visual_ = FallVisual::None;
+    int streak_ = 0;
     struct Cooldown {
         bool seen = false;
         uint32_t last = 0;
@@ -76,7 +99,7 @@ private:
         }
     };
     bool qualifying_ = false, has_sample_ = false;
-    uint32_t qualifying_since_ = 0, last_sample_ = 0, reaction_started_ = 0;
+    uint32_t qualifying_since_ = 0, last_sample_ = 0;
     Cooldown poke_, shake_;
 };
 `;
@@ -101,10 +124,11 @@ public:
         const uint32_t now = GetHAL().millis();
         if (now - last_poll_ < 100) return;
         last_poll_ = now;
-        const auto tip = state.sample(now, GetHAL().getImuSample());
+        const bool pick_dizzy = (esp_random() & 1) != 0;
+        const auto tip = state.sample(now, GetHAL().getImuSample(), pick_dizzy);
         const bool shake = shake_pending_.exchange(false);
         const auto event = tip != PhysicalEvent::None ? tip
-                           : shake && state.shake(now) ? PhysicalEvent::HardShake : PhysicalEvent::None;
+                           : shake && state.shake(now, pick_dizzy) ? PhysicalEvent::HardShake : PhysicalEvent::None;
         state.expire(now);
         sync_(event);
     }
@@ -116,6 +140,24 @@ private:
     std::atomic<bool> shake_pending_{false};
     int connection_;
     uint32_t last_poll_ = 0;
+};
+
+class FallDizzyMouthModifier : public Modifier {
+public:
+    void _update(Modifiable& robot) override
+    {
+        const uint32_t now = GetHAL().millis();
+        if (rotation_ && now - last_toggle_ < 600) return;
+        last_toggle_ = now;
+        rotation_ = rotation_ == -25 ? 25 : -25;
+        auto& mouth = robot.avatar().mouth();
+        mouth.setRotation(rotation_);
+        mouth.setWeight(65);
+    }
+
+private:
+    uint32_t last_toggle_ = 0;
+    int rotation_ = 0;
 };
 
 void AnimatePhysicalY(lv_obj_t* object, int from, int to, uint32_t duration, uint32_t delay, bool reverse)
@@ -157,7 +199,7 @@ bool StackChanAvatarDisplay::PhysicalUiCovered() const
 
 bool StackChanAvatarDisplay::IsPhysicalEmotion() const
 {
-    return custom_emotion_ == "poke_angry" || custom_emotion_ == "fall_cry";
+    return ${PHYSICAL_EMOTIONS.map((name) => `custom_emotion_ == "${name}"`).join(' || ')};
 }
 
 void StackChanAvatarDisplay::InstallPhysicalInteraction()
@@ -180,20 +222,22 @@ void StackChanAvatarDisplay::InstallPhysicalInteraction()
             motion.yawServo().setPhysicalHold(false);
             motion.pitchServo().setPhysicalHold(false);
         }
-        const bool crying = state.tipped || state.reaction == PhysicalEvent::HardShake;
+        const char* fall_emotion = state.fallEmotionName();
         if (IsPhysicalEmotion()) {
             const uint32_t duration = custom_emotion_ == "poke_angry" ? 3500 : 4000;
             const bool expired = !state.tipped && GetHAL().millis() - physical_visual_started_ >= duration;
             if (expired || event == PhysicalEvent::FallRecovered || PhysicalUiCovered()) StopCustomEmotionVisuals();
         }
-        if (crying && !PhysicalUiCovered() && (event != PhysicalEvent::None
-                || (state.tipped && hal_bridge::is_xiaozhi_idle() && custom_emotion_.empty()))) {
-            SetEmotion("fall_cry");
+        if (fall_emotion && !PhysicalUiCovered() && (event != PhysicalEvent::None
+                || (hal_bridge::is_xiaozhi_idle() && custom_emotion_.empty()))) {
+            SetEmotion(fall_emotion);
+            // Restoring a covered shake must not restart its four-second timer.
+            if (state.reaction == PhysicalEvent::HardShake) physical_visual_started_ = state.reaction_started;
         }
         switch (event) {
-            case PhysicalEvent::FallTipped: Application::GetInstance().SendStackChanDeviceEvent("fall_tipped"); break;
+            case PhysicalEvent::FallTipped: Application::GetInstance().SendStackChanDeviceEvent("fall_tipped", fall_emotion); break;
             case PhysicalEvent::FallRecovered: Application::GetInstance().SendStackChanDeviceEvent("fall_recovered"); break;
-            case PhysicalEvent::HardShake: Application::GetInstance().SendStackChanDeviceEvent("hard_shake"); break;
+            case PhysicalEvent::HardShake: Application::GetInstance().SendStackChanDeviceEvent("hard_shake", fall_emotion); break;
             default: break;
         }
     }));
@@ -237,7 +281,8 @@ void StackChanAvatarDisplay::RemovePhysicalInteraction()
 bool StackChanAvatarDisplay::ApplyPhysicalEmotion(const char* emotion)
 {
     const bool angry = strcmp(emotion, "poke_angry") == 0;
-    if (!angry && strcmp(emotion, "fall_cry") != 0) return false;
+    const bool dizzy = strcmp(emotion, "fall_dizzy") == 0;
+    if (!angry && !dizzy && strcmp(emotion, "fall_cry") != 0) return false;
     if (PhysicalUiCovered()) return true;
 
     auto& robot = GetStackChan();
@@ -247,9 +292,18 @@ bool StackChanAvatarDisplay::ApplyPhysicalEmotion(const char* emotion)
     physical_visual_started_ = GetHAL().millis();
     photo_owns_modify_lock_ = !avatar.isModifyLocked();
     avatar.setModifyLock(true);
+    thinking_bubble_active_ = true;
+    if (dizzy) {
+        avatar.leftEye().setVisible(false);
+        avatar.rightEye().setVisible(false);
+        custom_decorator_ids_.push_back(avatar.addDecorator(std::make_unique<DizzyDecorator>(overlay, 0, 300)));
+        custom_decorator_ids_.push_back(avatar.addDecorator(std::make_unique<ShyDecorator>(overlay, 0)));
+        game_modifier_id_ = robot.addModifier(std::make_unique<FallDizzyMouthModifier>());
+        avatar.setSpeech("头好晕呀…");
+        return true;
+    }
     avatar.setEmotion(angry ? Emotion::Angry : Emotion::Sad);
     avatar.setSpeech(angry ? "哼！别弹我！" : "呜呜呜…");
-    thinking_bubble_active_ = true;
     if (angry) {
         custom_decorator_ids_.push_back(avatar.addDecorator(std::make_unique<AngryDecorator>(overlay, 0, 360)));
         for (int x : {-70, 70}) {

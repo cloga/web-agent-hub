@@ -168,7 +168,8 @@ struct Protocol {
     void OnIncomingJson(decltype(json) fn) { json = fn; }
     void OnAudioChannelClosed(decltype(close) fn) { close = fn; }
     void OnIncomingAudio(decltype(audio) fn) { audio = fn; }
-    void SendStackChanDeviceEvent(const std::string&) {}
+    std::vector<std::string> events;
+    void SendStackChanDeviceEvent(const std::string& event) { events.push_back(event); }
 };
 ${header}
 ${implementation}
@@ -186,6 +187,22 @@ int main() {
         for (auto& fn : app.scheduled) fn();
         app.scheduled.clear();
     };
+
+    app.SendStackChanDeviceEvent("screen_poke");
+    app.SendStackChanDeviceEvent("fall_tipped", "fall_dizzy");
+    app.SendStackChanDeviceEvent("fall_recovered", "");
+    app.SendStackChanDeviceEvent("hard_shake", "fall_cry");
+    app.SendStackChanDeviceEvent("screen_poke", "fall_dizzy");
+    app.SendStackChanDeviceEvent("hard_shake", "stumped_dizzy");
+    runScheduled();
+    assert((app.protocol_->events == std::vector<std::string>{
+        R"({"type":"device_event","event":"screen_poke"})",
+        R"({"type":"device_event","event":"fall_tipped","emotion":"fall_dizzy"})",
+        R"({"type":"device_event","event":"fall_recovered"})",
+        R"({"type":"device_event","event":"hard_shake","emotion":"fall_cry"})",
+        R"({"type":"device_event","event":"screen_poke"})",
+        R"({"type":"device_event","event":"hard_shake"})"
+    }));
 
     app.SetDeviceState(kDeviceStateSpeaking);
     json("start"); runScheduled(); packet();
