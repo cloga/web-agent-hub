@@ -59,27 +59,34 @@ export function detectLane(rgb, { polarity = 'dark' } = {}) {
   const detectedBands = [nearX, midX, farX].filter(x => x !== null).length;
   const x = nearX !== null && midX !== null ? 0.65 * nearX + 0.35 * midX : nearX ?? midX ?? farX ?? WIDTH / 2;
   const slope = (nearX ?? midX ?? x) - (farX ?? midX ?? x);
-  const consistent = detectedBands === 3 && Math.abs(nearX + farX - 2 * midX) < 16;
+  const inconsistent = detectedBands === 3 && Math.abs(nearX + farX - 2 * midX) >= 16;
+  const confidence = inconsistent ? 0.3 : detectedBands / 3;
+  const trackable = nearX !== null && confidence >= 0.65;
   const mask = new Uint8Array(pixels);
-  // Never erase a disconnected dark object just because it is the widest run in a row.
-  if (consistent) {
-    let previous;
-    for (let y = 92; y <= 176; y++) {
-      const run = runs[y], predicted = nearX + (y - 152) * slope / 47;
-      // Below the near band, perspective widens the tape nonlinearly. Follow only connected runs.
-      const connected = y > 152 && previous && Math.abs(run?.x - previous.x) <= 8
-        && Math.abs(run.width - previous.width) <= 4;
-      if (!run || (!connected && Math.abs(run.x - predicted) > 8)) {
-        previous = undefined;
-        continue;
+  if (trackable) {
+    // Near-to-mid spans 24 rows, not the 47 rows from near to far.
+    const dx = slope / (farX === null ? 24 : 47);
+    // Grow only from measured bands, never across a gap into a disconnected object.
+    for (const direction of [1, -1]) {
+      let previous;
+      for (let y = direction === 1 ? 92 : 176; y >= 92 && y <= 176; y += direction) {
+        const run = runs[y];
+        const inBand = (y >= 142 && y <= 162) || (midX !== null && y >= 118 && y <= 138)
+          || (farX !== null && y >= 96 && y <= 114);
+        const aligned = run && Math.abs(run.x - (nearX + (y - 152) * dx)) <= 8;
+        const connected = run && previous && Math.abs(run.x - previous.x) <= 8
+          && Math.abs(run.width - previous.width) <= 4;
+        if (!(inBand && aligned) && !(connected && (aligned || y > 152))) {
+          previous = undefined;
+          continue;
+        }
+        const start = y * WIDTH + run.start;
+        mask.fill(1, start, start + run.width);
+        previous = run;
       }
-      const start = y * WIDTH + run.start;
-      mask.fill(1, start, start + run.width);
-      previous = run;
     }
   }
-  const confidence = detectedBands === 3 && !consistent ? 0.3 : detectedBands / 3;
-  return { nearX, midX, farX, errorX: x / (WIDTH / 2) - 1, slope, detectedBands, confidence, mask };
+  return { nearX, midX, farX, errorX: x / (WIDTH / 2) - 1, slope, detectedBands, confidence, trackable, mask };
 }
 
 export function sampleFloor(rgb, mask) {

@@ -1,6 +1,7 @@
 import { setImmediate } from 'node:timers/promises';
 import { WIDTH, HEIGHT } from './visionCalibration.mjs';
 import { createAutonomyController } from './autonomyControl.mjs';
+import { wrapYawDeg } from './autonomySafety.mjs';
 
 export function createReplayClock() {
   let now = 0;
@@ -85,8 +86,8 @@ async function run({
   }
   const rover = {
     async fetchTelemetry() {
-      const yaw = Math.atan2(Math.sin(pose.yaw), Math.cos(pose.yaw)) * 180 / Math.PI;
-      return telemetry ?? { batteryPct: 80, imu: { yaw: Math.round(yaw * 10) / 10 } };
+      const yaw = Math.round(pose.yaw * 1800 / Math.PI) / 10;
+      return telemetry ?? { batteryPct: 80, imu: { yaw: wrapYawDeg(yaw) } };
     },
     async drive({ velocity, angularVelocity }) {
       integrate();

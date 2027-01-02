@@ -1,4 +1,4 @@
-import { createSafetySupervisor } from './autonomySafety.mjs';
+import { createSafetySupervisor, wrapYawDeg } from './autonomySafety.mjs';
 import { detectLane, detectFreeSpace, sampleFloor } from './autonomyPerception.mjs';
 
 const rad = Math.PI / 180;
@@ -43,7 +43,7 @@ export function createAutonomyController({
     const space = detectFreeSpace(rgb, { floorModel, ignoreLaneMask: lane?.mask, edgeThreshold });
     if (space.centerNearBlocked) return { reason: 'obstacle_estop' };
     if (space.floorConfidence < 0.5) return { reason: 'floor_estop' };
-    if (lane && (lane.confidence < 0.65 || lane.nearX === null)) return { reason: 'lane_lost_estop' };
+    if (lane && !lane.trackable) return { reason: 'lane_lost_estop' };
     if (space.centerMidBlocked && mode !== 'avoid') return { reason: 'obstacle_stop' };
     if (mode === 'avoid') {
       if (space.centerMidBlocked && (space.recommendedDetour === 'none' || phase === 'bypass'
@@ -59,7 +59,7 @@ export function createAutonomyController({
     const current = telemetry.imu?.yaw;
     if (!Number.isFinite(current) || Math.abs(current) > 360) return { reason: 'imu_estop' };
     if (lastYaw !== undefined) {
-      const delta = ((current - lastYaw + 900) % 360) - 180;
+      const delta = wrapYawDeg(current - lastYaw);
       if (Math.abs(delta) > 45) return { reason: 'imu_estop' };
       yaw += delta * rad;
     }

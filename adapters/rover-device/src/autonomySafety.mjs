@@ -2,6 +2,7 @@ import { inspectFrameQuality } from './autonomyPerception.mjs';
 
 const realtime = { now: () => performance.now(), setTimeout, clearTimeout };
 const between = (n, min, max) => Number.isFinite(n) && n >= min && n <= max;
+export const wrapYawDeg = degrees => ((degrees % 360 + 540) % 360) - 180;
 
 export function safetyLimits({
   maxVelocity = 0.15, allowHigherSpeed = false, maxAngularVelocity = 0.8,
@@ -40,7 +41,7 @@ export function createSafetySupervisor({
     if (!active) return;
     const dt = (clock.now() - active.start) / 1000;
     metrics.distanceM += active.velocity * dt;
-    if (dryRun) previewYaw += active.angularVelocity * dt * 180 / Math.PI;
+    if (dryRun) previewYaw = wrapYawDeg(previewYaw + active.angularVelocity * dt * 180 / Math.PI);
     active = undefined;
   }
 

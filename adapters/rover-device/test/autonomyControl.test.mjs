@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import test from 'node:test';
 import { runAutonomy, main } from '../src/autonomyCli.mjs';
-import { renderScene, replayFrames, runSimulation } from '../src/autonomyReplay.mjs';
+import { createAutonomyController } from '../src/autonomyControl.mjs';
+import { createReplayClock, renderScene, replayFrames, runSimulation } from '../src/autonomyReplay.mjs';
+import { WIDTH } from '../src/visionCalibration.mjs';
 
 test('straight yaw PID counters asymmetric drive drift over one metre', async () => {
   const run = await runSimulation({ mode: 'straight', config: { distanceM: 1 }, driftRadPerSec: 0.1 });
@@ -37,6 +39,58 @@ test('first-person lane corrects lateral and heading errors, slowing into correc
   const lost = await replayFrames({ mode: 'lane', frames: [{ timestamp: 0, rgb: renderScene() }] });
   assert.equal(lost.reason, 'lane_lost_estop');
   assert.equal(lost.metrics.pulses, 0);
+});
+
+function tapeFrame(index, center, missing) {
+  const rgb = renderScene({ index });
+  for (let y = 92; y <= 176; y++) {
+    if ((missing === 'far' && y < 118) || (missing === 'mid' && y >= 118 && y <= 138)) continue;
+    const start = (y * WIDTH + center - 10) * 3;
+    rgb.fill(30, start, start + 20 * 3);
+  }
+  return rgb;
+}
+
+test('lane accepts either two-band startup and transitions, then brakes on a real crossing obstacle', async () => {
+  for (const first of ['far', 'mid']) {
+    const frames = [first, undefined, 'mid', 'far'].map((missing, i) =>
+      ({ rgb: tapeFrame(i, 160, missing), timestamp: i * 100 }));
+    const rgb = tapeFrame(4, 160, 'far');
+    for (let y = 128; y < 141; y++) rgb.fill(50, (y * WIDTH + 120) * 3, (y * WIDTH + 200) * 3);
+    frames.push({ rgb, timestamp: 350 });
+    const run = await replayFrames({ mode: 'lane', frames });
+    assert.equal(run.metrics.pulses, 4, run.reason);
+    assert.ok(run.decisions[0].velocity < run.decisions[1].velocity);
+    assert.equal(run.reason, 'obstacle_estop');
+  }
+});
+
+test('dry-run lane completes a metre past a full turn in both directions', async () => {
+  for (const center of [80, 240]) {
+    const clock = createReplayClock();
+    let rotation = 0;
+    const loop = createAutonomyController({ mode: 'lane', clock, dryRun: true,
+      config: { distanceM: 1 }, onDecision: d => { rotation += d.angularVelocity * 0.1; } });
+    for (let i = 0; i < 150 && loop.state === 'running'; i++) {
+      await loop.frame({ rgb: tapeFrame(i, center), timestamp: clock.now() });
+      await clock.advance(100);
+    }
+    const result = await loop.stop();
+    assert.equal(result.reason, 'distance_reached');
+    assert.ok(rotation * Math.sign(160 - center) > 2 * Math.PI);
+    assert.equal(result.stopConfirmed, null);
+  }
+});
+
+test('external yaw is validated before shortest-arc correction; invalid or discontinuous IMU still latches', async () => {
+  for (const [initial, next] of [[0, -361], [0, 361], [179, -120], [-179, 120], [0, Infinity]]) {
+    const frames = [initial, next].map((yaw, i) => ({
+      rgb: renderScene({ index: i }), timestamp: i * 100, telemetry: { batteryPct: 90, imu: { yaw } },
+    }));
+    const run = await replayFrames({ mode: 'straight', frames });
+    assert.equal(run.reason, 'imu_estop');
+    assert.equal(run.metrics.pulses, 1);
+  }
 });
 
 test('near, mid and boxed-in obstacles brake; no command after a hazard mid-pulse', async () => {

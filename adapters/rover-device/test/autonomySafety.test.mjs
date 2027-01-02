@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAutonomyController } from '../src/autonomyControl.mjs';
 import { createReplayClock, renderScene } from '../src/autonomyReplay.mjs';
+import { createSafetySupervisor } from '../src/autonomySafety.mjs';
 
 function fixture({ config, overrides, onDecision, dryRun = false } = {}) {
   const clock = createReplayClock(), events = [];
@@ -188,5 +189,29 @@ test('dry-run plans without I/O; stop from decision hook prevents dispatch', asy
     await s.frame();
     assert.equal((await s.done).stopConfirmed, dryRun ? null : true);
     assert.deepEqual(s.events, dryRun ? [] : ['read', 'stop', 'stop']);
+  }
+});
+
+test('synthetic IMU stays in the signed half-turn range during multiple full revolutions', async () => {
+  for (const sign of [-1, 1]) {
+    const clock = createReplayClock(), readings = [];
+    const loop = createSafetySupervisor({
+      clock, config: { pulseMs: 350 }, observe: () => ({}),
+      plan({ telemetry }) {
+        readings.push(telemetry.imu.yaw);
+        return { velocity: 0, angularVelocity: sign * 0.8 };
+      },
+    });
+    for (let index = 0; index < 50; index++) {
+      await loop.frame({ rgb: renderScene({ index }), timestamp: clock.now() });
+      await clock.advance(350);
+    }
+    await loop.stop();
+    assert.equal(readings.length, 50);
+    for (const [i, yaw] of readings.entries()) {
+      const angle = sign * 0.8 * 0.35 * i;
+      const expected = Math.atan2(Math.sin(angle), Math.cos(angle)) * 180 / Math.PI;
+      assert.ok(Math.abs(yaw - expected) < 1e-8, `pulse ${i}: ${yaw} vs ${expected}`);
+    }
   }
 });

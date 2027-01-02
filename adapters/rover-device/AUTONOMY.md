@@ -35,7 +35,9 @@ chassis. `replayFrames` takes decoded bytes. Neither path uses the live transpor
 
 `--dry-run` instead of `--simulate` consumes the authenticated local MJPEG stream
 using system FFmpeg, prints decisions and simulates telemetry without contacting
-the chassis. Supply `CAMERA_STREAM_TOKEN` privately; `CAMERA_STREAM_PORT` defaults
+the chassis. Preview and simulation wrap synthetic IMU readings at +/-180 degrees;
+external yaw is checked before computing shortest-arc changes.
+Supply `CAMERA_STREAM_TOKEN` privately; `CAMERA_STREAM_PORT` defaults
 to 18792. The first cached frame is discarded. Age starts at local receipt,
 not capture. The controller checks image quality and repeated content even
 while a pulse is in flight.
@@ -44,7 +46,9 @@ Start with a stable forward-facing camera and **clear floor in the bottom
 reference patch**. `sampleFloor` can instead supply a known clear `config.floorModel`.
 Check the floor, light, tape polarity (`dark` by default, `light` via config),
 yaw and steering signs in preview. The lower image bands are heuristics, not
-metric depth. Similar colours, small or transparent objects, drops, motion and
+metric depth. Lane tracking needs the near band and at least one of mid or far.
+With two bands it slows down and still excludes the tracked tape from floor
+calibration and obstacle detection. Similar colours, small or transparent objects, drops, motion and
 occlusion can defeat monocular detection. Near blockage latches a stop; mid
 blockage also stops except in `avoid`, which can pivot toward a clear sector,
 pass diagonally at up to 0.08 m/s and restore heading. It does not return to

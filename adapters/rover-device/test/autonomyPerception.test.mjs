@@ -71,6 +71,39 @@ test('only the tracked tape is masked; a wider crossing object still blocks', ()
   assert.equal(view().centerNearBlocked, true);
 });
 
+test('two-band masks follow sloped tape through the floor patch, not disconnected objects', () => {
+  for (const missing of ['mid', 'far']) {
+    for (const polarity of ['dark', 'light']) {
+      const rgb = blank(140), tape = polarity === 'dark' ? 30 : 245;
+      for (let y = 92; y <= 176; y++) {
+        if (missing === 'mid' ? y >= 118 && y <= 138 : y < 118) continue;
+        rect(rgb, 148 + Math.round((y - 152) * 0.8), y, 24, 1, [tape, tape, tape]);
+      }
+      const lane = detectLane(rgb, { polarity });
+      assert.equal(lane.detectedBands, 2);
+      assert.equal(lane.confidence, 2 / 3);
+      assert.deepEqual(sampleFloor(rgb, lane.mask), { mean: [140, 140, 140], spread: 0 });
+      const view = detectFreeSpace(rgb, { ignoreLaneMask: lane.mask });
+      assert.equal(view.centerNearBlocked || view.centerMidBlocked, false);
+      assert.equal(lane.mask[missing === 'mid' ? 105 * WIDTH + 122 : 128 * WIDTH + 141], 1);
+      const y = missing === 'mid' ? 126 : 102;
+      const x = 160 + Math.round((y - 152) * 0.8);
+      rect(rgb, x - 10, y, 20, 5, [tape, tape, tape]);
+      assert.equal(detectLane(rgb, { polarity }).mask[y * WIDTH + x], 0);
+    }
+  }
+});
+
+test('no masking for absent near band, near alone or contradictory three-band detections', () => {
+  for (const [near, mid, far] of [[null, 150, 150], [150, null, null], [150, 100, 150]]) {
+    const rgb = blank(160);
+    for (const [x, y] of [[near, 142], [mid, 118], [far, 96]]) {
+      if (x !== null) rect(rgb, x, y, 18, 19, [40, 40, 40]);
+    }
+    assert.ok(!detectLane(rgb).mask.some(Boolean));
+  }
+});
+
 test('320x180 RGB24 CPU perception budget', t => {
   const rgb = blank(175);
   rect(rgb, 164, 92, 14, 88, [60, 60, 60]);
