@@ -7,8 +7,9 @@ import { createReadonlyToolExecutor, isIndependentRead } from '../../shared/read
 import { checkDeviceBundle, checkDeviceRegistration, deviceFixture } from '../../shared/test/deviceCommandParity.mjs';
 
 for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' }, { executionMode: 'hitl' },
+  { phaseProfile: 'stackchan', member: { memberId: 'account', role: 'family' }, ownerOnly: false },
   { executionMode: 'readonly', chief: true }]) {
-  test(`Copilot registers shared device and escalation tools in ${options.chief ? 'Chief' : options.executionMode}`, async t => {
+  test(`Copilot registers scoped device tools in ${options.chief ? 'Chief' : options.executionMode ?? 'member voice'}`, async t => {
     const fixture = deviceFixture(options);
     class Client {
       async start() {}
@@ -29,6 +30,7 @@ for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' },
       }
     }
     const runner = createCopilotRunner({
+      ownerOnly: options.ownerOnly ?? true,
       engine: 'sdk', copilotBin: 'copilot', sessionMapPath: '', sdkLoader: async () => ({ CopilotClient: Client }),
     });
     t.after(() => runner.stop());
@@ -117,15 +119,19 @@ test('discovery intersects advertisements, projects only compact telemetry and r
   assert.equal((await run(drive)).code, 'DEVICE_NOT_FOUND');
 });
 
-test('family and kid can stop, dock and diagnose but cannot control camera privacy, lights on rover or drive', async () => {
+test('non-owner members can operate an accessible rover but cannot control camera privacy or streaming', async () => {
   for (const role of ['family', 'kid']) {
-    const { tools, posts } = deviceFixture({ member: { role, memberId: role } });
+    const { tools, posts } = deviceFixture({ member: { role, memberId: role }, phaseProfile: 'stackchan' });
     const run = args => tools.device_command.execute(args);
-    for (const args of [drive, { action: 'set_led', deviceId: 'car', payload: rgb },
-      { action: 'privacy_mode', payload: { enabled: false } }, { action: 'stream_control', payload: { action: 'start' } }]) {
+    for (const args of [{ action: 'privacy_mode', payload: { enabled: false } }, { action: 'stream_control', payload: { action: 'start' } }]) {
       assert.equal((await run(args)).code, 'DEVICE_FORBIDDEN');
     }
+    assert.equal((await run({ action: 'drive', payload: { velocity: 0.26 } })).code, 'DEVICE_INVALID_PARAMS');
     assert.equal(posts.length, 0);
+    for (const args of [drive, { action: 'set_led', payload: rgb }, { action: 'set_oled', payload: { text: 'T1' } }]) {
+      assert.equal((await run({ ...args, deviceId: 'car' })).ok, true);
+      assert.equal(posts.at(-1).sourceTurnId, 'turn');
+    }
     for (const action of ['stop', 'dock', 'get_diagnostics']) assert.equal((await run({ action, deviceId: 'car' })).ok, true);
   }
 });

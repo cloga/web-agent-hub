@@ -84,92 +84,59 @@ async function handoffFixture(t) {
   return { ...f, chief, send };
 }
 
-test('bound rover writes require the current single-speaker owner even with automatic handoff disabled', async t => {
-  const { store, sessionId, gateway, owner, host, command, turn, beat } = await fixture(t);
+for (const role of ['owner', 'kid']) test(`bound ${role} turn can issue bounded rover writes without attestation`, async t => {
+  const { store, sessionId, gateway, host } = await fixture(t, role);
   const rover = 'test-rover';
   const heartbeat = () => handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({
     deviceId: rover, kind: 'mobile_robot', hardwareReachable: true, hardwareHealth: { battery: { level: 65 } },
   }) });
   await heartbeat();
-  assert.equal((await command(owner, { action: 'bind_owner', id: profile.id })).status, 202);
-  await beat();
-  const { turnId, entry } = await turn(gateway, { autoReadonlyEnabled: false, verifiedAt: Date.now() - 120_000 });
-  assert.equal(entry.verifiedOwner, false, 'automatic handoff is not required');
-  const send = (action, payload = {}, sourceTurnId = turnId) => handlePostDeviceCommand({
+  const submitted = await handleSubmitTurn({ headers: gateway, params: { sessionId }, json: async () => ({
+    prompt: 'rover-test', executionMode: 'hitl',
+  }) });
+  assert.equal(submitted.status, 202);
+  const { turnId } = submitted.jsonBody;
+  const session = await store.getSession(sessionId);
+  assert.ok(!session.turnVoiceprintAttestations?.[turnId]);
+  const send = (action, payload = {}, sourceTurnId) => handlePostDeviceCommand({
     headers: host, params: { deviceId: rover }, json: async () => ({ sessionId, sourceTurnId, action, payload }),
   });
   const drive = { velocity: -0.25, angularVelocity: 1.2, durationMs: 1500, watchdogTimeoutMs: 500, minBatteryPct: 15 };
-  const writes = [['drive', drive], ['set_led', { brightness: 5 }]];
+  const writes = [['drive', drive], ['set_led', { brightness: 5 }], ['set_oled', { lineNum: 0, text: 'T1' }]];
   const denied = async sourceTurnId => {
     for (const [action, payload] of writes) {
       const response = await send(action, payload, sourceTurnId);
       assert.equal(response.status, 403, action);
-      assert.equal(response.jsonBody.code, 'ROVER_VOICEPRINT_REQUIRED');
+      assert.equal(response.jsonBody.code, 'ROVER_ACTIVE_TURN_REQUIRED');
       assert.equal(response.jsonBody.doNotRetry, true);
-      assert.match(response.jsonBody.error, /声纹/);
-      assert.doesNotMatch(JSON.stringify(response.jsonBody), /profileId|score|verifiedAt/);
+      assert.match(response.jsonBody.error, /活跃轮次/);
     }
   };
-  for (const [action, payload] of writes) assert.equal((await send(action, payload)).status, 202);
-  assert.deepEqual((await heartbeat()).jsonBody.commands.map(c => c.action), ['drive', 'set_led']);
+  for (const [action, payload] of writes) assert.equal((await send(action, payload, turnId)).status, 202, action);
+  assert.deepEqual((await heartbeat()).jsonBody.commands.map(c => c.action), ['drive', 'set_led', 'set_oled']);
   for (const fields of [{ velocity: 0.251 }, { velocity: -0.251 }, { angularVelocity: 1.201 },
     { angularVelocity: -1.201 }, { durationMs: 1501 }, { watchdogTimeoutMs: 501 }, { minBatteryPct: 14 }]) {
-    assert.equal((await send('drive', { ...drive, ...fields })).status, 400, JSON.stringify(fields));
+    assert.equal((await send('drive', { ...drive, ...fields }, turnId)).status, 400, JSON.stringify(fields));
   }
   await denied('earlier');
-  await denied('');
-  const patch = evidence => store.updateSession(sessionId, { turnVoiceprintAttestations: { [turnId]: evidence } });
-  for (const fields of [{ matched: false }, { multiSpeaker: true }, { stickyUsed: true }, { complete: false },
-    { hasEarlierAudio: true }, { reason: 'sticky_followup' }, { profileId: 'other' }, { boundMemberId: '' },
-    { sourceTurnId: 'other' }, { sourceSessionId: 'other' }, { deviceId: 'other' }, { score: 0.67 },
-    { effectiveMinScore: 0.8 }, { margin: 0.07 }, { secondBestScore: 0.61 }, { minMargin: 0.09 },
-    { secondBestScore: null, rejectionReason: 'invalid_competitor' }, { verifiedAt: new Date(Date.now() - 300_001).toISOString() },
-    { verifiedAt: new Date(Date.now() + 60_000).toISOString() }, { verifiedAt: '' }]) {
-    await patch({ ...entry, ...fields });
-    await denied();
-  }
-  await patch(null);
   await denied();
+  const active = session.queueActiveTurns[turnId];
+  for (const queueActiveTurns of [
+    { [turnId]: { ...active, callbackWake: true } }, { [turnId]: { ...active, cancelRequestedAt: session.createdAt } },
+    { [turnId]: { ...active, hostId: 'other' } }, { [turnId]: { ...active, memberId: 'other' } },
+    { [turnId]: active, other: active }, {},
+  ]) {
+    await store.updateSession(sessionId, { queueActiveTurns });
+    await denied(turnId);
+  }
   for (const action of ['stop', 'dock', 'get_diagnostics']) assert.equal((await send(action)).status, 202);
   assert.deepEqual((await heartbeat()).jsonBody.commands.map(c => c.action), ['stop', 'dock', 'get_diagnostics']);
-  await patch({ ...entry, secondBestScore: null, margin: null });
-  assert.equal((await send('set_led', { brightness: 0 })).status, 202);
-  assert.equal((await command(owner, { action: 'unbind_owner' })).status, 202);
-  await denied();
-  assert.equal((await command(owner, { action: 'bind_owner', id: profile.id })).status, 202);
-  await beat();
-  const save = store.saveDeviceRegistry.bind(store);
-  let raced = false;
-  store.saveDeviceRegistry = async (etag, value) => {
-    if (raced) return save(etag, value);
-    raced = true;
-    const current = await store.getDeviceRegistry();
-    current.value.devices[deviceId].diagnostics.voiceprints.ownerProfileId = '';
-    await save(current.etag, current.value);
-    return false;
-  };
-  await denied();
-  assert.equal(raced, true, 'recheck a revoked gateway profile on a registry conflict');
-  await beat();
-  assert.equal((await send('set_led', { brightness: 0 })).status, 202);
-  await store.updateSession(sessionId, { queueActiveTurns: {} });
-  await denied();
-});
-
-test('a kid on a bound session can always stop and diagnose but cannot issue rover writes', async t => {
-  const { sessionId, host, gateway } = await fixture(t, 'kid');
-  const rover = 'test-rover';
-  await handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({ deviceId: rover, kind: 'mobile_robot' }) });
-  const send = action => handlePostDeviceCommand({
-    headers: host, params: { deviceId: rover }, json: async () => ({ sessionId, action, payload: {} }),
-  });
-  for (const action of ['drive', 'set_led']) {
-    const response = await send(action);
-    assert.equal(response.status, 403);
-    assert.equal(response.jsonBody.code, 'ROVER_VOICEPRINT_REQUIRED');
-    assert.equal(response.jsonBody.doNotRetry, true);
+  await store.updateSession(sessionId, { queueActiveTurns: session.queueActiveTurns });
+  for (const fields of [{ executionMode: 'no_tools' }, { chiefReadonly: true }, { turnId: 'newer' }]) {
+    await store.appendMessage(sessionId, { role: 'user', turnId, executionMode: 'hitl', ...fields });
+    await denied(turnId);
   }
-  for (const action of ['stop', 'dock', 'get_diagnostics']) assert.equal((await send(action)).status, 202);
+  assert.deepEqual((await heartbeat()).jsonBody.commands, []);
 });
 
 test('device restore keeps preset model choices and the routing opt-out', async (t) => {

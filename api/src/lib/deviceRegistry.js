@@ -25,6 +25,7 @@ const {
   ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_REASONING_EFFORTS,
   ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_SPEED_PRESETS,
   normalizeDeviceKind, isCommandAllowedForKind, checkAgentRoverCommand, GENERIC_DEVICE_ACTIONS, cameraTelemetry,
+  ROVER_WRITE_ACTIONS, ROVER_ACTIVE_TURN_REQUIRED,
 } = require('./deviceCapabilities');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
@@ -536,8 +537,7 @@ async function getDevice(store, deviceId, { now = Date.now() } = {}) {
 }
 
 async function dispatchDeviceCommand(store, {
-  deviceId,
-  expectedKind, viaHost = false, permitsRover,
+  deviceId, expectedKind, viaHost = false, permitsRover,
   action,
   payload = {},
   requestedBy = '',
@@ -577,8 +577,8 @@ async function dispatchDeviceCommand(store, {
       const ms = Date.parse(rec?.lastSeenAt || '');
       return Boolean(Number.isFinite(ms) && now - ms <= DEVICE_ONLINE_WINDOW_MS);
     };
-    if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led', 'set_oled'].includes(action)) {
-      if (!await permitsRover?.(registry.devices)) return { ok: false, status: 403, code: 'ROVER_VOICEPRINT_REQUIRED' };
+    if (viaHost && kind === 'mobile_robot' && ROVER_WRITE_ACTIONS.includes(action)) {
+      if (!await permitsRover?.(registry.devices)) return { status: 403, ...ROVER_ACTIVE_TURN_REQUIRED };
       const error = checkAgentRoverCommand(action, payload, existing, isOnline(existing));
       if (error) return { ok: false, status: 400, error };
     }

@@ -2985,7 +2985,7 @@ test('Slice 3A: mobile_robot sanitizer enforces hard safety bounds for drive, pa
     { velocity: 0.5, durationMs: 6000, watchdogTimeoutMs: 200 }, // durationMs > 5000
     { velocity: 0.5, durationMs: 10, watchdogTimeoutMs: 200 }, // durationMs < 50
     { velocity: 0.5, durationMs: 500, watchdogTimeoutMs: 200, angularVelocity: 2.5 }, // angularVelocity > 2.0
-    { velocity: 0.5, durationMs: 500, watchdogTimeoutMs: 200, minBatteryPct: 5 }, // minBatteryPct < 10
+    { velocity: 0.5, durationMs: 500, watchdogTimeoutMs: 200, minBatteryPct: 14 },
   ];
   for (const payload of badDrives) {
     const res = await enqueueDeviceCommand(store, {
