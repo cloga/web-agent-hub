@@ -3026,7 +3026,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               reasoningEffort: 'high',
               contextTier: 'long_context',
               toolPolicy: 'safe_readonly',
-              speedPreset: '',
+              speedPreset: 'deep',
             },
           },
           { action: 'bind_session', payload: { sessionId: 'chat' } },
