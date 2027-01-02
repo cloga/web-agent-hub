@@ -54,6 +54,46 @@ async function fixture(t, options = {}) {
   return { send, startDrive, tick, calls, roverClient, adapter };
 }
 
+test('heartbeat advertises only the configured private console origin, never the chassis or credentials', async t => {
+  const beats = [];
+  await fixture(t, {
+    lanUrl: 'http://192.168.1.20:18790/rover?ignored=omit-me',
+    fetchImpl: async (_, init) => { beats.push(JSON.parse(init.body)); return Response.json({}); },
+  });
+  assert.equal(beats[0].lanUrl, 'http://192.168.1.20:18790');
+  assert.doesNotMatch(JSON.stringify(beats), /omit-me|18794/);
+});
+
+test('stream changes velocity without a second ramp and cannot renew itself past its watchdog', async t => {
+  const { send, calls, tick, roverClient } = await fixture(t);
+  const stream = { action: 'drive', payload: { ...payload, stream: true, durationMs: 1000 } };
+  assert.equal((await send({ ...stream, payload: { ...stream.payload, stream: 1 } })).status, 400);
+  assert.equal((await send({ ...stream, waitForCompletion: true })).status, 400);
+  assert.equal((await send(stream)).data.effectiveDurationMs, 500);
+  assert.ok(calls[0].velocity < 0.2);
+  await tick(120);
+  calls.length = 0;
+  roverClient.drive = async cmd => { calls.push(cmd); t.mock.timers.tick(9); return cmd; };
+  const next = await send({ action: 'drive', payload: { ...stream.payload, velocity: 0.25, watchdogTimeoutMs: 200 } });
+  assert.equal(next.data.chassisRttMs, 9);
+  assert.deepEqual(calls, [{ velocity: 0.25, angularVelocity: -1 }]);
+  await tick(190);
+  assert.equal(calls.length, 1);
+  await tick(1);
+  assert.equal(calls.at(-1), 'stop');
+  await send(stream);
+  assert.ok(calls.at(-1).velocity < 0.2);
+  roverClient.stop = async () => { calls.push('stop'); t.mock.timers.tick(4); };
+  assert.equal((await send({ action: 'stop' })).data.chassisRttMs, 4);
+  const count = calls.length;
+  await tick(600);
+  assert.equal(calls.length, count);
+  roverClient.fetchTelemetry = async () => ({ batteryPct: 14 });
+  await tick(500);
+  assert.equal((await send(stream)).errorCode, 'ROVER_LOW_BATTERY');
+  assert.equal(calls.at(-1), 'stop');
+});
+
 test('loopback requires a dedicated token, an exact endpoint and a strict bounded command', async t => {
   const hostToken = crypto.randomUUID();
   for (const token of [hostToken, '', 'contains whitespace']) {

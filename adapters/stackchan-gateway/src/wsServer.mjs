@@ -168,7 +168,7 @@ export function createWebSocketServer({
         url,
         auth,
         socket,
-        maxPayloadBytes,
+        maxPayloadBytes: Math.min(maxPayloadBytes, auth?.maxPayloadBytes ?? maxPayloadBytes),
       });
 
       wss.clients.add(conn);

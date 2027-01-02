@@ -3,6 +3,13 @@
 
   const TIMEOUT_TEXT = '等待回执超时，请确认小车状态，勿重复发送';
   const commandLabels = { drive: '行驶', stop: '急停', dock: '停车', set_led: '车灯', set_oled: 'OLED', get_diagnostics: '遥测' };
+  const receivers = new Map();
+
+  function handleReceiptFrame({ from, data: result }) {
+    if (from !== 'server' || result?.type !== 'device.command.result' || typeof result.ok !== 'boolean'
+      || !result.commandId || !Object.hasOwn(commandLabels, result.action)) return;
+    receivers.get(result.deviceId)?.(result);
+  }
 
   function describeResult(label, result) {
     const data = result.data || {};
@@ -49,7 +56,7 @@
     });
   }
 
-  async function waitForReceipt(deviceId, commandId, action, { fetchImpl, signal, timeoutMs = 10000, pollMs = 150 } = {}) {
+  async function waitForReceipt(deviceId, commandId, action, { fetchImpl, signal, pushed, timeoutMs = 10000, pollMs = 150 } = {}) {
     if (signal?.aborted) throw new Error('已取消等待回执');
     const controller = new AbortController();
     let rejectAbort;
@@ -60,16 +67,15 @@
     signal?.addEventListener('abort', onAbort, { once: true });
     const deadline = Date.now() + timeoutMs;
     let delay = pollMs;
-    try {
+    async function poll() {
       while (Date.now() < deadline) {
-        await Promise.race([pause(Math.min(delay, Math.max(1, deadline - Date.now())), controller.signal), interrupted]);
-        const body = await Promise.race([(async () => {
-          const res = await fetchImpl(`/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`, {
-            method: 'GET', credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
-          });
-          if (!res.ok) throw new Error(`查询回执失败（HTTP ${res.status}）`);
-          return res.json();
-        })(), interrupted]);
+        await pause(Math.min(delay, Math.max(1, deadline - Date.now())), controller.signal);
+        controller.signal.throwIfAborted();
+        const res = await fetchImpl(`/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`, {
+          method: 'GET', credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`查询回执失败（HTTP ${res.status}）`);
+        const body = await res.json();
         if (body.deviceId !== deviceId || (body.commandId && body.commandId !== commandId)
           || (body.action && body.action !== action)) throw new Error('指令回执不匹配');
         if (body.status === 'expired') throw new Error('指令已过期或被急停取消');
@@ -82,6 +88,9 @@
         delay = Math.min(1000, Math.round(delay * 1.5));
       }
       throw new Error(TIMEOUT_TEXT);
+    }
+    try {
+      return await Promise.race([poll(), interrupted, ...(pushed ? [pushed] : [])]);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -91,6 +100,29 @@
 
   function createController({ deviceId, prefs, fetchImpl, sendCommand, getDevice, setStatus, setFeedback, onRefresh, onStop, receiptPollMs, receiptTimeoutMs }) {
     let disposed = false, commandSeq = 0, pollAbort = null, activeItem = null;
+    const early = new Map();
+    function finishReceipt(item, result, source) {
+      item.failed = result.ok !== true;
+      item.pending = false;
+      item.text = describeResult(item.label, result);
+      if (item === activeItem) {
+        prefs.rtt = { source, totalMs: Math.max(0, Date.now() - item.sentAt), chassisMs: result.data?.chassisRttMs };
+      }
+    }
+    function receive(result) {
+      const item = prefs.traces.find(t => t.local && t.commandId === result.commandId && t.action === result.action);
+      if (item?.pending && item.pulse) {
+        finishReceipt(item, result, '推送');
+        update(item);
+      } else if (item && item === activeItem && item.pending) {
+        item.resolvePush?.(result);
+      } else if (activeItem?.pending && !activeItem.commandId && result.action === activeItem.action) {
+        // A fast adapter can finish before the POST returns its assigned ID.
+        early.set(result.commandId, result);
+        if (early.size > 8) early.delete(early.keys().next().value);
+      }
+    }
+    receivers.set(deviceId, receive);
     const update = item => {
       prefs.update?.();
       if (!disposed && item === activeItem) setStatus(item.text, item.failed ? 'error' : item.finished ? 'ok' : 'pending');
@@ -114,7 +146,9 @@
       const controller = new AbortController();
       pollAbort = controller;
       const seq = ++commandSeq;
-      const item = { action, label, text: `正在发送：${label}`, local: true, pending: true, at: Date.now() };
+      early.clear();
+      const item = { action, label, text: `正在发送：${label}`, local: true, pending: true,
+        pulse: opts.skipReceipt, sentAt: Date.now(), at: Date.now() };
       activeItem = item;
       prefs.traces.unshift(item);
       prefs.traces.splice(5);
@@ -130,21 +164,26 @@
         item.at = Date.parse(queued.data?.command?.createdAt) || item.at;
         item.text = `排队执行中（${item.commandId}）…`;
         update(item);
-        // Hold pulses reconcile from durable telemetry traces; never label a queued pulse completed.
-        if (opts.skipReceipt) return true;
-        if (!fetchImpl) throw new Error('无法查询指令回执，请确认小车状态');
-        const result = await waitForReceipt(deviceId, item.commandId, action, {
-          fetchImpl, signal: controller.signal, timeoutMs: receiptTimeoutMs, pollMs: receiptPollMs,
-        });
+        let result = early.get(item.commandId);
+        early.clear();
+        // Pulses never block the next renewal; later pushes or durable traces reconcile them.
+        if (item.pulse && !result) return true;
+        let source = '推送';
+        if (!result) {
+          if (!fetchImpl) throw new Error('无法查询指令回执，请确认小车状态');
+          const pushed = new Promise(resolve => { item.resolvePush = resolve; });
+          result = await waitForReceipt(deviceId, item.commandId, action, {
+            fetchImpl, signal: controller.signal, pushed, timeoutMs: receiptTimeoutMs, pollMs: receiptPollMs,
+          });
+          if (result.type !== 'device.command.result') source = '轮询';
+        }
         if (disposed || seq !== commandSeq) return false;
-        item.failed = result.ok !== true;
-        item.pending = false;
-        item.text = describeResult(label, result);
+        finishReceipt(item, result, source);
         if (!item.failed && action === 'set_led' && item.at >= prefs.ledAt) {
           prefs.ledBrightness = result.data?.pwm ?? payload.brightness;
           prefs.ledAt = item.at;
         }
-        void onRefresh();
+        if (!item.pulse) void onRefresh();
         return !item.failed;
       } catch (err) {
         if (disposed || seq !== commandSeq) return false;
@@ -154,13 +193,14 @@
         setFeedback?.(item.text, 'error');
         return false;
       } finally {
+        delete item.resolvePush;
         item.finished = true;
         if (prefs.ledPending === item) prefs.ledPending = null;
         // Only this request may release its busy token; old requests cannot release a newer stop.
         if (pollAbort === controller) pollAbort = null;
         if (!disposed) {
           prefs.update?.();
-          if (seq === commandSeq) setStatus(item.text, item.failed ? 'error' : opts.skipReceipt ? 'pending' : 'ok');
+          if (seq === commandSeq) setStatus(item.text, item.failed ? 'error' : item.pending ? 'pending' : 'ok');
         }
       }
     }
@@ -174,9 +214,14 @@
         const latest = activeItem || prefs.traces[0];
         if (latest && !pollAbort) setStatus(latest.text, latest.failed ? 'error' : latest.pending ? 'pending' : 'ok');
       },
-      dispose() { disposed = true; pollAbort?.abort(); pollAbort = null; },
+      dispose() {
+        disposed = true;
+        if (receivers.get(deviceId) === receive) receivers.delete(deviceId);
+        pollAbort?.abort();
+        pollAbort = null;
+      },
     };
   }
 
-  window.RoverCommandUi = { describeResult, mergeRecent, waitForReceipt, createController };
+  window.RoverCommandUi = { describeResult, mergeRecent, waitForReceipt, createController, handleReceiptFrame };
 })();

@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { createWaveshareRoverClient, clampNumber } from './waveshare.mjs';
+import { assertSafeLanRoverUrl, createWaveshareRoverClient, clampNumber } from './waveshare.mjs';
 import { startPubsubWakeup } from './pubsubWakeup.mjs';
 import { createLocalControlServer } from './localControlServer.mjs';
 
@@ -24,11 +24,11 @@ function validateMountedCameraId(raw) {
 }
 
 // Equal steps on both edges give the same area as a linear trapezoid.
-function profileStep(duration, elapsed, continuing) {
+function profileStep(duration, elapsed, continuing, stream) {
   const ramp = duration >= 240 ? Math.min(180, Math.floor(duration / 4)) : 0;
   if (!ramp) return { scale: 1, next: duration };
   const count = Math.round(ramp / 60);
-  const tail = duration - ramp;
+  const tail = stream ? duration : duration - ramp;
   if ((continuing || elapsed >= ramp) && elapsed < tail) return { scale: 1, next: tail };
   const offset = elapsed < ramp ? 0 : tail;
   const index = Math.floor((elapsed - offset) * count / ramp);
@@ -53,6 +53,7 @@ export function createRoverDeviceAdapter({
   displayName = process.env.ROVER_DISPLAY_NAME || '微雪越野小车',
   roverBaseUrl = process.env.ROVER_BASE_URL,
   mountedCameraId = process.env.ROVER_MOUNTED_CAMERA_ID || '',
+  lanUrl = process.env.ROVER_LAN_URL || process.env.STACKCHAN_LAN_URL || '',
   pollIntervalMs = Number(process.env.ROVER_POLL_INTERVAL_MS || DEFAULT_POLL_MS),
   pubsubWakeup = !/^(0|false)$/i.test(process.env.ROVER_PUBSUB_WAKEUP || ''),
   WebSocketImpl = globalThis.WebSocket,
@@ -111,10 +112,11 @@ export function createRoverDeviceAdapter({
   }
 
   async function sendStop(reason, seq) {
+    const started = nowMs();
     try {
       await client.stop();
       if (seq === motionSeq) moving = false;
-      return { ok: true, reason };
+      return { ok: true, reason, chassisRttMs: Math.round(nowMs() - started) };
     } catch (err) {
       const failure = chassisFailure(err);
       lastError = failure.errorCode;
@@ -169,12 +171,13 @@ export function createRoverDeviceAdapter({
     }
   }
 
-  async function drive(payload, signal, commandId, wait = false) {
+  async function drive(payload, signal, commandId, wait, stream) {
     const replacedExpiry = stopTimer ? stopAt : 0;
     const { velocity, angularVelocity = 0 } = payload;
-    // An identical hold renewal at cruise should not dip back to startup speed.
+    // A stream may change direction at cruise; an ordinary hold must match both axes.
     const continuing = !wait && replacedExpiry > nowMs() && motion?.acknowledged
-      && motion.command.velocity === velocity && motion.command.angularVelocity === angularVelocity;
+      && (stream ? moving && motion.stream
+        : motion.command.velocity === velocity && motion.command.angularVelocity === angularVelocity);
     const seq = invalidateMotion();
     motion?.finish();
     const durationMs = Math.round(clampNumber(payload.durationMs ?? 500, 50, MAX_DRIVE_DURATION_MS, 500));
@@ -192,7 +195,7 @@ export function createRoverDeviceAdapter({
       lastWrite = now;
     }
     const current = motion = {
-      wait,
+      wait, stream,
       get started() { return startedAtMs !== undefined; },
       freeze() {
         if (endedAt !== undefined) return;
@@ -282,7 +285,7 @@ export function createRoverDeviceAdapter({
       }
       deadline ??= now + durationMs;
       startedAtMs ??= now;
-      const step = profileStep(durationMs, now - startedAtMs, continuing);
+      const step = profileStep(durationMs, now - startedAtMs, continuing, stream);
       const command = { velocity: velocity * step.scale, angularVelocity: angularVelocity * step.scale };
       const sliceMs = Math.min(deadline - now, watchdogTimeoutMs);
       const expiry = now + sliceMs;
@@ -292,7 +295,9 @@ export function createRoverDeviceAdapter({
       current.command = command;
       current.acknowledged = false;
       const timer = armStop(expiry, expiry === deadline ? 'duration_complete' : 'watchdog');
+      const writeStarted = nowMs();
       const driven = await client.drive(command);
+      const chassisRttMs = Math.round(nowMs() - writeStarted);
       if (seq !== motionSeq || stopTimer !== timer || nowMs() >= expiry) {
         // Reassert a stop after a late write, without cancelling a newer drive.
         if (seq === motionSeq) await emergencyStop('late_drive_ack', lateAck);
@@ -310,7 +315,7 @@ export function createRoverDeviceAdapter({
           if (!result.ok) logger.warn?.({ event: 'rover.drive.renew_failed', commandId, errorCode: result.errorCode });
         }, Math.max(0, renewAt - nowMs()));
       }
-      receipt ??= { ...driven, durationMs, effectiveDurationMs: durationMs, watchdogTimeoutMs };
+      receipt ??= { ...driven, durationMs, effectiveDurationMs: durationMs, watchdogTimeoutMs, chassisRttMs };
       return { ok: true, data: receipt };
     }
 
@@ -322,11 +327,11 @@ export function createRoverDeviceAdapter({
     return done.promise;
   }
 
-  async function perform(action, payload, signal, commandId, wait = false) {
+  async function perform(action, payload, signal, commandId, wait = false, stream = false) {
     try {
       if (action === 'stop' || action === 'dock') {
         const res = await emergencyStop(action);
-        return res.ok ? { ok: true, data: { stopped: true, protocol: 't1', left: 0, right: 0 } } : res;
+        return res.ok ? { ok: true, data: { stopped: true, protocol: 't1', left: 0, right: 0, chassisRttMs: res.chassisRttMs } } : res;
       }
 
       if (action === 'drive') {
@@ -338,7 +343,7 @@ export function createRoverDeviceAdapter({
           await emergencyStop('invalid_drive');
           return { ok: false, errorCode: 'ROVER_INVALID_PAYLOAD', error: 'Invalid drive payload.' };
         }
-        return drive(payload, signal, commandId, wait);
+        return drive(payload, signal, commandId, wait, stream);
       }
 
       if (action === 'set_led') {
@@ -406,7 +411,7 @@ export function createRoverDeviceAdapter({
     const result = await perform(action, cmd?.payload ?? {}, signal, commandId);
     const entry = { event: 'rover.command.completed', commandId, action, ok: result.ok,
       errorCode: result.errorCode, elapsedMs: Date.now() - started };
-    for (const key of ['left', 'right', 'io4', 'io5', 'pwm']) {
+    for (const key of ['left', 'right', 'io4', 'io5', 'pwm', 'chassisRttMs']) {
       if (Number.isFinite(result.data?.[key])) entry[key] = result.data[key];
     }
     if (result.ok) logger.info?.(entry);
@@ -428,6 +433,7 @@ export function createRoverDeviceAdapter({
         version: '0.1.0',
         startedAt,
         activeSessionId,
+        ...(server && gatewayOrigin ? { lanUrl: gatewayOrigin } : {}),
         ...(resolvedMountedCameraId ? { mountedCameraId: resolvedMountedCameraId } : {}),
         hardwareReachable: roverReachable,
         connectedHardware: roverReachable
@@ -497,8 +503,18 @@ export function createRoverDeviceAdapter({
     ...localControl, hostToken: cleanToken, logger,
     health: () => ({ reachable: roverReachable, moving, batteryPct: lastTelemetry?.batteryPct ?? null,
       yawDeg: yawOf(lastTelemetry), calibration }),
-    execute: (action, payload, wait) => perform(action, payload, undefined, '', wait),
+    execute: (action, payload, wait, stream) => perform(action, payload, undefined, '', wait, stream),
   });
+  let gatewayOrigin = '';
+  if (server && lanUrl) {
+    try {
+      const origin = assertSafeLanRoverUrl(lanUrl);
+      if (/^http:\/\/(?:127\.|localhost)/.test(origin)) throw new Error('Loopback is not a LAN gateway');
+      gatewayOrigin = origin;
+    } catch {
+      logger.warn?.('[rover-device] invalid LAN console URL; cloud control only');
+    }
+  }
 
   function start() {
     if (running) return;

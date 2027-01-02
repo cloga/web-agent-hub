@@ -1,10 +1,10 @@
 # WAVE ROVER control and delivery
 
-verified_at: 2027-01-01
+verified_at: 2027-01-02
 
 recheck_trigger: chassis firmware, vision calibration, PubSub negotiation or command receipt schema changes
 
-related_assets: `adapters/rover-device/test/rover-device.test.mjs`, `api/test/device-command-trace.test.js`, `web/rover-workspace.test.mjs`, `npm run test:web`
+related_assets: `adapters/rover-device/test/local-control.test.mjs`, `adapters/stackchan-gateway/test/rover-lan.test.mjs`, `api/test/device-command-trace.test.js`, `web/rover-workspace.test.mjs`, `npm run test:web`
 
 ## Evidence and gap
 
@@ -17,7 +17,8 @@ related_assets: `adapters/rover-device/test/rover-device.test.mjs`, `api/test/de
 2. Only a server hint for the configured device triggers a pull. Poll through negotiation failures, reuse telemetry younger than 1 s, force diagnostics and flush receipts immediately.
 3. Keep the last 24 command traces per device for 30 min from enqueue, with pseudonymous requesters, numeric payload summaries and allowlisted outcome fields. Expire queued motion after 10 s or on stop. Do not extend retention of connector content.
 4. A successful GET envelope is not an execution acknowledgement. Check `status`, `commandId`, `result.ok` (also `trace.ok`) before changing the light control. Display the most recent five records.
+5. Send newly committed, allowlisted rover results to the negotiated `member:` user only. Match server frames on device, command and action, race durable polling, and time dispatch to receipt. The [WebSocket constructor](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket/WebSocket) targets the private console's own origin, never a LAN socket from the hosted PWA. Keep 1 KiB messages, a single lease and independent gateway and adapter stop timers.
 
 ## Rejected
 
-No socket command execution or retries of unconfirmed motion; the durable queue remains authoritative. Neither HTTP 202 from the Hub nor HTTP 200 from the chassis proves physical light output.
+No cloud socket command execution, mixed-content exceptions, new relay or retries of unconfirmed motion. The durable queue remains authoritative for cloud control; LAN commands stay local. Neither HTTP 202 from the Hub nor HTTP 200 from the chassis proves physical light output.

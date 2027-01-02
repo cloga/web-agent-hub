@@ -6,7 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { signSessionToken } = require('../src/lib/auth');
 const { dispatchDeviceCommand, recordDeviceHeartbeat, getDeviceCommandResult, listDevices } = require('../src/lib/deviceRegistry');
-const { handlePostDeviceCommand, handleGetDeviceCommandResult } = require('../src/functions/devices');
+const { handlePostDeviceHeartbeat, handlePostDeviceCommand, handleGetDeviceCommandResult } = require('../src/functions/devices');
 
 const deviceId = 'car';
 const drive = { velocity: 0, angularVelocity: 0.7, durationMs: 5000, watchdogTimeoutMs: 500, minBatteryPct: 15 };
@@ -81,6 +81,51 @@ test('HTTP 202 wakes only the device host with metadata and GET returns a redact
   assert.equal(led.status, 202);
   assert.equal((await send('set_led', { io4: 256, io5: 0 })).status, 400);
   assert.equal(events.length, 1);
+});
+
+test('heartbeat pushes only newly committed, sanitized rover results to the requesting member without awaiting transport', async t => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const token = randomUUID();
+  const env = {
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ gateway: token }),
+    HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'driver', role: 'owner', passcode: '1234' }]),
+    WEB_PUBSUB_CONNECTION_STRING: `Endpoint=https://fixture.invalid;AccessKey=${randomUUID()};Version=1.0;`,
+  };
+  const old = { ...process.env };
+  Object.assign(process.env, env);
+  t.after(() => {
+    resetStoreForTest(null);
+    for (const key of Object.keys(env)) {
+      if (old[key] === undefined) delete process.env[key];
+      else process.env[key] = old[key];
+    }
+  });
+  const events = [];
+  const transport = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', (url, init) => {
+    events.push({ path: decodeURIComponent(new URL(url).pathname), message: JSON.parse(init.body), signal: init.signal });
+    return transport.promise;
+  });
+  await heartbeat(store);
+  const { command: { commandId } } = await dispatchDeviceCommand(store, { deviceId, action: 'drive', payload: drive, requestedBy: 'driver' });
+  await heartbeat(store);
+  const beat = () => handlePostDeviceHeartbeat({
+    headers: { 'x-hub-host-id': 'gateway', 'x-hub-host-token': token },
+    json: async () => ({ deviceId, kind: 'mobile_robot', commandResults: [
+      { commandId: 'cmd_unknown', action: 'drive', ok: true, requestedBy: 'driver' },
+      { commandId, action: 'drive', ok: true, requestedBy: 'other', data: { chassisRttMs: 13, token: 'omit-me' } },
+    ] }),
+  });
+  assert.equal((await beat()).status, 200);
+  await beat();
+  assert.equal(events.length, 1);
+  assert.match(events[0].path, /\/users\/member:driver\/:send$/);
+  assert.ok(events[0].signal);
+  const { completedAt } = await getDeviceCommandResult(store, { deviceId, commandId });
+  assert.deepEqual(events[0].message, { type: 'device.command.result', deviceId, commandId, action: 'drive',
+    ok: true, errorCode: '', error: '', data: { chassisRttMs: 13 }, completedAt });
+  transport.reject(new Error('offline'));
 });
 
 test('drive queue expires after 10s; stop immediately expires waiting motion without faking delivery', async () => {

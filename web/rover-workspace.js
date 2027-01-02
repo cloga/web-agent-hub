@@ -231,6 +231,17 @@
     return Boolean(ctrl && ctrl.update?.(nextDevice));
   }
 
+  function roverLanUrl(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'http:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') return '';
+      if (!/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(url.hostname)
+        || !/^\d+\.\d+\.\d+\.\d+$/.test(url.hostname)) return '';
+      return `${url.origin}/rover`;
+    } catch { return ''; }
+  }
+
   function renderRoverCard(device, ctx = {}) {
     const deviceId = String(device?.deviceId || '');
     stopDevice(deviceId);
@@ -279,6 +290,16 @@
     metaGroup.appendChild(uptimeBadge);
     header.appendChild(metaGroup);
     card.appendChild(header);
+
+    const route = createEl('div', 'rover-ws-header');
+    const rtt = createEl('span', 'rover-ws-metric-sub');
+    rtt.dataset.roverRtt = '1';
+    const lan = createEl('a', 'rover-ws-chip', '打开局域网直连');
+    lan.target = '_blank';
+    lan.rel = 'noopener noreferrer';
+    route.appendChild(rtt);
+    route.appendChild(lan);
+    card.appendChild(route);
 
     // Telemetry Dashboard
     const metrics = createEl('div', 'rover-ws-metrics');
@@ -634,6 +655,13 @@
     controls.appendChild(history);
     const traceRows = new Map();
     prefs.update = () => {
+      const timing = prefs.rtt;
+      const chassis = Number.isInteger(timing?.chassisMs) ? `${timing.chassisMs} ms` : '—';
+      rtt.textContent = timing ? `云端${timing.source} · 总往返 ${timing.totalMs} ms / 底盘 ${chassis}` : '云端控制 · 等待首条回执';
+      const url = roverLanUrl(currentDevice.lanUrl);
+      lan.hidden = !url;
+      if (url) lan.href = url + (timing ? `#cloudMs=${timing.totalMs}` : '');
+      else lan.removeAttribute?.('href');
       for (const btn of ledButtons) btn.classList.toggle('rover-ws-chip-active', Number(btn.dataset.roverLed) === prefs.ledBrightness);
       const rows = prefs.traces.map(t => {
         const row = traceRows.get(t) || createEl('li', 'rover-ws-trace');

@@ -34,7 +34,8 @@ export function createLocalRoverClient({
   }
   return {
     enabled, health: () => request(),
-    command: (action, payload = {}) => request({ action, payload, ...(action === 'drive' && { waitForCompletion: true }) }),
+    command: (action, payload = {}, { waitForCompletion = true } = {}) =>
+      request({ action, payload, ...(action === 'drive' && { waitForCompletion }) }),
   };
 }
 

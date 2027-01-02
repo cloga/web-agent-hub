@@ -11,15 +11,16 @@ function parseCommand(body) {
   const { action, payload = {} } = body;
   if (!record(payload)) return null;
   if (action === 'drive') {
-    const { waitForCompletion = body.waitForCompletion ?? false, ...drive } = payload;
+    const { waitForCompletion = body.waitForCompletion ?? false, stream = false, ...drive } = payload;
     if (!only(drive, ['velocity', 'angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct'])
-      || typeof waitForCompletion !== 'boolean'
+      || typeof waitForCompletion !== 'boolean' || typeof stream !== 'boolean' || (stream && waitForCompletion)
       || ('waitForCompletion' in body && (typeof body.waitForCompletion !== 'boolean' || 'waitForCompletion' in payload))
       || !Number.isFinite(drive.velocity) || Math.abs(drive.velocity) > 0.25
       || !Number.isFinite(drive.angularVelocity) || Math.abs(drive.angularVelocity) > 1.2
       || !integer(drive.durationMs, 50, 1500) || !integer(drive.watchdogTimeoutMs, 50, 500)
       || !integer(drive.minBatteryPct, 15, 100)) return null;
-    return [action, drive, waitForCompletion];
+    if (stream) drive.durationMs = Math.min(drive.durationMs, drive.watchdogTimeoutMs, 500);
+    return [action, drive, waitForCompletion, stream];
   }
   if ('waitForCompletion' in body) return null;
   if (action === 'set_led') {

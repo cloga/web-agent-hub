@@ -9195,9 +9195,7 @@
           const isProbeAck = frame.type === 'ack' && frame.ackId === state.wsProbeAckId;
           state.wsProbeAckId = null;
           state.wsProbeDeadline = 0;
-          if (isProbeAck && !isAckSuccess(frame)) {
-            startFallbackPolling();
-          }
+          if (isProbeAck && !isAckSuccess(frame)) startFallbackPolling();
           if (isProbeAck) return;
         }
         if (frame.type === 'system' && frame.event === 'disconnected') {
@@ -9249,6 +9247,7 @@
           return;
         }
         if (frame.type !== 'message' || !frame.data) return;
+        if (frame.data.type === 'device.command.result') return window.RoverCommandUi?.handleReceiptFrame(frame);
         handleHubEvent(frame.data);
       });
 
