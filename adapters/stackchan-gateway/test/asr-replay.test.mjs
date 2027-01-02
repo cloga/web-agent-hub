@@ -18,7 +18,7 @@ function ready(ws) {
 function appended(ws) {
   return Buffer.concat(ws.sent.filter((e) => e.type === 'input_audio_buffer.append').map((e) => Buffer.from(e.audio, 'base64')));
 }
-async function fixture({ audio = pcm, auto = false, failRest = false, azure = undefined } = {}) {
+async function fixture({ audio = pcm, auto = false, failRest = false, stallRest = false, azure = undefined } = {}) {
   const { FakeWebSocket, instances } = createFakeVolcWebSocketClass();
   const rest = [], spoken = [], messages = [];
   const speech = createHubSpeechProvider({
@@ -29,6 +29,7 @@ async function fixture({ audio = pcm, auto = false, failRest = false, azure = un
       assert.ok(url.endsWith('/stt'));
       const body = JSON.parse(init.body);
       rest.push([body.provider, Buffer.from(body.audioBase64, 'base64').subarray(44)]);
+      if (stallRest) return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
       if (failRest) throw new Error('private upstream detail');
       return Response.json({ provider: 'azure', text: 'private REST transcript' });
     },
@@ -177,6 +178,21 @@ test('no replay on abort, clean silence, invalid PCM, oversized turns, auth/para
     assert.equal(instances.length, count, String(cause));
     assert.deepEqual(rest, []);
   }
+});
+
+test('voiced zero-final recovery observes the provider deadline and never retries REST', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { instances, run, rest } = await fixture({ auto: true, stallRest: true });
+  const store = createAsrTelemetryStore();
+  instances[0].receiveJson({ type: 'session.closed' });
+  const done = run(store);
+  await flushMicrotasks();
+  assert.equal(rest.length, 1);
+  t.mock.timers.tick(15000);
+  await done;
+  assert.equal(rest.length, 1);
+  const summary = store.getSummary();
+  assert.deepEqual([summary.fallbacks, summary.failed, summary.suspectedEmptyCount], [1, 1, 1]);
 });
 
 test('auto REST treats unknown Azure as available, but not disabled or tripped Azure', async () => {

@@ -375,6 +375,8 @@ export function startVolcengineRealtimeSession({
           if (part.omitNoise || isNoiseSuppressionDisabled?.(resolvedModel)) {
             sessionConfig.noiseSuppression = null;
             sessionConfig.noiseSuppressionExplicit = true;
+          } else if (uplink.neuralActive && !cfg.noiseSuppressionExplicit && supportsVolcengineNoiseSuppression(resolvedModel)) {
+            sessionConfig.noiseSuppression = 0;
           }
           effectiveNoiseSuppression = resolveEffectiveNoiseSuppression(sessionConfig);
           const createEvt = buildVolcengineSessionCreateEvent({

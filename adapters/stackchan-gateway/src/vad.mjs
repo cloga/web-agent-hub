@@ -1,8 +1,7 @@
 import { transcodeOpusPacketsToPcm16 } from './audioCodec.mjs';
-import { computePcm16Rms } from './asrAudioMetrics.mjs';
-export { computePcm16Rms };
+import { computePcm16Rms, DEFAULT_SPEECH_RMS_THRESHOLD } from './asrAudioMetrics.mjs';
+export { computePcm16Rms, DEFAULT_SPEECH_RMS_THRESHOLD };
 
-export const DEFAULT_SPEECH_RMS_THRESHOLD = 180;
 export const DEFAULT_PRE_ROLL_FRAMES = 10;
 export const DEFAULT_SILENCE_DURATION_MS = 1100;
 export const DEFAULT_COMPLETE_SILENCE_MS = 700;

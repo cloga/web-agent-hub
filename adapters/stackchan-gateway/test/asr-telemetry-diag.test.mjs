@@ -56,7 +56,7 @@ test('createAsrTelemetryStore persists JSONL and reloads entries across restarts
       preDenoiseRmsDb: -18.4,
       postDenoiseRmsDb: -21.2,
     });
-    assert.equal(summary.reason, 'empty_transcript');
+    assert.equal(summary.reason, 'asr_error');
     assert.equal(summary.lastPartial, '你再给我');
     assert.equal(summary.preDenoiseRmsDb, -18.4);
     assert.equal(summary.postDenoiseRmsDb, -21.2);
@@ -68,7 +68,9 @@ test('createAsrTelemetryStore persists JSONL and reloads entries across restarts
     const store2 = createAsrTelemetryStore({ logFile });
     const s2 = store2.getSummary();
     assert.equal(s2.total, 1);
-    assert.equal(s2.emptyCount, 1);
+    assert.equal(s2.emptyCount, 0);
+    assert.equal(s2.suspectedEmptyCount, 1);
+    assert.equal(s2.failed, 1);
     assert.equal(s2.lastAsr.lastPartial, undefined);
     assert.equal(s2.lastAsr.preDenoiseRmsDb, -18.4);
     assert.equal(s2.lastAsr.postDenoiseRmsDb, -21.2);

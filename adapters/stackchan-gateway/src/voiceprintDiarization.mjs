@@ -146,7 +146,8 @@ export async function extractVoiceprintSegments(audio, { sampleRate, utterances,
       embedding: vec.some(Boolean) ? vec : null, rms: Number(extracted?.rms) || 0, voicedFrames: Number(extracted?.voicedFrames) || 0,
     });
   }
-  return { durationMs, samples, complete: complete && totalMs <= MAX_VOICEPRINT_AUDIO_MS };
+  const tooLong = totalMs > MAX_VOICEPRINT_AUDIO_MS;
+  return { durationMs, samples, complete: complete && !tooLong, tooLong };
 }
 
 function scoreSample(sample, profiles, { minScore, minFloor, minRms, minMargin }) {
@@ -251,11 +252,16 @@ export function resolveVoiceprintTurn({ samples, complete }, profiles, options) 
   };
 }
 
-export function resolveEnrollmentSample({ samples, durationMs, complete }, profiles, target, options, force) {
+export function resolveEnrollmentSample({ samples, durationMs, complete, tooLong }, profiles, target, options, force) {
+  if (!force && tooLong) return { ok: false, error: 'audio_too_long' };
   const usable = samples.filter(({ embedding }) => embedding);
   const first = usable[0];
-  if (!first || (!force && (!complete || usable.length !== samples.length || usable.some((s) => s.embedding.length !== first.embedding.length)))) {
-    return { ok: false, error: 'insufficient_voiced_audio', rms: samples[0].rms, voicedFrames: samples[0].voicedFrames };
+  if (!force && (!complete || usable.some((s) => s.embedding.length !== first.embedding.length))) {
+    return { ok: false, error: 'incomplete_sample' };
+  }
+  if (!first || (!force && usable.length !== samples.length)) {
+    const missing = samples.find((s) => !s.embedding);
+    return { ok: false, error: 'insufficient_voiced_audio', rms: missing.rms, voicedFrames: missing.voicedFrames };
   }
   if (!force && durationMs >= MIN_REAL_SPEECH_DURATION_MS) {
     const scored = usable.map((sample) => scoreSample(sample, profiles, options));

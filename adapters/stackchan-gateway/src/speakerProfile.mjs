@@ -23,6 +23,16 @@ export const MIN_VOICEPRINT_SCORE = 0.35;
 export const MAX_VOICEPRINT_SCORE = 0.98;
 const VALID_GATE_POLICIES = new Set(['off', 'tag', 'enrolled_only']);
 
+export function enrollmentErrorCode(result) {
+  const code = result?.code || result?.errorCode || result?.error || result?.reason;
+  switch (code) {
+    case 'Unbind the owner before re-enrollment.': return 'owner_bound';
+    case `Maximum of ${MAX_PROFILES} profiles reached.`: return 'profile_limit';
+    case `Name must be 1..${MAX_NAME_LENGTH} characters.`: return 'invalid_name';
+    default: return code;
+  }
+}
+
 function normalizeMinScore(value) {
   if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
   const n = Number(value);
@@ -346,10 +356,10 @@ export function createSpeakerProfileStore({
 
     async enroll(name, pcm16Buffer, { sampleRate = 16000, force = false } = {}) {
       const cleanName = typeof name === 'string' ? name.trim() : '';
-      if (!cleanName || cleanName.length > MAX_NAME_LENGTH) return { ok: false, error: `Name must be 1..${MAX_NAME_LENGTH} characters.` };
+      if (!cleanName || cleanName.length > MAX_NAME_LENGTH) return { ok: false, code: 'invalid_name', error: `Name must be 1..${MAX_NAME_LENGTH} characters.` };
       const extracted = await extractVoiceprintSegments(pcm16Buffer, { sampleRate, extract, minRms: safeMinRms, enrollment: true });
       const existing = profiles.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
-      if (existing?.boundMemberId === 'owner') return { ok: false, error: 'Unbind the owner before re-enrollment.' };
+      if (existing?.boundMemberId === 'owner') return { ok: false, code: 'owner_bound', error: 'Unbind the owner before re-enrollment.' };
       const sample = resolveEnrollmentSample(extracted, profiles, existing, {
         minScore: activeMinScore, minFloor: MIN_VOICEPRINT_SCORE, minRms: safeMinRms, minMargin: safeMinMargin,
       }, force === true);
@@ -368,7 +378,7 @@ export function createSpeakerProfileStore({
         persist();
         return { ok: true, profile: sanitizeProfile(existing) };
       }
-      if (profiles.length >= MAX_PROFILES) return { ok: false, error: `Maximum of ${MAX_PROFILES} profiles reached.` };
+      if (profiles.length >= MAX_PROFILES) return { ok: false, code: 'profile_limit', error: `Maximum of ${MAX_PROFILES} profiles reached.` };
       const created = normalizeAdaptiveProfile({ id: randomUUID(), name: cleanName, embedding: newEmb, samples: 1, updatedAt: nowIso });
       profiles.push(created);
       persist();

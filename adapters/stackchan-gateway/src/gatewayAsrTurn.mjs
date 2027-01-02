@@ -1,8 +1,8 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
 import { createTurnCommandParser } from './bargeInGate.mjs';
 import { createRoverVoiceControl } from './roverVoiceControl.mjs';
-import { resolveAutoRestFallbackProvider } from './streamingAsr.mjs';
-import { classifySpeechError, syncDiagnosticsLastError, toStreamError, isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
+import { resolveAutoRestFallbackProvider, resolveRestFallbackProvider } from './streamingAsr.mjs';
+import { classifySpeechError, syncDiagnosticsLastError, toStreamError, classifyEmptyStream, isNonRetriableAsrError } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { isPendingRecallAlias, speakPendingRemainder, unspokenText } from './pendingTurnRecovery.mjs';
 import { isContinuousListen, deferPlaybackListening } from './playbackBargeIn.mjs';
@@ -70,8 +70,8 @@ export function createGatewayAsrTurnHandler({
     let lastStreamRes = null;
     let usedFallback = false;
     let wavLen = 0;
-    const prep = createUtteranceAudioPrep({ rawChunks, device, codec: audioCodec, audioFrontend, capture, lastDiagnostics, logger });
-    const ensureUplinkWav = prep.ensure;
+    const prepare = (highpassOnly) => createUtteranceAudioPrep({ rawChunks, device, codec: audioCodec, audioFrontend, capture, lastDiagnostics, logger, highpassOnly });
+    let prep = prepare(false);
     let denoise = prep.denoise, usingRest = !asrSession;
     const recordedFailureProviders = new Set();
     const recordAsrFailureOnce = (provider, err) => {
@@ -86,17 +86,15 @@ export function createGatewayAsrTurnHandler({
         : 0;
       if (rawChunkBytes === 0) {
         asrSession?.abort?.();
-        return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: Buffer.alloc(0), ensureUplinkWav: null, speakerMatch: null, asrTurnSummary: null };
+        return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, speakerMatch: null, asrTurnSummary: null };
       }
 
       const wantVoiceprint = hasEnrolledSpeakerProfiles(speakerProfiles)
         && (typeof speakerProfiles?.getGatePolicy !== 'function' || speakerProfiles.getGatePolicy() !== 'off');
-      let wav = null;
       if (!asrSession) {
-        const built = await ensureUplinkWav();
-        wav = built?.wav || Buffer.alloc(0);
-        wavLen = wav.length;
-        if (wav.length === 0) return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: wav, ensureUplinkWav, speakerMatch: null, asrTurnSummary: null };
+        const built = await prep.ensure();
+        wavLen = built?.wav?.length || 0;
+        if (!wavLen) return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen, speakerMatch: null, asrTurnSummary: null };
       }
 
       const sttStart = Date.now();
@@ -122,75 +120,73 @@ export function createGatewayAsrTurnHandler({
       const activeAsr = (streamProvider === 'volcengine' || streamProvider === 'azure') ? streamProvider : configuredAsr;
       lastAttemptedAsr = activeAsr;
       const streamOk = Boolean(!streamErr && streamRes?.ok && String(streamRes.text || '').trim());
+      const empty = classifyEmptyStream(streamRes, streamErr, { audioDurationMs: priorAudioMs });
       let sttResult = null;
 
       const transcribeWithLazyWav = async (providerOverride = '') => {
-        usingRest = true;
-        const built = prep.built || await ensureUplinkWav();
+        const built = prep.built || await prep.ensure();
         const targetWav = built?.wav || Buffer.alloc(0);
         abortController.signal.throwIfAborted();
         if (targetWav.length === 0) return { text: '' };
+        usingRest = true;
         wavLen = targetWav.length;
         prep.recordCapture();
         denoise = updateLastDenoiseDiagnostics(lastDiagnostics, prep.denoise);
-        wav = targetWav;
         usedFallback = Boolean(asrSession || providerOverride);
         if (providerOverride) lastAttemptedAsr = providerOverride;
         return speechProvider.transcribe(targetWav, {
           contentType: built?.contentType || 'audio/wav',
+          signal: abortController.signal,
           ...(providerOverride ? { provider: providerOverride } : {}),
         });
       };
 
-      const recordNoFinalFiltered = (res) => {
-        if (!accept && res?.reason === 'no_final_phrase') recordFiltered?.({ at: new Date().toISOString(), kind: 'noise_filter', speakerName: '', score: null, minScore: null, reason: 'no_final_phrase', transcriptPreview: String(res.lastPartial || '').slice(0, 60) });
-      };
-      if (activeAsr === 'volcengine') {
-        if (streamOk) {
-          sttResult = streamRes;
-        } else if (isEmptyStreamSilence(streamRes, streamErr)) {
-          sttResult = { text: '', provider: 'volcengine-ws' };
-          recordNoFinalFiltered(streamRes);
-        } else if (streamErr || streamRes?.error || (streamRes && !streamRes.ok)) {
-          const volcErr = toStreamError(streamErr, streamRes, 'volcengine');
-          const restFallback = !streamRes?.metrics?.fallbackUsed && resolveAutoRestFallbackProvider(speechProvider, configuredAsr);
-          if (restFallback) {
-            recordAsrFailureOnce('volcengine', volcErr);
-            sttResult = await transcribeWithLazyWav(restFallback);
-          } else { throw volcErr; }
-        } else {
-          // Volcengine only supports streaming WebSocket ASR; never mask with invalid REST /api/speech/stt.
-          const restFallback = resolveAutoRestFallbackProvider(speechProvider, configuredAsr);
-          if (restFallback) {
-            sttResult = await transcribeWithLazyWav(restFallback);
-          } else {
-            const err = new Error('Volcengine streaming ASR session is unavailable');
-            err.code = 'STREAMING_ASR_UNAVAILABLE'; err.provider = 'volcengine';
-            throw err;
-          }
-        }
-      } else if (streamOk) {
+      if (streamOk) {
         sttResult = streamRes;
-      } else if (asrSession && isEmptyStreamSilence(streamRes, streamErr)) {
-        sttResult = { text: '', provider: streamRes?.provider || `${activeAsr || 'azure'}-ws` };
-        recordNoFinalFiltered(streamRes);
+      } else if (empty) {
+        const fallback = empty === 'suspected' && !streamRes.metrics?.fallbackUsed && resolveRestFallbackProvider(speechProvider, configuredAsr);
+        if (fallback) {
+          // A concurrent voiceprint lookup may already have cached the neural WAV.
+          prep = prepare(true);
+          sttResult = await transcribeWithLazyWav(fallback);
+        } else {
+          sttResult = { text: '', provider: streamRes.provider || `${activeAsr || 'azure'}-ws` };
+        }
+        if (empty === 'silence' && !accept && streamRes.reason === 'no_final_phrase') {
+          recordFiltered?.({ at: new Date().toISOString(), kind: 'noise_filter', speakerName: '', score: null, minScore: null, reason: 'no_final_phrase', transcriptPreview: String(streamRes.lastPartial || '').slice(0, 60) });
+        }
+      } else if (activeAsr === 'volcengine') {
+        // Volcengine is WS-only. Only auto mode can switch to full-turn Azure REST.
+        const fallback = !streamRes?.metrics?.fallbackUsed && resolveAutoRestFallbackProvider(speechProvider, configuredAsr);
+        if (streamErr || streamRes) {
+          const err = toStreamError(streamErr, streamRes, 'volcengine');
+          if (!fallback) throw err;
+          recordAsrFailureOnce('volcengine', err);
+        } else if (!fallback) {
+          const err = new Error('Volcengine streaming ASR session is unavailable');
+          err.code = 'STREAMING_ASR_UNAVAILABLE'; err.provider = 'volcengine';
+          throw err;
+        }
+        sttResult = await transcribeWithLazyWav(fallback);
       } else if (asrSession && (streamErr || (streamRes && !streamRes.ok)) && isNonRetriableAsrError(streamErr, streamRes)) {
         throw toStreamError(streamErr, streamRes, activeAsr || 'azure');
       } else if (speechProvider?.configured) {
         sttResult = await transcribeWithLazyWav();
-      } else if (streamErr || (streamRes && !streamRes.ok && !isEmptyStreamSilence(streamRes, streamErr))) {
+      } else if (streamErr || (streamRes && !streamRes.ok)) {
         throw toStreamError(streamErr, streamRes, activeAsr);
       }
 
+      abortController.signal.throwIfAborted();
       const transcript = String(sttResult?.text || '').trim();
       const succeededProvider = String(sttResult?.provider || activeAsr || '').trim().toLowerCase().replace(/-ws$/, '');
-      if (succeededProvider && (transcript || streamOk || sttResult)) {
+      if (succeededProvider && (transcript || (sttResult && empty !== 'suspected'))) {
         speechProvider?.recordAsrSuccess?.(succeededProvider);
       }
       const sttMs = Date.now() - sttStart;
       const identify = await voiceprint;
       const idRes = identify ? await identify(sttResult) : null;
-      if (accept && !accept({ transcript, sttResult, speakerMatch: idRes, audioMetrics: denoise })) return { aborted: true };
+      const audioMetrics = empty === 'suspected' ? streamRes.metrics : denoise;
+      if (accept && !accept({ transcript, sttResult, speakerMatch: idRes, audioMetrics })) return { aborted: true };
       recordSpeakerDiagnostics(lastDiagnostics, idRes, speakerProfiles);
       const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
         streamRes, sttResult, usedFallback, sttMs, wavLen, transcript, speechProvider,
@@ -203,7 +199,7 @@ export function createGatewayAsrTurnHandler({
       lastDiagnostics.lastSttAt = new Date().toISOString();
       lastDiagnostics.lastSttError = null;
       syncDiagnosticsLastError(lastDiagnostics);
-      return { aborted: false, failed: false, transcript, sttResult, sttMs, wavLen, uplinkWav: wav, ensureUplinkWav, speakerMatch: idRes, asrTurnSummary, audioMetrics: denoise };
+      return { aborted: false, failed: false, transcript, sttResult, sttMs, wavLen, ensureEnrollment: prep.ensureEnrollment, speakerMatch: idRes, asrTurnSummary, audioMetrics };
     } catch (err) {
       asrSession?.abort?.();
       if (abortController.signal.aborted) return { aborted: true };
@@ -316,7 +312,7 @@ export function createGatewayAsrTurnHandler({
     device.playbackSuppressedFrames = 0;
     const livenessProbePromise = startInactivityProbe({ device, vadReason, timeoutMs: inactivityProbeTimeoutMs,
       attempts: inactivityProbeAttempts, signal: abortController.signal, logger });
-    let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null, audioMetrics = null;
+    let sttMs = 0, wavLen = 0, ensureEnrollment = null, speakerMatch = null, asrTurnSummary = null, audioMetrics = null;
     let currentTurnSessionId = '', currentTurnHostId = '', currentTurnId = '', turnBackgrounded = false;
     const agentTrace = { dispatched: true, reply: '', spoken: '', spokenChunks: recovery?.enabled ? [] : null, toolCalls: 0 };
     let capturePending;
@@ -445,7 +441,7 @@ export function createGatewayAsrTurnHandler({
         const sttOut = verified?.result ?? await runUtteranceStt({ device, rawChunks, asrSession: effectiveAsrSession, capture, abortController, turnStartedAt, vadMethod, priorAudioMs, livenessProbePromise });
         if (sttOut.aborted || abortController.signal.aborted) return;
         if (sttOut.failed) { asrTurnSummary = sttOut.asrTurnSummary; logTrace('asr_error', 'asr_error'); return; }
-        ({ transcript, sttResult, sttMs, wavLen, uplinkWav, ensureUplinkWav, speakerMatch, asrTurnSummary, audioMetrics } = sttOut);
+        ({ transcript, sttResult, sttMs, wavLen, ensureEnrollment, speakerMatch, asrTurnSummary, audioMetrics } = sttOut);
         asrFinal = transcript;
       } else {
         effectiveAsrSession?.abort?.();
@@ -564,14 +560,13 @@ export function createGatewayAsrTurnHandler({
         resetIfOwner();
         ambientGate?.clearPendingDefer?.(device.id);
         if (layer1Cmd.type === 'power' && layer1Cmd.action === 'sleep') abortDeviceAsr(device);
-        if (layer1Cmd.type === 'voiceprint' && layer1Cmd.action === 'enroll' && (!uplinkWav || uplinkWav.length === 0) && typeof ensureUplinkWav === 'function') {
-          const built = await ensureUplinkWav().catch(() => null);
-          if (built?.wav?.length) uplinkWav = built.wav;
-        }
+        const enrollment = layer1Cmd.type === 'voiceprint' && layer1Cmd.action === 'enroll' ? await ensureEnrollment?.() : null;
+        if (abortController.signal.aborted) return;
         if (canWatch && layer1Cmd.command === 'rover' && layer1Cmd.action === 'drive') armWatch(false);
         const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
           roverControl,
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicOutput, homeAssistant, visionWatch, gameCompanion, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicOutput, homeAssistant, visionWatch, gameCompanion, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs,
+          lastUplinkWav: enrollment?.wav, getHighpassWav: enrollment?.getHighpassWav,
           speakerMatch: speakerMatch?.multiSpeaker ? null : speakerMatch,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'), logger,

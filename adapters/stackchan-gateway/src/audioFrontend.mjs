@@ -122,6 +122,10 @@ export function applyHighpassPcm16(
   return out;
 }
 
+export function highpassOnlyPcm16(frontend, pcm, opts) {
+  return frontend?.preprocessChunkPcm16?.(pcm, opts) ?? applyHighpassPcm16(pcm, opts);
+}
+
 function resolveDefaultDenoiseModelPath(explicitPath = '') {
   const clean = String(explicitPath || '').trim();
   if (clean) return clean;
@@ -145,8 +149,9 @@ function inferDenoiseModelType(modelPath, requestedType = 'auto') {
 function initSpeechDenoiser(Denoiser, { modelPath, modelType, attenuationLimitDb, numThreads, provider, online = false }) {
   const safeThreads = Math.max(1, Math.min(8, Math.floor(Number(numThreads) || 1)));
   const safeProvider = String(provider || 'cpu');
-  const safeAtten = Number.isFinite(Number(attenuationLimitDb))
-    ? Math.max(0, Math.min(100, Number(attenuationLimitDb)))
+  // Sherpa's offline DPDFNet treats zero as unlimited suppression.
+  const safeAtten = Number.isFinite(Number(attenuationLimitDb)) && Number(attenuationLimitDb) > 0
+    ? Math.min(20, Number(attenuationLimitDb))
     : DEFAULT_DENOISE_ATTENUATION_DB;
 
   const modelConfigs = modelType === 'dpdfnet'

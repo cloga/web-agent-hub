@@ -7,7 +7,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { createAudioFrontend } from '../src/audioFrontend.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
-import { buildAzureWsTextMessage } from '../src/streamingAsr.mjs';
+import { loadConfigFromEnv } from '../src/index.mjs';
+import { buildAzureWsTextMessage, createStreamingAsrManager } from '../src/streamingAsr.mjs';
+import { createFakeVolcWebSocketClass, flushMicrotasks } from './fakeAsrSocket.mjs';
 
 const transcript = '请说一句测试回复';
 const quietLogger = { info() {}, log() {}, warn() {}, error() {} };
@@ -52,7 +54,7 @@ function fakeProviderWebSocket(backend, sentAudio, onFinish) {
       } else {
         const payload = JSON.parse(frame);
         if (payload.type === 'session.create') {
-          assert.equal(payload.extension.request.noise_suppression, 1, 'local denoise must not alter the cloud default');
+          assert.equal(payload.extension.request.noise_suppression, 0, 'avoid double suppression with neural PCM');
           this.reply(JSON.stringify({ type: 'session.created' }));
         } else if (payload.type === 'input_audio_buffer.append') {
           sentAudio.push(Buffer.from(payload.audio, 'base64'));
@@ -70,6 +72,29 @@ function fakeProviderWebSocket(backend, sentAudio, onFinish) {
     }
   };
 }
+
+test('Volcengine suppression respects explicit overrides and retains the cloud default without a local model', async () => {
+  for (const [enabled, env, expected] of [
+    [false, {}, 1], [true, {}, 0], [true, { VOLCENGINE_ASR_NOISE_SUPPRESSION: '1' }, 1],
+    [true, { STACKCHAN_VOLCENGINE_ASR_NOISE_SUPPRESSION: 'omit', VOLCENGINE_ASR_NOISE_SUPPRESSION: '1' }, undefined],
+  ]) {
+    const { FakeWebSocket, instances } = createFakeVolcWebSocketClass();
+    const frontend = createAudioFrontend({
+      denoiseEnabled: enabled, denoiseModelPath: import.meta.filename, sileroVadEnabled: false,
+      loader: () => ({ OfflineSpeechDenoiser: class {} }),
+    });
+    const manager = createStreamingAsrManager({
+      speechProvider: { configured: true, getAsrProvider: () => 'volcengine' },
+      volcengineConfig: loadConfigFromEnv({ ...env, STACKCHAN_VOLCENGINE_ASR_API_KEY: 'fixture' }).volcengineAsr,
+      WebSocketImpl: FakeWebSocket, createStreamingDenoiseSession: frontend.createStreamingDenoiseSession,
+    });
+    const session = manager.startSession({ audioSampleRate: 16000, audioChannels: 1 });
+    await flushMicrotasks();
+    instances[0].open();
+    assert.equal(instances[0].sent[0].extension.request.noise_suppression, expected);
+    session.abort();
+  }
+});
 
 for (const backend of ['azure', 'volcengine']) {
   test(`${backend} streams neural PCM during capture and reports the actual work through /health`, async (t) => {
@@ -156,6 +181,7 @@ for (const backend of ['azure', 'volcengine']) {
     const health = await (await fetch(`http://127.0.0.1:${address.port}/health`)).json();
     const mode = native ? 'online' : 'offline-overlap';
     assert.equal(health.audioFrontend.streamingDenoiseMode, mode);
+    if (backend === 'volcengine') assert.equal(health.asrTelemetry.lastAsr.noiseSuppression, 0);
     const metrics = [native ? 14 : 12, 2, `sherpa-onnx-${modelType}`, true, mode, ''];
     const diag = health.lastDiagnostics;
     assert.deepEqual([diag.lastDenoiseMs, diag.lastDenoiseChunks, diag.lastDenoiseBackend, diag.lastDenoiseApplied, diag.lastDenoiseMode, diag.lastDenoiseDegraded], metrics);

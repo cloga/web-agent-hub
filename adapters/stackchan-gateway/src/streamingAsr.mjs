@@ -9,7 +9,11 @@ import { normalizeVolcengineRealtimeConfig, startVolcengineRealtimeSession } fro
 const CAPABILITIES_CACHE_TTL_MS = 30_000;
 
 export function resolveAutoRestFallbackProvider(speechProvider, mode) {
-  if (mode !== 'auto' || !speechProvider?.configured || typeof speechProvider.transcribe !== 'function') return '';
+  return mode === 'auto' ? resolveRestFallbackProvider(speechProvider, mode) : '';
+}
+
+export function resolveRestFallbackProvider(speechProvider, mode) {
+  if (!['auto', 'azure'].includes(mode) || !speechProvider?.configured || typeof speechProvider.transcribe !== 'function') return '';
   const candidate = speechProvider.resolveAsrProvider?.({ restOnly: true }) ?? 'auto';
   if (candidate !== 'azure' && candidate !== 'auto') return '';
   if (speechProvider.getAsrCircuitState?.()?.providers?.azure?.tripped) return '';

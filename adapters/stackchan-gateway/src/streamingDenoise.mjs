@@ -194,5 +194,8 @@ export function createStreamingDenoiseSession({
       release();
     }
   };
-  return { process, finish, release, bypass, getMetrics: () => ({ ...metrics }) };
+  return {
+    process, finish, release, bypass, getMetrics: () => ({ ...metrics }),
+    get neuralActive() { return Boolean(canDenoise && !metrics.denoiseDegraded); },
+  };
 }
