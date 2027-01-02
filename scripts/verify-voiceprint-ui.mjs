@@ -51,6 +51,11 @@ export async function verifyOwnerVoiceprintControls(page, section) {
     assert.ok(await devToggle.isDisabled());
     assert.equal(await devToggle.getAttribute('aria-checked'), 'false');
     assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    const [box1, box2] = await Promise.all([toggle.boundingBox(), devToggle.boundingBox()]);
+    assert.ok(box1 && box2, 'Both voiceprint switches should have layout boxes');
+    assert.ok(box1.width <= 52 && box2.width <= 52, `Switches must stay compact, got ${box1.width} / ${box2.width}`);
+    assert.ok(Math.abs(box1.x - box2.x) <= 2, `Switches must align on the right edge, got x=${box1.x} vs ${box2.x}`);
+    assert.ok(box1.height >= 30 && box2.height >= 30, `Switches must keep >=30px touch target, got ${box1.height} / ${box2.height}`);
     await section.locator('[data-vp-bind-owner="p1"]').click();
     await section.locator('[data-vp-owner-badge]').waitFor();
     await toggle.click();
