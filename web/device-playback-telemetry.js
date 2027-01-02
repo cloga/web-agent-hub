@@ -46,8 +46,15 @@
     ];
   }
 
+  function formatReasoningEffort(turn) {
+    const effort = turn.effectiveEffort || turn.configuredEffort || turn.reasoningEffort;
+    if (effort === 'auto') return '思考 模型默认';
+    return effort ? `思考 ${effort}` : '';
+  }
+
   function recentMetrics(turn, formatMs) {
     return [
+      formatReasoningEffort(turn),
       labels.get(turn.pauseDiagnosis),
       turn.preTtsWaitMs != null ? `播前 ${formatMs(turn.preTtsWaitMs)}` : '',
       turn.ttsMaxInterSentenceGapMs != null ? `句间静音 ${formatMs(turn.ttsMaxInterSentenceGapMs)}` : '',
@@ -55,5 +62,5 @@
     ];
   }
 
-  window.DevicePlaybackTelemetry = { label: (diagnosis) => labels.get(diagnosis), latestTiles, summaryTiles, recentMetrics };
+  window.DevicePlaybackTelemetry = { label: (diagnosis) => labels.get(diagnosis), latestTiles, summaryTiles, recentMetrics, formatReasoningEffort };
 })();
