@@ -74,7 +74,8 @@ export function parseTelemetryResponse(rawText) {
     imu: {
       roll: Number.isFinite(Number(data.r)) ? Math.round(Number(data.r) * 10) / 10 : null,
       pitch: Number.isFinite(Number(data.p)) ? Math.round(Number(data.p) * 10) / 10 : null,
-      yaw: Number.isFinite(Number(data.y)) ? Math.round(Number(data.y) * 10) / 10 : null,
+      yaw: (typeof data.y === 'number' || (typeof data.y === 'string' && data.y.trim()))
+        && Number.isFinite(Number(data.y)) ? Math.round(Number(data.y) * 10) / 10 : null,
     },
     tempC,
   };
@@ -97,7 +98,7 @@ export function createWaveshareRoverClient({
   const safeBase = assertSafeLanRoverUrl(baseUrl);
   if (!['t1', 't13'].includes(protocol)) throw new Error('ROVER_DRIVE_PROTOCOL must be t1 or t13');
 
-  async function sendJsonCommand(payload) {
+  async function sendJsonCommand(payload, signal) {
     const encoded = encodeURIComponent(JSON.stringify(payload));
     const url = `${safeBase}/js?json=${encoded}`;
     const controller = new AbortController();
@@ -105,7 +106,7 @@ export function createWaveshareRoverClient({
     try {
       const res = await fetchImpl(url, {
         method: 'GET', redirect: 'error',
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
         headers: { Accept: 'application/json, text/plain' },
       });
       if (res.status !== 200) {
@@ -119,8 +120,8 @@ export function createWaveshareRoverClient({
 
   return {
     baseUrl: safeBase,
-    async fetchTelemetry() {
-      const { text } = await sendJsonCommand({ T: 130 });
+    async fetchTelemetry(signal) {
+      const { text } = await sendJsonCommand({ T: 130 }, signal);
       const parsed = parseTelemetryResponse(text);
       if (!parsed) throw new Error('Invalid telemetry JSON from WAVE ROVER');
       return parsed;

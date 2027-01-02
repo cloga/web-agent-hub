@@ -3,6 +3,7 @@ import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { createWaveshareRoverClient, clampNumber } from './waveshare.mjs';
 import { startPubsubWakeup } from './pubsubWakeup.mjs';
+import { createLocalControlServer } from './localControlServer.mjs';
 
 const DEFAULT_POLL_MS = 1000;
 const MIN_POLL_MS = 250;
@@ -22,6 +23,23 @@ function validateMountedCameraId(raw) {
   return clean;
 }
 
+// Equal steps on both edges give the same area as a linear trapezoid.
+function profileStep(duration, elapsed) {
+  const ramp = duration >= 240 ? Math.min(180, Math.floor(duration / 4)) : 0;
+  if (!ramp) return { scale: 1, next: duration };
+  const count = Math.round(ramp / 60);
+  const tail = duration - ramp;
+  if (elapsed >= ramp && elapsed < tail) return { scale: 1, next: tail };
+  const offset = elapsed < ramp ? 0 : tail;
+  const index = Math.floor((elapsed - offset) * count / ramp);
+  return {
+    scale: (offset ? count - index : index + 1) / (count + 1),
+    next: offset + Math.ceil((index + 1) * ramp / count),
+  };
+}
+
+const yawOf = telemetry => Number.isFinite(telemetry?.imu?.yaw) ? telemetry.imu.yaw : null;
+
 function chassisFailure(err) {
   if (err?.code === 'ROVER_HTTP_ERROR') return { ok: false, errorCode: err.code, error: '底盘 HTTP 请求失败。' };
   if (err?.code === 'ROVER_INVALID_PAYLOAD') return { ok: false, errorCode: err.code, error: '车灯参数无效。' };
@@ -40,6 +58,9 @@ export function createRoverDeviceAdapter({
   WebSocketImpl = globalThis.WebSocket,
   fetchImpl = globalThis.fetch,
   roverClient = null,
+  localControl = {},
+  linearCalibrationScale = process.env.ROVER_LINEAR_CALIBRATION_SCALE || 1,
+  yawDegPerRadSec = process.env.ROVER_YAW_DEG_PER_RAD_SEC || 57.3,
   nowMs = () => Math.floor(performance.now()),
   logger = console,
 } = {}) {
@@ -50,6 +71,10 @@ export function createRoverDeviceAdapter({
   const resolvedMountedCameraId = validateMountedCameraId(mountedCameraId);
 
   const client = roverClient || createWaveshareRoverClient({ baseUrl: roverBaseUrl, fetchImpl });
+  const calibration = {
+    linearScale: clampNumber(linearCalibrationScale, 0.2, 3, 1),
+    yawDegPerRadSec: clampNumber(yawDegPerRadSec, 15, 180, 57.3),
+  };
   const headers = { 'Content-Type': 'application/json', 'X-Hub-Host-Token': cleanToken };
   const startedAt = new Date().toISOString();
   const startedMs = Date.now();
@@ -64,6 +89,9 @@ export function createRoverDeviceAdapter({
   let stopTimer = null;
   let stopAt = 0;
   let renewTimer = null;
+  let motion = null;
+  let telemetryController;
+  let lastMotion = null;
   let moving = false;
   let pendingResults = [];
   let running = false;
@@ -78,10 +106,11 @@ export function createRoverDeviceAdapter({
     clearTimeout(renewTimer);
     clearTimeout(stopTimer);
     renewTimer = stopTimer = null;
+    telemetryController?.abort();
     return ++motionSeq;
   }
 
-  async function emergencyStop(reason, seq = invalidateMotion()) {
+  async function sendStop(reason, seq) {
     try {
       await client.stop();
       if (seq === motionSeq) moving = false;
@@ -94,10 +123,36 @@ export function createRoverDeviceAdapter({
     }
   }
 
-  async function refreshTelemetry(forMotion) {
+  function emergencyStop(reason) {
+    const seq = invalidateMotion();
+    const ending = motion;
+    const stopped = sendStop(reason, seq);
+    if (ending) {
+      ending.freeze();
+      if (reason !== 'duration_complete') ending.finish(true);
+      // Don't block stop receipts on IMU I/O. A later command owns its own telemetry.
+      void stopped.then(async result => {
+        if (seq !== motionSeq) return;
+        const post = ending.wait && ending.started && reason !== 'adapter_shutdown'
+          ? await motionTelemetry(seq) : null;
+        if (seq !== motionSeq) return;
+        if (reason === 'duration_complete') ending.finish(!result.ok, post, result);
+        else if (post) lastMotion = ending.summary(true, post);
+      });
+    }
+    return stopped;
+  }
+
+  function motionTelemetry(seq) {
+    telemetryController = new AbortController();
+    return refreshTelemetry(seq, AbortSignal.any([telemetryController.signal, AbortSignal.timeout(300)]));
+  }
+
+  async function refreshTelemetry(forMotion, signal) {
     try {
-      const fresh = await client.fetchTelemetry();
+      const fresh = await client.fetchTelemetry(signal);
       if (forMotion !== undefined && forMotion !== motionSeq) return null;
+      signal?.throwIfAborted();
       lastTelemetry = fresh;
       telemetryAt = nowMs();
       roverReachable = true;
@@ -112,21 +167,61 @@ export function createRoverDeviceAdapter({
     }
   }
 
-  async function drive(payload, signal, commandId) {
+  async function drive(payload, signal, commandId, wait = false) {
     const replacedExpiry = stopTimer ? stopAt : 0;
     const seq = invalidateMotion();
+    motion?.finish(true);
     const { velocity, angularVelocity = 0 } = payload;
     const durationMs = Math.round(clampNumber(payload.durationMs ?? 500, 50, MAX_DRIVE_DURATION_MS, 500));
     const watchdogTimeoutMs = Math.round(clampNumber(payload.watchdogTimeoutMs ?? MAX_WATCHDOG_MS, 50, MAX_WATCHDOG_MS, MAX_WATCHDOG_MS));
     const minBat = clampNumber(payload.minBatteryPct ?? DEFAULT_MIN_BATTERY_PCT, DEFAULT_MIN_BATTERY_PCT, 100, DEFAULT_MIN_BATTERY_PCT);
     const cancelled = { ok: false, errorCode: 'ROVER_CANCELLED', error: 'Drive cancelled.' };
-    let deadline;
+    const done = Promise.withResolvers();
+    let deadline, startedAtMs, startYawDeg = null, endedAt, waitTimer;
+    let speed = 0, integrated = 0, lastWrite;
+    let receipt;
+    function integrate(now) {
+      if (lastWrite !== undefined) integrated += speed * (now - lastWrite);
+      lastWrite = now;
+    }
+    const current = motion = {
+      wait,
+      get started() { return startedAtMs !== undefined; },
+      freeze() {
+        if (endedAt !== undefined) return;
+        endedAt = nowMs();
+        integrate(endedAt);
+      },
+      summary(interrupted, post) {
+        const endYawDeg = yawOf(post);
+        return {
+          actualDurationMs: this.started ? endedAt - startedAtMs : 0, interrupted,
+          startYawDeg, endYawDeg, yawSource: 'imu',
+          measuredYawDeltaDeg: startYawDeg === null || endYawDeg === null ? null
+            : Math.round((((endYawDeg - startYawDeg) % 360 + 540) % 360 - 180) * 10) / 10,
+          estimatedDistanceCm: Math.round(integrated * calibration.linearScale / 10),
+          distanceSource: 'calibrated_speed_integral', batteryPct: post?.batteryPct ?? null,
+        };
+      },
+      finish(interrupted, post, result) {
+        if (motion !== this) return;
+        motion = null;
+        clearTimeout(waitTimer);
+        this.freeze();
+        const summary = this.summary(interrupted, post);
+        if (this.started) lastMotion = summary;
+        done.resolve({ ...(result?.ok === false ? result : interrupted ? cancelled : { ok: true }),
+          data: { ...receipt, ...summary } });
+      },
+    };
 
     function armStop(expiry, reason) {
       clearTimeout(stopTimer);
       stopAt = expiry;
       const timer = setTimeout(() => {
-        if (seq === motionSeq && stopTimer === timer) return emergencyStop(reason);
+        if (seq === motionSeq && stopTimer === timer) {
+          return emergencyStop(reason === 'duration_complete' && !current.acknowledged ? 'late_drive_ack' : reason);
+        }
       }, expiry - nowMs());
       stopTimer = timer;
       return timer;
@@ -134,16 +229,21 @@ export function createRoverDeviceAdapter({
 
     async function slice(previousExpiry) {
       if (seq !== motionSeq) return cancelled;
-      if (roverReachable && nowMs() - telemetryAt >= 1000) {
-        // Transfer only the unexpired part of the previous guard while a hold pulse refreshes telemetry.
-        if (!stopTimer && (moving || previousExpiry)) {
-          if (previousExpiry <= nowMs()) {
-            await emergencyStop('watchdog');
-            return cancelled;
+      const pre = wait && !current.started;
+      if (pre || (roverReachable && nowMs() - telemetryAt >= 1000)) {
+        // Never leave the old velocity applied while a replacement awaits telemetry.
+        if (!current.started && moving) {
+          if (replacedExpiry) armStop(replacedExpiry, 'watchdog');
+          const stopped = await sendStop('replacement', seq);
+          if (seq !== motionSeq) return cancelled;
+          if (!stopped.ok) {
+            current.finish(true, null, stopped);
+            await emergencyStop('replacement_error');
+            return stopped;
           }
-          armStop(previousExpiry, 'watchdog');
         }
-        await refreshTelemetry(seq);
+        const fresh = await motionTelemetry(seq);
+        if (pre) startYawDeg = yawOf(fresh);
       }
       if (seq !== motionSeq) return cancelled;
       if (signal?.aborted) {
@@ -154,8 +254,10 @@ export function createRoverDeviceAdapter({
       if (!roverReachable || !Number.isFinite(currentBat) || currentBat > 100 || currentBat < minBat) {
         const errorCode = roverReachable && Number.isFinite(currentBat) && currentBat <= 100
           ? 'ROVER_LOW_BATTERY' : lastError || 'ROVER_UNREACHABLE';
+        const failure = { ok: false, errorCode, error: '电量过低或遥测不可用，已拒绝驱动并请求急停。' };
+        current.finish(true, null, failure);
         await emergencyStop('low_battery');
-        return { ok: false, errorCode, error: '电量过低或遥测不可用，已拒绝驱动并请求急停。' };
+        return failure;
       }
 
       const now = nowMs();
@@ -164,13 +266,19 @@ export function createRoverDeviceAdapter({
         return cancelled;
       }
       deadline ??= now + durationMs;
+      startedAtMs ??= now;
+      const step = profileStep(durationMs, now - startedAtMs);
+      const command = { velocity: velocity * step.scale, angularVelocity: angularVelocity * step.scale };
       const sliceMs = Math.min(deadline - now, watchdogTimeoutMs);
       const expiry = now + sliceMs;
       moving = velocity !== 0 || angularVelocity !== 0;
+      integrate(now);
+      speed = Math.abs(command.velocity);
+      current.acknowledged = false;
       const timer = armStop(expiry, expiry === deadline ? 'duration_complete' : 'watchdog');
       let driven;
       try {
-        driven = await client.drive({ velocity, angularVelocity });
+        driven = await client.drive(command);
       } catch (err) {
         if (seq === motionSeq) await emergencyStop('drive_error');
         return chassisFailure(err);
@@ -178,25 +286,35 @@ export function createRoverDeviceAdapter({
       if (seq !== motionSeq || stopTimer !== timer || nowMs() >= expiry) {
         // Reassert a stop after a late write, without cancelling a newer drive.
         if (seq === motionSeq) await emergencyStop('late_drive_ack');
-        else if (!stopTimer) await emergencyStop('late_drive_ack', seq);
+        else if (!stopTimer) await sendStop('late_drive_ack', seq);
         return { ok: false, errorCode: 'ROVER_LATE_ACK', error: 'Drive acknowledgement arrived after stop.' };
       }
-      if (expiry < deadline) {
+      current.acknowledged = true;
+      if (expiry < deadline || step.next < durationMs) {
         // Leave renewal headroom even for a 50 ms watchdog. ACK latency is
         // part of this slice, never extra time added to its deadline.
-        const renewAt = expiry - Math.min(100, Math.floor(sliceMs / 2));
+        const renewAt = Math.min(startedAtMs + step.next,
+          expiry < deadline ? expiry - Math.min(100, Math.floor(sliceMs / 2)) : deadline);
         renewTimer = setTimeout(async () => {
           const result = await slice(expiry);
           if (!result.ok) logger.warn?.({ event: 'rover.drive.renew_failed', commandId, errorCode: result.errorCode });
         }, Math.max(0, renewAt - nowMs()));
       }
-      return { ok: true, data: { ...driven, durationMs, effectiveDurationMs: durationMs, watchdogTimeoutMs } };
+      receipt ??= { ...driven, durationMs, effectiveDurationMs: durationMs, watchdogTimeoutMs };
+      return { ok: true, data: receipt };
     }
 
-    return slice(replacedExpiry);
+    if (!wait) return slice(replacedExpiry);
+    waitTimer = setTimeout(() => {
+      if (motion === current) void emergencyStop('completion_timeout');
+    }, durationMs + 700);
+    void slice(replacedExpiry).catch(() => {
+      if (seq === motionSeq) void emergencyStop('drive_error');
+    });
+    return done.promise;
   }
 
-  async function perform(action, payload, signal, commandId) {
+  async function perform(action, payload, signal, commandId, wait = false) {
     try {
       if (action === 'stop' || action === 'dock') {
         const res = await emergencyStop(action);
@@ -212,7 +330,7 @@ export function createRoverDeviceAdapter({
           await emergencyStop('invalid_drive');
           return { ok: false, errorCode: 'ROVER_INVALID_PAYLOAD', error: 'Invalid drive payload.' };
         }
-        return drive(payload, signal, commandId);
+        return drive(payload, signal, commandId, wait);
       }
 
       if (action === 'set_led') {
@@ -257,6 +375,8 @@ export function createRoverDeviceAdapter({
             batteryPct: fresh?.batteryPct,
             voltage: fresh?.voltage,
             tempC: fresh?.tempC,
+            yawDeg: yawOf(fresh),
+            lastMotion,
           },
         };
       }
@@ -364,9 +484,17 @@ export function createRoverDeviceAdapter({
     });
   }
 
+  const server = createLocalControlServer({
+    ...localControl, hostToken: cleanToken, logger,
+    health: () => ({ reachable: roverReachable, moving, batteryPct: lastTelemetry?.batteryPct ?? null,
+      yawDeg: yawOf(lastTelemetry), calibration }),
+    execute: (action, payload, wait) => perform(action, payload, undefined, '', wait),
+  });
+
   function start() {
     if (running) return;
     running = true;
+    server?.start();
     wake();
     if (pubsubWakeup && WebSocketImpl) {
       stopWakeup = startPubsubWakeup({ hubUrl: cleanHubUrl, headers, deviceId, fetchImpl, WebSocketImpl, wake, logger });
@@ -379,7 +507,7 @@ export function createRoverDeviceAdapter({
     stopWakeup?.();
     beatController?.abort();
     clearTimeout(heartbeatTimer);
-    await emergencyStop('adapter_shutdown');
+    await Promise.all([emergencyStop('adapter_shutdown'), server?.stop()]);
   }
 
   return {
@@ -389,6 +517,7 @@ export function createRoverDeviceAdapter({
     heartbeatOnce,
     executeCommand,
     refreshTelemetry,
+    localAddress: () => server?.address(),
     getState: () => ({
       deviceId,
       roverReachable,

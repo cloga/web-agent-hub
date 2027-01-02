@@ -121,6 +121,29 @@ function installers(t) {
   return { write, install };
 }
 
+test('rover and gateway installers share only a dedicated loopback token and respect opt-out', t => {
+  const { install, write } = installers(t);
+  const rover = install('rover-device');
+  const token = rover.ROVER_LOCAL_CONTROL_TOKEN;
+  assert.ok(token?.length >= 48 && token !== rover.HUB_HOST_TOKEN);
+  assert.equal(rover.ROVER_LOCAL_CONTROL_HOST, '127.0.0.1');
+  assert.equal(rover.ROVER_LOCAL_CONTROL_PORT, '18794');
+  const host = randomUUID();
+  write('rover-device', { ...rover, HUB_HOST_TOKEN: host, ROVER_LINEAR_CALIBRATION_SCALE: '1.4' });
+  const again = install('rover-device');
+  assert.ok(again.ROVER_LOCAL_CONTROL_TOKEN === token);
+  assert.equal(again.ROVER_LINEAR_CALIBRATION_SCALE, '1.4');
+  const gateway = install('stackchan-gateway', '--host-token', randomUUID());
+  assert.equal(gateway.STACKCHAN_ROVER_CONTROL_URL, 'http://127.0.0.1:18794');
+  assert.ok(gateway.ROVER_LOCAL_CONTROL_TOKEN === token && gateway.HUB_HOST_TOKEN !== host);
+  assert.ok(install('stackchan-gateway').ROVER_LOCAL_CONTROL_TOKEN === token);
+  write('rover-device', { ...again, ROVER_LOCAL_CONTROL_TOKEN: host });
+  assert.ok(!install('stackchan-gateway').ROVER_LOCAL_CONTROL_TOKEN);
+  assert.ok(install('rover-device').ROVER_LOCAL_CONTROL_TOKEN !== host);
+  write('stackchan-gateway', { ...gateway, STACKCHAN_ROVER_CONTROL_URL: 'off' });
+  assert.equal(install('stackchan-gateway').STACKCHAN_ROVER_CONTROL_URL, 'off');
+});
+
 test('camera installer keeps capture opt-in and preserves a dedicated token and stream settings', t => {
   const { install, write } = installers(t);
   const host = randomUUID();

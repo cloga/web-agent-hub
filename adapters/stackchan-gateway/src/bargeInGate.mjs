@@ -14,10 +14,10 @@ import { getPendingFoodChoice } from './miniGames.mjs';
 import { getPendingPlaceChoice } from './placeScenery.mjs';
 import { getPendingBirthdayBlow } from './birthdayMode.mjs';
 
-export function createTurnCommandParser({ musicActive, sessionRouter, homework, werewolf, gameCompanion }) {
+export function createTurnCommandParser({ musicActive, sessionRouter, homework, werewolf, gameCompanion, roverControl }) {
   return (device, transcript, pendingRebootActive = device.pendingReboot?.expiresAt > Date.now()) =>
     parseLayer1VoiceCommand(transcript, {
-      musicActive: musicActive(), sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
+      musicActive: musicActive(), sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl, roverControl, deviceId: device.id,
       homeworkActive: Boolean(homework?.isActive?.()), werewolfActive: Boolean(werewolf?.isActive?.()),
       pendingPowerOffActive: Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now()),
       gameCompanionActive: gameCompanion?.isActive(device), pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
@@ -31,7 +31,8 @@ export function classifyInterruption({ transcript, speakerMatch, sttResult, audi
 }) {
   if (!transcript || isLikelyBackgroundNoiseTranscript(transcript)) return 'noise';
   const cmd = parseCommand(device, transcript);
-  const privacyStop = (cmd.command === 'vision_watch' && ['pause', 'stop'].includes(cmd.action))
+  const privacyStop = (cmd.command === 'rover' && cmd.action === 'stop')
+    || (cmd.command === 'vision_watch' && ['pause', 'stop'].includes(cmd.action))
     || (cmd.command === 'game_companion' && cmd.action === 'stop');
   if (!privacyStop && (speakerMatch?.shouldDrop || (!speakerMatch && hasEnrolledSpeakerProfiles(speakerProfiles)
       && (partial || speakerProfiles.getGatePolicy?.() === 'enrolled_only')))) return 'speaker';

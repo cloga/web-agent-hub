@@ -37,6 +37,7 @@ done
 CONFIG_DIR="${HOME}/.web-agent-hub"
 ENV_FILE="${CONFIG_DIR}/stackchan-gateway.env"
 CAMERA_ENV="${CONFIG_DIR}/camera-device.env"
+ROVER_ENV="${CONFIG_DIR}/rover-device.env"
 UNIT_DIR="${HOME}/.config/systemd/user"
 UNIT_FILE="${UNIT_DIR}/stackchan-gateway.service"
 
@@ -70,6 +71,7 @@ detect_from_hub_configs() {
   local key="$1" f val=""
   for f in "${ENV_FILE}" "${CONFIG_DIR}"/*.env "${CONFIG_DIR}"/config.env; do
     [[ -f "${f}" ]] || continue
+    if [[ "${f}" == "${ROVER_ENV}" ]]; then continue; fi
     if [[ "${f}" == "${CAMERA_ENV}" && "${key}" != HUB_URL ]]; then continue; fi
     val="$(read_env_key "${f}" "${key}")"
     if [[ -n "${val}" ]]; then echo "${val}"; return 0; fi
@@ -175,6 +177,38 @@ NODE
 }
 register_local_camera
 
+STACKCHAN_ROVER_CONTROL_URL="$(read_env_key "${ENV_FILE}" STACKCHAN_ROVER_CONTROL_URL)"
+ROVER_LOCAL_CONTROL_TOKEN="$(read_env_key "${ENV_FILE}" ROVER_LOCAL_CONTROL_TOKEN)"
+register_local_rover() {
+  local host port token rover_hub
+  if [[ "${STACKCHAN_ROVER_CONTROL_URL}" == off ]] || { [[ -z "${STACKCHAN_ROVER_CONTROL_URL}" && -f "${ENV_FILE}" ]] &&
+    grep -q '^STACKCHAN_ROVER_CONTROL_URL=' "${ENV_FILE}"; }; then
+    STACKCHAN_ROVER_CONTROL_URL=off
+    ROVER_LOCAL_CONTROL_TOKEN=""
+    return
+  fi
+  rover_hub="$(read_env_key "${ROVER_ENV}" HUB_HOST_TOKEN)"
+  if [[ -f "${ROVER_ENV}" ]]; then
+    host="$(read_env_key "${ROVER_ENV}" ROVER_LOCAL_CONTROL_HOST)"
+    port="$(read_env_key "${ROVER_ENV}" ROVER_LOCAL_CONTROL_PORT)"
+    token="$(read_env_key "${ROVER_ENV}" ROVER_LOCAL_CONTROL_TOKEN)"
+    STACKCHAN_ROVER_CONTROL_URL="http://${host:-127.0.0.1}:${port:-18794}"
+    ROVER_LOCAL_CONTROL_TOKEN="${token}"
+  fi
+  if [[ "${STACKCHAN_ROVER_CONTROL_URL}" =~ ^http://(localhost|127\.0\.0\.1):([1-9][0-9]{0,4})/?$ ]]; then
+    port="${BASH_REMATCH[2]}"
+    if [[ "${port}" -le 65535 && "${port}" != 18792 && "${port}" != 18793 &&
+      "${ROVER_LOCAL_CONTROL_TOKEN}" =~ ^[A-Za-z0-9._~+/=-]+$ &&
+      "${ROVER_LOCAL_CONTROL_TOKEN}" != "${HUB_HOST_TOKEN}" && "${ROVER_LOCAL_CONTROL_TOKEN}" != "${rover_hub}" ]]; then
+      STACKCHAN_ROVER_CONTROL_URL="http://127.0.0.1:${port}"
+      return
+    fi
+  fi
+  STACKCHAN_ROVER_CONTROL_URL=""
+  ROVER_LOCAL_CONTROL_TOKEN=""
+}
+register_local_rover
+
 umask 077
 if [[ -f "${ENV_FILE}" ]]; then chmod 600 "${ENV_FILE}"; fi
 cat > "${ENV_FILE}" <<EOF
@@ -194,6 +228,10 @@ STACKCHAN_CONTROL_TOKEN=${STACKCHAN_CONTROL_TOKEN}
 # Local camera registration (use [] to disable automatic registration)
 STACKCHAN_CAMERA_SOURCES_JSON=${STACKCHAN_CAMERA_SOURCES_JSON}
 CAMERA_STREAM_TOKEN=${CAMERA_STREAM_TOKEN}
+
+# Set STACKCHAN_ROVER_CONTROL_URL=off to disable automatic local registration.
+${STACKCHAN_ROVER_CONTROL_URL:+STACKCHAN_ROVER_CONTROL_URL=${STACKCHAN_ROVER_CONTROL_URL}}
+ROVER_LOCAL_CONTROL_TOKEN=${ROVER_LOCAL_CONTROL_TOKEN}
 
 # Dynamic Web Agent Hub session routing
 STACKCHAN_DEFAULT_SESSION_ID=${STACKCHAN_DEFAULT_SESSION_ID}

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAmbientGate } from '../src/ambientGate.mjs';
 import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
+import { createRoverVoiceControl } from '../src/roverVoiceControl.mjs';
 import { markBargeInCapture } from '../src/playbackBargeIn.mjs';
 import { evaluatePreemptingCommandGate } from '../src/preemptingCommandGate.mjs';
 import { createListenModeController, isExplicitWakeOrDirectCall } from '../src/turnTrace.mjs';
@@ -11,7 +12,7 @@ const rejected = { matched: false, reason: 'below_threshold' };
 const mixed = { matched: false, reason: 'mixed_speakers', shouldDrop: false };
 const aliases = ['小智', '小志', '小治', '小知', '小致', '小芝', '晓智'];
 
-function fixture({ profileCount = 1, gatePolicy = 'tag', ownerProfileId = '', alive = true } = {}) {
+function fixture({ profileCount = 1, gatePolicy = 'tag', ownerProfileId = '', alive = true, roverControl } = {}) {
   const listenMode = createListenModeController();
   const traces = [], prompts = [], effects = [];
   const device = {
@@ -20,7 +21,7 @@ function fixture({ profileCount = 1, gatePolicy = 'tag', ownerProfileId = '', al
   };
   let match;
   const handler = createGatewayAsrTurnHandler({
-    listenMode, ambientGate: createAmbientGate(), turnTrace: { record: (entry) => traces.push(entry) },
+    roverControl, listenMode, ambientGate: createAmbientGate(), turnTrace: { record: (entry) => traces.push(entry) },
     getDevicePipelineMode: () => 'agent', getAsrProvider: () => 'azure', voicePromptHint: false,
     stopDeviceVad() {}, abortDeviceAsr() {}, releaseDialogFocus() {}, schedulePostTurn() {},
     resumeAutoListening(dev) { dev.listening = true; },
@@ -56,6 +57,22 @@ function fixture({ profileCount = 1, gatePolicy = 'tag', ownerProfileId = '', al
   }
   return { device, listenMode, capture, prompts, effects };
 }
+
+test('rover commands stay Layer-1: follow-up stop beats media and can stop even with a dropped voiceprint', async () => {
+  const calls = [];
+  const roverControl = createRoverVoiceControl({ client: { enabled: true,
+    command: async (action, payload) => { calls.push({ action, payload }); return { ok: true, data: {} }; },
+  } });
+  const { capture, prompts } = fixture({ gatePolicy: 'enrolled_only', roverControl });
+  const speaker = { ...rejected, shouldDrop: true };
+  assert.equal((await capture('小车前进', { speaker })).decision, 'layer1_gate_dropped');
+  assert.equal((await capture('小智，小车快一点')).decisionReason, 'rover');
+  assert.equal((await capture('前进')).decisionReason, 'rover');
+  assert.equal((await capture('停一下', { speaker })).decisionReason, 'rover');
+  assert.deepEqual(calls.map(c => c.action), ['drive', 'stop']);
+  assert.equal(calls[0].payload.velocity, 0.25);
+  assert.deepEqual(prompts, []);
+});
 
 test('capture metadata alone cannot promote short ASR replies; a verified wake still can', async () => {
   const { capture, prompts, listenMode, device } = fixture();

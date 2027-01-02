@@ -1,5 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
 import { createTurnCommandParser } from './bargeInGate.mjs';
+import { createRoverVoiceControl } from './roverVoiceControl.mjs';
 import { resolveAutoRestFallbackProvider } from './streamingAsr.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, toStreamError, isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
@@ -30,6 +31,7 @@ const MAX_TRACKED_PROMPT_SESSIONS = 64;
 const CONTINUATION_PREFIX_TTL_MS = 6_000;
 
 export function createGatewayAsrTurnHandler({
+  roverControl = createRoverVoiceControl(),
   captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel = '',
   inactivityProbeTimeoutMs, inactivityProbeAttempts, sleepDelayMs = 150, timezone = '',
   continuationPrefixTtlMs: mergeWindowMs = CONTINUATION_PREFIX_TTL_MS,
@@ -61,7 +63,7 @@ export function createGatewayAsrTurnHandler({
   };
 
   const musicActive = () => isMusicActive(musicOutput, audioFocus);
-  const parseTurnCommand = createTurnCommandParser({ musicActive, sessionRouter, homework, werewolf, gameCompanion });
+  const parseTurnCommand = createTurnCommandParser({ musicActive, sessionRouter, homework, werewolf, gameCompanion, roverControl });
   bargeInGate?.configure({ recognize: runUtteranceStt, parseCommand: parseTurnCommand, musicActive });
   async function runUtteranceStt({ device, rawChunks, asrSession, capture, abortController, turnStartedAt, vadMethod, priorAudioMs, livenessProbePromise = null, accept }) {
     let lastAttemptedAsr = String(asrSession?.backend || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
@@ -529,7 +531,8 @@ export function createGatewayAsrTurnHandler({
         resetIfOwner();
         applySilentVisualCue(kind, { reason });
       };
-      const privacyStop = gameCompanionStop || (layer1Cmd.command === 'vision_watch' && ['pause', 'stop'].includes(layer1Cmd.action));
+      const privacyStop = gameCompanionStop || (layer1Cmd.command === 'rover' && layer1Cmd.action === 'stop')
+        || (layer1Cmd.command === 'vision_watch' && ['pause', 'stop'].includes(layer1Cmd.action));
       if (speakerMatch?.shouldDrop && !privacyStop && layer1Cmd.type !== 'voiceprint' && !isActionableRebootVoiceCommand(layer1Cmd)) {
         finishFiltered('voiceprint_drop', 'voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker', { minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null });
         return;
@@ -565,7 +568,9 @@ export function createGatewayAsrTurnHandler({
           const built = await ensureUplinkWav().catch(() => null);
           if (built?.wav?.length) uplinkWav = built.wav;
         }
+        if (canWatch && layer1Cmd.command === 'rover' && layer1Cmd.action === 'drive') armWatch(false);
         const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
+          roverControl,
           device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicOutput, homeAssistant, visionWatch, gameCompanion, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
           speakerMatch: speakerMatch?.multiSpeaker ? null : speakerMatch,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,

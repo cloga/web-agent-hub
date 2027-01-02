@@ -48,7 +48,10 @@ export function deviceFixture(overrides = {}) {
       }
       const { path: target, action } = posts.at(-1);
       assert.equal(path, `${target}s/cmd?sessionId=current`);
-      const data = action === 'drive' ? { durationMs: 200, extra: 'omit-me' } : {};
+      const data = action === 'drive' ? { durationMs: 200, extra: 'omit-me' }
+        : action === 'get_diagnostics' ? { lastMotion: {
+          estimatedDistanceCm: 19, measuredYawDeltaDeg: -2.5, actualDurationMs: 1090, extra: 'omit-me',
+        } } : {};
       return { ok: true, data: { ok: true, status: 'completed', result: { commandId: 'cmd', action, ok: true, data } } };
     },
   };
@@ -188,7 +191,9 @@ export async function checkDeviceRegistration(t, fixture, registered, invoke) {
     }
   }
   assert.equal((await invoke('device_command', { action: 'stop' })).ok, true);
-  assert.equal((await invoke('device_command', { action: 'get_diagnostics', deviceId: 'car' })).ok, true);
+  const diagnostics = await invoke('device_command', { action: 'get_diagnostics', deviceId: 'car' });
+  assert.equal(diagnostics.ok, true);
+  assert.deepEqual(diagnostics.data, { estimatedDistanceCm: 19, measuredYawDeltaDeg: -2.5, actualDurationMs: 1090 });
   assert.equal(approvals.length, 0);
   assert.deepEqual(posts.map(p => p.action), ['drive', 'set_led', 'set_oled', 'stop', 'get_diagnostics']);
   if (!owner) return;

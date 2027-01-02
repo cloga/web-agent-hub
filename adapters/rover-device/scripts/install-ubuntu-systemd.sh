@@ -11,7 +11,10 @@ SERVICE_FILE="${SERVICE_DIR}/rover-device.service"
 mkdir -p "${INSTALL_DIR}" "${SERVICE_DIR}"
 cp -r "${ADAPTER_SRC}/package.json" "${ADAPTER_SRC}/src" "${INSTALL_DIR}/"
 
+umask 077
+created=false
 if [[ ! -f "${ENV_FILE}" ]]; then
+  created=true
   cat > "${ENV_FILE}" <<'EOF'
 HUB_URL=https://hub.example.com
 HUB_HOST_TOKEN=replace-with-host-token
@@ -24,12 +27,42 @@ ROVER_DRIVE_PROTOCOL=t1
 ROVER_INVERT_TURN=0
 NO_PROXY=127.0.0.1,localhost
 EOF
-  chmod 600 "${ENV_FILE}"
+fi
+
+NODE_BIN="$(command -v node)"
+chmod 600 "${ENV_FILE}"
+"${NODE_BIN}" --input-type=module - "${ENV_FILE}" "${HOME}/.web-agent-hub/stackchan-gateway.env" <<'NODE'
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { parseEnv } from 'node:util';
+const [file, gateway] = process.argv.slice(2);
+let text = readFileSync(file, 'utf8');
+const env = parseEnv(text);
+const gatewayHost = existsSync(gateway) ? parseEnv(readFileSync(gateway, 'utf8')).HUB_HOST_TOKEN : '';
+function set(key, value) {
+  if (env[key] === value) return;
+  text = text.replace(new RegExp(`^\\s*${key}\\s*=.*$`, 'gm'), '');
+  text = `${text.trimEnd()}\n${key}=${value}\n`;
+}
+const token = env.ROVER_LOCAL_CONTROL_TOKEN;
+if (!token || /\s/u.test(token) || token === env.HUB_HOST_TOKEN || token === gatewayHost) {
+  set('ROVER_LOCAL_CONTROL_TOKEN', randomBytes(32).toString('hex'));
+}
+set('ROVER_LOCAL_CONTROL_HOST', '127.0.0.1');
+const port = env.ROVER_LOCAL_CONTROL_PORT;
+if (!/^[1-9]\d{0,4}$/.test(port) || +port > 65535 || [18792, 18793].includes(+port)) {
+  set('ROVER_LOCAL_CONTROL_PORT', '18794');
+}
+if (!env.ROVER_LINEAR_CALIBRATION_SCALE) set('ROVER_LINEAR_CALIBRATION_SCALE', '1.0');
+if (!env.ROVER_YAW_DEG_PER_RAD_SEC) set('ROVER_YAW_DEG_PER_RAD_SEC', '57.3');
+writeFileSync(file, text, { mode: 0o600 });
+NODE
+
+if [[ "${created}" == true ]]; then
   echo "[rover-device] Created template ${ENV_FILE} (chmod 600). Fill HUB_URL, HUB_HOST_TOKEN and ROVER_BASE_URL; add the chassis host to NO_PROXY, then rerun."
   exit 0
 fi
 
-NODE_BIN="$(command -v node)"
 cat > "${SERVICE_FILE}" <<EOF
 [Unit]
 Description=Web Agent Hub Waveshare WAVE ROVER Device Adapter
@@ -50,4 +83,4 @@ EOF
 
 systemctl --user daemon-reload
 systemctl --user enable --now rover-device.service
-systemctl --user status rover-device.service --no-pager || true
+systemctl --user is-active rover-device.service

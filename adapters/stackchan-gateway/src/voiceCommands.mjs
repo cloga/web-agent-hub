@@ -44,6 +44,7 @@ const VOICE_PRESETS = Object.freeze({
 
 export const VOICE_COMMAND_CATALOG = Object.freeze({
   layer1: Object.freeze([
+    Object.freeze({ id: 'rover', title: '本地小车控制', examples: Object.freeze(['小车停下', '小车前进十厘米', '小车快一点', '小车左转三十度']) }),
     Object.freeze({ id: 'new_phase', title: '开启新阶段', examples: Object.freeze(['新开对话', '换个话题', '开启新阶段']) }),
     Object.freeze({ id: 'switch_session', title: '切换会话', examples: Object.freeze(['切到总管', '切回默认', '切换到会话…']) }),
     Object.freeze({ id: 'stop_speaking', title: '立即打断', examples: Object.freeze(['闭嘴', '停一下', '别说了']) }),
@@ -113,6 +114,7 @@ function parseVolumeNumber(raw) {
 }
 
 export function parseLayer1VoiceCommand(transcript, {
+  roverControl, deviceId,
   sessionRouter = null,
   parseSpeechVoiceCommand = null,
   parseStageVoiceControl = null,
@@ -123,6 +125,8 @@ export function parseLayer1VoiceCommand(transcript, {
   if (typeof transcript !== 'string') return { matched: false };
   const cleaned = stripWakeWordPrefix(normalizeWakePrefix(transcript.trim()));
   if (!cleaned) return { matched: false };
+  const rover = roverControl?.parse(deviceId, cleaned);
+  if (rover) return rover;
   if (pendingPowerOffActive || pendingRebootActive) {
     const confirmCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive, pendingRebootActive });
     if (confirmCmd.matched) return confirmCmd;
@@ -301,6 +305,7 @@ export function parseLayer1VoiceCommand(transcript, {
 }
 
 export async function executeLayer1VoiceCommand(cmd, {
+  roverControl,
   device, signal, stage, werewolf, unbindWerewolf, homework, visionWatch, gameCompanion,
   musicOutput = null, homeAssistant = null, audioFocus, sessionRouter, hubClient,
   speakerGaze, speakerProfiles, speakerMatch, requestDeviceReboot,
@@ -317,6 +322,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     else device.conn.sendJson(buildEmotionMessage('neutral'));
   };
   switch (cmd.command || cmd.type) {
+    case 'rover': return roverControl.execute(cmd, { device, signal, speakToDevice });
     case 'photo_pose': return executePhotoPoseCommand({ device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger });
     case 'stumped': return executeStumpedCommand(cmd, { device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger });
     case 'mini_game': return executeMiniGameCommand(cmd, { device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, resumeAutoListening, logger });

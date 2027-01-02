@@ -2,6 +2,12 @@
 
 Zero-dependency Node.js gateway bridging **StackChan** (xiaozhi-esp32 v2 JSON + StackChan binary frame protocol) to **Web Agent Hub**, with continuous camera ring-buffer sampling, zero-secret Hub Speech Broker (or local Azure Speech) STT/TTS, dynamic session switching, and a stdio MCP server.
 
+## Local rover voice control
+
+Install [rover-device](../rover-device/README.md) first, then rerun the Ubuntu gateway installer. It imports only the dedicated `ROVER_LOCAL_CONTROL_TOKEN` and loopback endpoint (`STACKCHAN_ROVER_CONTROL_URL=http://127.0.0.1:18794` by default). Both env files are mode 600. Set the URL to `off` to opt out; unset or empty also disables the client at runtime. Never use `HUB_HOST_TOKEN` here.
+
+Layer 1 handles explicit requests such as `小车停下`, `小车前进十厘米`, `小车右转三十度`, `小车慢一点`, `小车状态` and `小车开灯` without an LLM. Within 20 seconds on the same device, use `快一点`, `慢一点`, `后退` or `停一下`. Speed selects the next motion (slow/normal/fast); no movement is queued. Stop takes precedence over media. Each request sends at most one 1.5 s drive. Longer targets are capped and announced; distance is a calibrated estimate and angles are IMU measurements only. Unconfirmed motions are not retried.
+
 ## Voice tool latency
 
 `STACKCHAN_VOICE_BG_HANDOFF_MS` defaults to 45000 ms from dispatch (5000–600000 ms; `0` or `false` disables early handoff). Before reply playback starts, three tool calls, or two with a tool still running, qualify for background follow-up unless synchronous waiting was requested. A draft discarded before playback does not count as speech. The gateway releases the foreground after a short notice, without stopping the Hub turn.
