@@ -236,6 +236,18 @@ function cameraStatus(action, raw) {
   return { stream: { streaming, privacyMode, fps, resolution, clients, lastFrameAgeMs, frameSeq, hasActiveSession } };
 }
 
+function ptzData(action, raw) {
+  if (action !== 'ptz_control' || !isPlainObject(raw)) return {};
+  const data = {};
+  if (['up', 'down', 'left', 'right', 'stop'].includes(raw.move)) data.move = raw.move;
+  if (typeof raw.ptzSpeed === 'number' && Number.isFinite(raw.ptzSpeed) && raw.ptzSpeed >= 0.1 && raw.ptzSpeed <= 1) {
+    data.ptzSpeed = Math.round(raw.ptzSpeed * 100) / 100;
+  }
+  if (Number.isInteger(raw.durationMs) && raw.durationMs >= 0 && raw.durationMs <= 2000) data.durationMs = raw.durationMs;
+  if (typeof raw.stopped === 'boolean') data.stopped = raw.stopped;
+  return Object.keys(data).length ? { data } : {};
+}
+
 function roverData(action, raw) {
   if (!['drive', 'stop', 'dock', 'set_led', 'set_oled', 'get_diagnostics'].includes(action) || !isPlainObject(raw)) return {};
   const data = {};
@@ -327,6 +339,7 @@ function sanitizeCommandResultsInput(raw, now = Date.now(), rover = false) {
       ...(diagnostics ? { diagnostics } : {}),
       ...cameraStatus(action, inner.stream),
       ...roverData(action, inner.data),
+      ...ptzData(action, inner.data),
       ...sanitizeConnectorResultFields(action, inner),
       completedAt,
     });
@@ -367,14 +380,18 @@ function recentRoverTraces(record, now) {
 function enqueueCommandState(record, command, maxPending, now) {
   const { commandId, action, createdAt, payload, requestedBy } = command;
   const pendingCommands = (record.pendingCommands || []).filter(c => isCommandFresh(c, now)
-    && !(action === 'stop' && ['drive', 'patrol'].includes(c.action))).concat(command).slice(-maxPending);
+    && !(action === 'stop' && ['drive', 'patrol'].includes(c.action))
+    && !(action === 'ptz_control' && payload?.move === 'stop' && c.action === 'ptz_control')).concat(command).slice(-maxPending);
   const queued = new Set(pendingCommands.map(c => c.commandId));
   const traces = liveTraces(record, now).map(t => t.status === 'pending' && !queued.has(t.commandId)
     ? { ...t, status: 'expired' } : t);
   const payloadSummary = {};
   const fields = action === 'drive' ? ['velocity', 'angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct']
-    : action === 'set_led' ? ['brightness', 'io4', 'io5', 'red', 'green', 'blue'] : action === 'set_oled' ? ['lineNum'] : [];
+    : action === 'set_led' ? ['brightness', 'io4', 'io5', 'red', 'green', 'blue']
+      : action === 'set_oled' ? ['lineNum']
+        : action === 'ptz_control' ? ['ptzSpeed', 'durationMs'] : [];
   for (const key of fields) if (Number.isFinite(payload[key])) payloadSummary[key] = payload[key];
+  if (action === 'ptz_control' && ['up', 'down', 'left', 'right', 'stop'].includes(payload.move)) payloadSummary.move = payload.move;
   traces.push({
     commandId, deviceId: record.deviceId, action, payloadSummary,
     requestedBy: requestedBy ? `member_${createHash('sha256').update(requestedBy).digest('hex').slice(0, 16)}` : '',
@@ -401,7 +418,7 @@ function heartbeatCommandState(record, incoming, delivered, kind, now) {
     // Do not extend retention of attachments, diagnostics, session IDs or free-form errors.
     return { ...t, status: 'completed', completedAt: result.completedAt, ok: result.ok === true,
       errorCode: result.errorCode || '', error: result.ok ? '' : ROVER_ERRORS[result.errorCode] || '设备执行失败。',
-      ...roverData(t.action, result.data) };
+      ...roverData(t.action, result.data), ...ptzData(t.action, result.data) };
   });
   return { commandResults, commandTraces };
 }

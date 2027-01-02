@@ -56,6 +56,7 @@ const DEVICE_KIND_CAPABILITIES = Object.freeze({
     'capture_photo',
     'stream_control',
     'privacy_mode',
+    'ptz_control',
   ]),
   mobile_robot: Object.freeze([
     'drive',
@@ -91,6 +92,7 @@ const AGENT_FIELDS = Object.freeze({
   set_volume: ['volume'],
   stream_control: ['action', 'fps', 'resolution'],
   privacy_mode: ['enabled'],
+  ptz_control: ['move', 'ptzSpeed', 'durationMs'],
   get_diagnostics: ['sections', 'logLimit', 'asrLimit', 'relayId'],
 });
 const GENERIC_DEVICE_ACTIONS = Object.freeze(Object.keys(AGENT_FIELDS));
@@ -135,6 +137,15 @@ function agentPayload(kind, action, payload = {}, conservative = false) {
     if (kind !== 'mobile_robot' || !Number.isInteger(lineNum) || lineNum < 0 || lineNum > 3
       || typeof payload.text !== 'string' || payload.text.length > 24 || /[\x00-\x1f\x7f]/.test(payload.text)) return null;
     return { lineNum, text: payload.text };
+  }
+  if (action === 'ptz_control') {
+    if (kind !== 'camera' || !['up', 'down', 'left', 'right', 'stop'].includes(payload.move)) return null;
+    if (payload.move === 'stop') return Object.keys(payload).length === 1 ? { move: 'stop' } : null;
+    const ptzSpeed = payload.ptzSpeed === undefined ? 0.5 : payload.ptzSpeed;
+    const durationMs = payload.durationMs === undefined ? 400 : payload.durationMs;
+    if (typeof ptzSpeed !== 'number' || !Number.isFinite(ptzSpeed) || ptzSpeed < 0.1 || ptzSpeed > 1) return null;
+    if (!Number.isInteger(durationMs) || durationMs < 100 || durationMs > 2000) return null;
+    return { move: payload.move, ptzSpeed: Math.round(ptzSpeed * 100) / 100, durationMs };
   }
   if (['set_led', 'set_volume', 'move_head'].includes(action) && !Object.values(payload).every(Number.isInteger)) return null;
   return payload;

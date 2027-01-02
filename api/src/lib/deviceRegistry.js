@@ -586,7 +586,7 @@ async function dispatchDeviceCommand(store, {
       existing, siblingRelays, action, payload: checked.payload,
       isOnline, sanitizeDeviceId, sanitizeSafeId,
     });
-    const targetIds = viaHost && GENERIC_DEVICE_ACTIONS.includes(action)
+    const targetIds = ((viaHost && GENERIC_DEVICE_ACTIONS.includes(action)) || action === 'ptz_control')
       ? targets.filter(id => registry.devices[id].supportedCommands?.includes(action) !== false) : targets;
     if (!targetIds.length) return { ok: false, status: 400, error: 'Device does not advertise this action.' };
     const { ownerTarget, serverOnly, error } = action === 'manage_voiceprints'

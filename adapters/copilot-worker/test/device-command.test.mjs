@@ -106,6 +106,8 @@ test('discovery intersects advertisements, projects only compact telemetry and r
   for (const [id, args] of [
     ['cam', { action: 'stream_control', payload: { action: 'start', fps: 5, resolution: '320x240' } }],
     ['cam', { action: 'privacy_mode', payload: { enabled: true } }],
+    ['cam', { action: 'ptz_control', payload: { move: 'left', ptzSpeed: 0.5, durationMs: 400 } }],
+    ['cam', { action: 'ptz_control', payload: { move: 'stop' } }],
     ['desk', { action: 'set_volume', payload: { volume: 0 } }],
     ['desk', { action: 'move_head', payload: { yaw: 0, speed: 150 } }],
     ['desk', { action: 'set_led', deviceId: 'desk', payload: rgb }],
@@ -152,6 +154,8 @@ test('only exact public actions and typed payloads reach dispatch; drive always 
   for (const args of [{ ...drive, deviceId: '' }, { ...drive, kind: 'other' }, { ...drive, sessionId: 'x' },
     { action: 'stop', payload: { extra: true } }, { action: 'get_diagnostics', payload: { relayId: 'other' } },
     { action: 'privacy_mode', payload: { enabled: 'false' } }, { action: 'stream_control', payload: { action: 'start', fps: 16 } },
+    { action: 'ptz_control', payload: {} }, { action: 'ptz_control', payload: { move: 'stop', durationMs: 300 } },
+    { action: 'ptz_control', payload: { move: 'up', ptzSpeed: 1.5 } }, { action: 'ptz_control', payload: { move: 'up', durationMs: 2500 } },
     { action: 'move_head', payload: { yaw: -129 } }, { action: 'set_volume', payload: { volume: 101 } },
     { action: 'set_led', deviceId: 'desk', payload: { brightness: 30 } }, { action: 'set_led', payload: { ...rgb, brightness: 10 } }]) {
     assert.equal((await run(args)).code, 'DEVICE_INVALID_PARAMS');

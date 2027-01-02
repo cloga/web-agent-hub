@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
+const PTZ_SRC_PATH = path.join(DIR, 'camera-ptz.js');
 const SRC_PATH = path.join(DIR, 'camera-workspace.js');
 
 function makeElement(tag = 'div') {
@@ -65,6 +66,7 @@ function loadCameraWorkspaceUi() {
     encodeURIComponent,
   };
   ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(PTZ_SRC_PATH, 'utf8'), ctx, { filename: 'camera-ptz.js' });
   vm.runInNewContext(fs.readFileSync(SRC_PATH, 'utf8'), ctx, { filename: 'camera-workspace.js' });
   return { ui: window.CameraWorkspaceUi, document };
 }
@@ -77,7 +79,7 @@ function findAll(root, predicate, out = []) {
 }
 
 test('camera-workspace.js enforces zero innerHTML and validates attachment URLs strictly', () => {
-  const src = fs.readFileSync(SRC_PATH, 'utf8');
+  const src = `${fs.readFileSync(PTZ_SRC_PATH, 'utf8')}\n${fs.readFileSync(SRC_PATH, 'utf8')}`;
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(src), false, 'must not use innerHTML');
 
   const { ui } = loadCameraWorkspaceUi();
@@ -190,4 +192,77 @@ test('captureOnce reports clear error when no session is available and stopAll h
   assert.equal(ui.isLiveStreaming('cam-unbound'), true);
   document.dispatchVisibility(true);
   assert.equal(ui.isLiveStreaming('cam-unbound'), false, 'hiding tab must stop live preview');
+});
+
+test('camera workspace renders PTZ D-pad only for PTZ-capable cameras, verifies receipts, and optionally refreshes preview (#1664)', async () => {
+  const { ui } = loadCameraWorkspaceUi();
+  const plainCam = {
+    deviceId: 'camera-dell-7400', displayName: 'Dell-7400 Camera', kind: 'camera', online: true,
+    capabilities: ['stream_control', 'privacy_mode', 'get_diagnostics'],
+  };
+  const plainCard = ui.renderCameraCard(plainCam, {});
+  assert.equal(ui.supportsPtz(plainCam), false);
+  assert.equal(findAll(plainCard, (n) => n.dataset?.camPtzPanel === 'camera-dell-7400').length, 0, 'non-PTZ camera must not show PTZ panel');
+
+  const ptzCam = {
+    deviceId: 'camera-rover-eye', displayName: '小车眼睛摄像头', kind: 'camera', online: true,
+    capabilities: ['stream_control', 'privacy_mode', 'ptz_control', 'get_diagnostics'],
+    activeSession: { sessionId: 's_rover_1' },
+  };
+  const ptzCard = ui.renderCameraCard(ptzCam, {});
+  assert.equal(ui.supportsPtz(ptzCam), true);
+  assert.equal(findAll(ptzCard, (n) => n.dataset?.camPtzPanel === 'camera-rover-eye').length, 1);
+  assert.deepEqual(
+    findAll(ptzCard, (n) => Boolean(n.dataset?.camPtz)).map((n) => n.dataset.camPtz),
+    ['up', 'left', 'stop', 'right', 'down'],
+  );
+
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ url, method: init.method, body });
+    if (init.method === 'POST' && body.action === 'ptz_control') {
+      return { ok: true, status: 202, json: async () => ({ ok: true, deviceOnline: true, command: { commandId: 'cmd_ptz_1' } }) };
+    }
+    if (init.method === 'GET' && url.endsWith('/commands/cmd_ptz_1')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          ok: true, deviceId: 'camera-rover-eye', status: 'completed',
+          result: { commandId: 'cmd_ptz_1', action: 'ptz_control', ok: true, data: { move: 'left', ptzSpeed: 0.55, durationMs: 500, stopped: true } },
+        }),
+      };
+    }
+    if (init.method === 'POST' && body.action === 'capture_photo') {
+      return { ok: true, status: 202, json: async () => ({ ok: true, deviceOnline: true, command: { commandId: 'cmd_cap_after_ptz' } }) };
+    }
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        ok: true, deviceId: 'camera-rover-eye', status: 'completed',
+        result: { commandId: 'cmd_cap_after_ptz', action: 'capture_photo', ok: true, attachments: [{ url: '/api/attachments/owner/after_ptz.jpg', filename: 'after.jpg', size: 4096 }] },
+      }),
+    };
+  };
+
+  const res = await ui.sendPtzMove(ptzCam, 'left', {
+    fetchImpl, pollIntervalMs: 5, ptzTimeoutMs: 2000, captureTimeoutMs: 2000,
+    getBoundSessionId: (d) => d.activeSession?.sessionId || '',
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(calls[0].body, { action: 'ptz_control', payload: { move: 'left', ptzSpeed: 0.55, durationMs: 500 } });
+  assert.equal(calls[1].url, '/api/devices/camera-rover-eye/commands/cmd_ptz_1');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(calls.some((c) => c.body?.action === 'capture_photo'), true, 'auto-refresh captures a fresh frame after PTZ move');
+  assert.match(ui.getState('camera-rover-eye').ptzStatusText, /向左转动/);
+
+  // Receipt mismatch must fail closed as unconfirmed
+  const badRes = await ui.sendPtzMove(ptzCam, 'right', {
+    fetchImpl: async (_url, init) => init.method === 'POST'
+      ? { ok: true, status: 202, json: async () => ({ ok: true, deviceOnline: true, command: { commandId: 'cmd_ptz_2' } }) }
+      : { ok: true, status: 200, json: async () => ({ ok: true, deviceId: 'camera-rover-eye', status: 'completed', result: { commandId: 'wrong_id', ok: true } }) },
+    pollIntervalMs: 5, ptzTimeoutMs: 1000,
+  });
+  assert.equal(badRes.ok, false);
+  assert.match(badRes.error, /不匹配/);
 });

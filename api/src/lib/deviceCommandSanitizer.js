@@ -35,6 +35,30 @@ function sanitizeCameraControl(action, raw) {
     }
     return { ok: true, payload: { enabled: raw.enabled } };
   }
+  if (action === 'ptz_control') {
+    if (Object.keys(raw).some(key => !['move', 'ptzSpeed', 'durationMs'].includes(key))
+      || !['up', 'down', 'left', 'right', 'stop'].includes(raw.move)) {
+      return { ok: false, error: 'ptz_control requires move (up, down, left, right, or stop).' };
+    }
+    if (raw.move === 'stop') {
+      if (Object.keys(raw).length !== 1) return { ok: false, error: 'ptz_control stop takes no speed or durationMs.' };
+      return { ok: true, payload: { move: 'stop' } };
+    }
+    const out = { move: raw.move, ptzSpeed: 0.5, durationMs: 400 };
+    if ('ptzSpeed' in raw) {
+      if (typeof raw.ptzSpeed !== 'number' || !Number.isFinite(raw.ptzSpeed) || raw.ptzSpeed < 0.1 || raw.ptzSpeed > 1) {
+        return { ok: false, error: 'ptzSpeed must be a finite number from 0.1 to 1.' };
+      }
+      out.ptzSpeed = Math.round(raw.ptzSpeed * 100) / 100;
+    }
+    if ('durationMs' in raw) {
+      if (!Number.isInteger(raw.durationMs) || raw.durationMs < 100 || raw.durationMs > 2000) {
+        return { ok: false, error: 'durationMs must be an integer from 100 to 2000.' };
+      }
+      out.durationMs = raw.durationMs;
+    }
+    return { ok: true, payload: out };
+  }
   if (Object.keys(raw).some(key => !['action', 'fps', 'resolution'].includes(key))
     || !['start', 'stop', 'status'].includes(raw.action)) {
     return { ok: false, error: 'Expected stream_control start, stop or status with optional fps and resolution.' };
@@ -113,7 +137,7 @@ function createCommandPayloadSanitizer({
   return function sanitizeCommandPayload(action, rawPayload, kind = '') {
     if (rawPayload === undefined || rawPayload === null) rawPayload = {};
     if (!isPlainObject(rawPayload)) return { ok: false, error: 'Command payload must be an object.' };
-    if (action === 'stream_control' || action === 'privacy_mode') return sanitizeCameraControl(action, rawPayload);
+    if (action === 'stream_control' || action === 'privacy_mode' || action === 'ptz_control') return sanitizeCameraControl(action, rawPayload);
     if (action === 'get_diagnostics') return sanitizeDiagnosticsCommand(rawPayload, sanitizeDeviceId);
     if (CONNECTOR_COMMAND_ACTIONS.has(action)) return sanitizeConnectorCommandPayload(action, {}, rawPayload);
     if (MOBILE_ROBOT_COMMAND_ACTIONS.includes(action)) return sanitizeMobileRobotCommand(action, {}, rawPayload);
