@@ -1368,7 +1368,8 @@ test('sanitizeDeviceDiagnostics preserves bounded voiceprint detail without carr
       { startMs: 200, endMs: 1600, matched: true, speakerName: 'Dad', score: 0.64127, reason: 'matched', text: 'transcript' },
       { startMs: 1900, endMs: 3400, matched: 'true', speakerName: 'Kid', score: 2, reason: 'invalid_reason' },
       { startMs: -1, endMs: 900, matched: true, speakerName: 'Invalid start' },
-      { startMs: 10, endMs: 12_001, matched: true, speakerName: 'Invalid end' },
+      { startMs: 10, endMs: 45_001, matched: true, speakerName: 'Invalid end' },
+      { startMs: 28_000, endMs: 35_000, matched: true, speakerName: 'Dad', score: 0.66, reason: 'matched' },
       Object.create({ startMs: 5, endMs: 19, speakerName: 'Inherited speaker' }),
       JSON.parse('{"startMs":3500,"endMs":4000,"matched":false,"__proto__":{"polluted":true}}'),
     ],
@@ -1389,7 +1390,8 @@ test('sanitizeDeviceDiagnostics preserves bounded voiceprint detail without carr
   assert.equal(projected.lastSpeaker.segments[1].score, null);
   assert.equal(projected.lastSpeaker.segments[1].matched, false);
   assert.equal(projected.lastSpeaker.segments[1].speakerName, '');
-  assert.equal(projected.lastSpeaker.segments.length, 3);
+  assert.equal(projected.lastSpeaker.segments.length, 4);
+  assert.equal(projected.lastSpeaker.segments[2].endMs, 35_000);
   assert.equal(projected.recentSpeakers.length, 8);
   assert.deepEqual(projected.recentSpeakers[0], projected.lastSpeaker);
   assert.doesNotMatch(JSON.stringify(projected), /must strip|transcript|Inherited|__proto__|polluted|invalid_reason/);

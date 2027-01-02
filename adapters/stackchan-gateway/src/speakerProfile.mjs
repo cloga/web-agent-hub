@@ -255,7 +255,8 @@ export function createSpeakerProfileStore({
 } = {}) {
   const safeStorePath = typeof storePath === 'string' ? storePath.trim() : '';
   let activeMinScore = normalizeMinScore(minScore) ?? DEFAULT_VOICEPRINT_MIN_SCORE;
-  const safeMinRms = Number.isFinite(Number(minRms)) ? Number(minRms) : DEFAULT_VOICEPRINT_MIN_RMS;
+  const parsedMinRms = (typeof minRms === 'string' && !minRms.trim()) ? NaN : Number(minRms);
+  const safeMinRms = Number.isFinite(parsedMinRms) && parsedMinRms > 0 ? parsedMinRms : DEFAULT_VOICEPRINT_MIN_RMS;
   const safeMinMargin = Number.isFinite(minMargin) && minMargin >= 0 && minMargin <= 2 ? minMargin : 0.05;
   const activeBackend = String(backend || (typeof externalExtractor === 'function' ? 'external' : 'spectral'));
   let activeGatePolicy = VALID_GATE_POLICIES.has(gatePolicy) ? gatePolicy : 'tag';

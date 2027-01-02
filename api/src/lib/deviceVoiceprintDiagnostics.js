@@ -1,7 +1,7 @@
 'use strict';
 
 const MAX_ITEMS = 8;
-const MAX_AUDIO_MS = 12_000;
+const MAX_AUDIO_MS = 45_000;
 const REASONS = new Set([
   'matched', 'sticky_followup', 'below_threshold', 'low_rms', 'multi_speaker',
   'mixed_speakers', 'ambiguous_speaker', 'partial_coverage',

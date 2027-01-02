@@ -392,3 +392,53 @@ test('enrollment rejects overlap, dissimilar subsegments and a wrong speaker wit
     assert.deepEqual(store.listProfiles(), profiles);
   }
 });
+
+test('two segments matching distinct prototypes of the same speaker do not trigger mixed_speakers, and multi-segment score is bounded', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stackchan-vp-proto-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const storePath = join(dir, 'voiceprints.json');
+  const store = createSpeakerProfileStore({
+    storePath, minScore: 0.40, gatePolicy: 'enrolled_only', backend: 'sherpa-onnx', now: () => 60_000,
+    externalExtractor: async (audio) => {
+      const pcm = audio.toString('ascii', 0, 4) === 'RIFF' ? audio.subarray(44) : audio;
+      const counts = [0, 0, 0, 0, 0];
+      for (let i = 0; i < pcm.length; i += 2) {
+        const v = Math.abs(pcm.readInt16LE(i));
+        if (v) counts[Math.min(4, Math.round(v / 600) - 1)]++;
+      }
+      const winner = counts.indexOf(Math.max(...counts));
+      const vecs = [
+        [1, 0, 0, 0],
+        [0.1, Math.sqrt(1 - 0.01), 0, 0],
+        [0.54, 0, 0, Math.sqrt(1 - 0.54 ** 2)],
+        [0.42, 0, 0, Math.sqrt(1 - 0.42 ** 2)],
+        [0, 0, 1, 0],
+      ];
+      return { ok: counts.some(Boolean), embedding: vecs[winner], rms: 600, voicedFrames: 16 };
+    },
+  });
+  assert.equal((await store.enroll('Owner', voice(800, 600))).ok, true);
+  assert.equal((await store.enroll('Owner', voice(800, 1200), { force: true })).ok, true);
+  assert.equal((await store.enroll('Other', voice(800, 3000))).ok, true);
+
+  // Two segments matching Owner's two prototypes (pairwise cosine 0.10 < 0.25) stay single-speaker matched
+  const multiProto = await store.identify(Buffer.concat([voice(1500, 600), silence(360), voice(1500, 1200)]));
+  assert.equal(multiProto.matched, true);
+  assert.equal(multiProto.reason, 'matched');
+  assert.equal(multiProto.speakerName, 'Owner');
+  assert.equal(multiProto.evidence.complete, true);
+
+  // Bounded duration-weighted score: 3 strong segments (~1.0) + 1 moderate segment (0.54) -> capped at 0.54 + 0.10 = 0.64
+  const boundedGood = await store.identify(Buffer.concat([
+    voice(1500, 600), silence(360), voice(1500, 600), silence(360), voice(1500, 600), silence(360), voice(1500, 1800),
+  ]));
+  assert.equal(boundedGood.matched, true);
+  assert.equal(boundedGood.evidence.complete, true);
+  assert.ok(boundedGood.evidence.score >= 0.639 && boundedGood.evidence.score <= 0.641, `got ${boundedGood.evidence.score}`);
+
+  // Weak segment attack: 3 strong segments (1.0) + 1 weak segment (0.42) -> capped at 0.42 + 0.10 = 0.52 (< 0.56 ONNX floor)
+  const weakTail = await store.identify(Buffer.concat([
+    voice(1500, 600), silence(360), voice(1500, 600), silence(360), voice(1500, 600), silence(360), voice(1500, 2400),
+  ]));
+  assert.ok(weakTail.evidence.score <= 0.521, `weak segment lift must stay bounded, got ${weakTail.evidence.score}`);
+});

@@ -8,7 +8,7 @@ import { createAsrAudioCapture } from './asrAudioCapture.mjs';
 import { createE2eTelemetryStore } from './e2eTelemetry.mjs';
 import { createListenModeController, createTurnTraceStore } from './turnTrace.mjs';
 import { createAmbientGate } from './ambientGate.mjs';
-import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE, buildVoiceprintSnapshot, manageVoiceprints as runManageVoiceprints } from './speakerProfile.mjs';
+import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_RMS, DEFAULT_VOICEPRINT_MIN_SCORE, buildVoiceprintSnapshot, manageVoiceprints as runManageVoiceprints } from './speakerProfile.mjs';
 import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
 import { createAudioFrontendFromOptions, createHighpassState } from './audioFrontend.mjs';
 import { createUplinkListenController } from './continuationWatch.mjs';
@@ -167,13 +167,22 @@ export function createGatewayAudioRuntime({
   const onnxVp = createOnnxVoiceprintExtractor({
     modelPath: options.voiceprintModelPath ?? env.STACKCHAN_VOICEPRINT_MODEL,
     enabled: options.onnxVoiceprint ?? (env.STACKCHAN_ONNX_VOICEPRINT !== 'false'),
+    ...(typeof options.voiceprintLoader === 'function' ? { loader: options.voiceprintLoader } : {}),
     logger,
   });
+  const parseBoundedNum = (raw, { min = -Infinity, max = Infinity } = {}) => {
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw === 'string' && !raw.trim()) return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= min && n <= max ? n : undefined;
+  };
+  const defaultMinRms = onnxVp.available ? onnxVp.minRms : DEFAULT_VOICEPRINT_MIN_RMS;
   const speakerProfiles = createSpeakerProfileStore({
     storePath: options.voiceprintStorePath ?? env.STACKCHAN_VOICEPRINT_PATH ?? '',
     gatePolicy: options.speakerGate ?? env.STACKCHAN_SPEAKER_GATE,
     minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE,
-    minMargin: options.voiceprintMinMargin ?? (env.STACKCHAN_VOICEPRINT_MIN_MARGIN !== undefined ? Number(env.STACKCHAN_VOICEPRINT_MIN_MARGIN) : undefined),
+    minRms: parseBoundedNum(options.voiceprintMinRms ?? env.STACKCHAN_VOICEPRINT_MIN_RMS, { min: 1, max: 32767 }) ?? defaultMinRms,
+    minMargin: parseBoundedNum(options.voiceprintMinMargin ?? env.STACKCHAN_VOICEPRINT_MIN_MARGIN, { min: 0, max: 2 }),
     externalExtractor: onnxVp.available ? onnxVp.extract : null,
     backend: onnxVp.backend,
     logger,

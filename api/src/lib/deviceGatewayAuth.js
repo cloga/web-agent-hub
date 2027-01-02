@@ -183,6 +183,7 @@ async function authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { n
     return {
       member, deviceId: record.deviceId, deviceKind: record.kind || 'stackchan', grant, desiredConfig: confirmedOwnerSettings(record),
       routingOwnerProfileId: confirmedOwnerProfileId(record),
+      ...(record.diagnostics?.voiceprints?.backend ? { voiceprintBackend: record.diagnostics.voiceprints.backend } : {}),
       ...(record.desiredConfig?.ownerProfileId ? { ownerVoiceprintBound: true } : {}),
       ...(record.desiredConfig?.computeBinding?.adaptiveModelEscalation === 'off' ? { adaptiveModelEscalation: 'off' } : {}),
     };
